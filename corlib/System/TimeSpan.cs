@@ -1,3 +1,8 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/TimeSpan.cs
+// (adapted for IronNet: the constructors, arithmetic and argument checks; formatting is in TimeSpanFormat.cs).
+
 using System.Globalization;
 
 namespace System
@@ -48,24 +53,31 @@ namespace System
             _ticks = ticks;
         }
 
-        public TimeSpan(int hours, int minutes, int seconds) : this(0, hours, minutes, seconds, 0)
+        public TimeSpan(int hours, int minutes, int seconds)
         {
+            // Bounded by 2^44, so the sum cannot overflow.
+            long totalSeconds = (long)hours * 3600 + (long)minutes * 60 + seconds;
+            if (totalSeconds > Int64.MaxValue / TicksPerSecond || totalSeconds < Int64.MinValue / TicksPerSecond)
+            {
+                throw new ArgumentOutOfRangeException(null, SR.Overflow_TimeSpanTooLong);
+            }
+            _ticks = totalSeconds * TicksPerSecond;
         }
 
         public TimeSpan(int days, int hours, int minutes, int seconds) : this(days, hours, minutes, seconds, 0)
         {
         }
 
+        // The sum is computed in microseconds and may wrap for extreme arguments, as in .NET, which tests the wrapped value.
         public TimeSpan(int days, int hours, int minutes, int seconds, int milliseconds)
         {
-            long totalMilliseconds = ((long)days * 24 * 60 * 60 * 1000) + ((long)hours * 60 * 60 * 1000) +
-                                     ((long)minutes * 60 * 1000) + ((long)seconds * 1000) + milliseconds;
-            if (totalMilliseconds > Int64.MaxValue / TicksPerMillisecond || totalMilliseconds < Int64.MinValue / TicksPerMillisecond)
+            long totalMicroseconds = unchecked(days * 86400000000L + hours * 3600000000L + minutes * 60000000L + seconds * 1000000L + milliseconds * 1000L);
+            if (totalMicroseconds > Int64.MaxValue / 10 || totalMicroseconds < Int64.MinValue / 10)
             {
-                throw new ArgumentOutOfRangeException("milliseconds");
+                throw new ArgumentOutOfRangeException(null, SR.Overflow_TimeSpanTooLong);
             }
 
-            _ticks = totalMilliseconds * TicksPerMillisecond;
+            _ticks = totalMicroseconds * 10;
         }
 
         public long Ticks => _ticks;
@@ -116,7 +128,7 @@ namespace System
             long ticks = _ticks + value._ticks;
             if (((_ticks ^ value._ticks) >= 0) && ((_ticks ^ ticks) < 0))
             {
-                throw new OverflowException("TimeSpan overflowed because the duration is too long.");
+                throw new OverflowException(SR.Overflow_TimeSpanTooLong);
             }
 
             return new TimeSpan(ticks);
@@ -127,7 +139,7 @@ namespace System
             long ticks = _ticks - value._ticks;
             if (((_ticks ^ value._ticks) < 0) && ((_ticks ^ ticks) < 0))
             {
-                throw new OverflowException("TimeSpan overflowed because the duration is too long.");
+                throw new OverflowException(SR.Overflow_TimeSpanTooLong);
             }
 
             return new TimeSpan(ticks);
@@ -137,7 +149,7 @@ namespace System
         {
             if (_ticks == Int64.MinValue)
             {
-                throw new OverflowException("Negating the minimum TimeSpan is not representable.");
+                throw new OverflowException(SR.Overflow_NegateTwosCompNum);
             }
 
             return new TimeSpan(-_ticks);
@@ -147,7 +159,7 @@ namespace System
         {
             if (_ticks == Int64.MinValue)
             {
-                throw new OverflowException("The duration of the minimum TimeSpan is not representable.");
+                throw new OverflowException(SR.Overflow_Duration);
             }
 
             return new TimeSpan(_ticks < 0 ? -_ticks : _ticks);
@@ -183,6 +195,8 @@ namespace System
         public string ToString(string format) => TimeSpanFormat.Format(this, format, null);
 
         public string ToString(string format, IFormatProvider formatProvider) => TimeSpanFormat.Format(this, format, formatProvider);
+
+        public static TimeSpan operator +(TimeSpan value) => value;
 
         public static TimeSpan operator +(TimeSpan left, TimeSpan right)
         {
@@ -233,13 +247,13 @@ namespace System
         {
             if (Double.IsNaN(value))
             {
-                throw new ArgumentException("TimeSpan does not accept NaN.");
+                throw new ArgumentException(SR.Arg_CannotBeNaN);
             }
 
             double ticks = value * (millisecondsPerUnit * TicksPerMillisecond);
             if (ticks > Int64.MaxValue || ticks < Int64.MinValue)
             {
-                throw new OverflowException("TimeSpan overflowed because the duration is too long.");
+                throw new OverflowException(SR.Overflow_TimeSpanTooLong);
             }
 
             // 2^63 itself passes the range test, because Int64.MaxValue converts to 2^63; .NET saturates it to Int64.MaxValue.

@@ -1,10 +1,11 @@
 /*
  * IronNet CLR Interpreter
- * test_type_system.c - Method tables and interface maps
+ * test_type_system.c - Method tables, interface maps and type forwarding
  *
- * Takes the corlib and examples/MethodTableTest.exe. Asks iron_type_find_implementation which method a virtual or
- * interface call runs on instances of the program's types, the questions the program answers on .NET (its expected
- * output is examples/expected/MethodTableTest.out).
+ * Takes the corlib, examples/MethodTableTest.exe and, when .NET is installed, its System.Runtime.dll facade. Asks
+ * iron_type_find_implementation which method a virtual or interface call runs on instances of the program's types, the
+ * questions the program answers on .NET (its expected output is examples/expected/MethodTableTest.out), resolves types
+ * through the facade's forwarders, then runs the program through iron_run_assembly.
  */
 
 #include <stdio.h>
@@ -82,8 +83,8 @@ int main(int argc, char **argv)
     iron_runtime_type_t *int32;
     iron_runtime_method_t *object_to_string;
 
-    if (argc != 3) {
-        fprintf(stderr, "usage: %s <corlib> <MethodTableTest.exe>\n", argv[0]);
+    if (argc != 3 && argc != 4) {
+        fprintf(stderr, "usage: %s <corlib> <MethodTableTest.exe> [a .NET System.Runtime.dll facade]\n", argv[0]);
         return 2;
     }
     if (!IRON_RESULT_OK(iron_init()) || !IRON_RESULT_OK(iron_domain_create(&domain, NULL, NULL))) {
@@ -141,6 +142,17 @@ int main(int argc, char **argv)
                "a call through a covariant interface");
     }
 
+    {
+        iron_runtime_type_t *out_definition = find_type(program, "MethodTables", "IOut`1");
+        iron_runtime_type_t *out_of_object = iron_type_make_generic(domain, out_definition, &object, 1);
+        iron_runtime_type_t *variant_derived = find_type(program, "MethodTables", "VariantDerived");
+
+        expect(variant_derived, declared_method(out_of_object, "Get"), variant_derived, "MethodTables.IOut<System.String>.Get",
+               "a variant match in a derived class comes before an exact match in a base class (II.12.2)");
+    }
+    expect(find_type(program, "MethodTables", "RelistsWithoutMethods"), declared_method(interface_i, "M"), find_type(program, "MethodTables", "ExplicitAndPublic"),
+           "MethodTables.I.M", "a class that lists the interface again and defines nothing keeps the base's explicit implementation");
+
     generic_base = find_type(program, "MethodTables", "GenericBase");
     generic_derived = find_type(program, "MethodTables", "GenericDerived");
     {
@@ -166,7 +178,37 @@ int main(int argc, char **argv)
                "an explicit implementation of a generic interface in a generic class");
     }
 
+    {
+        iron_runtime_type_t *expand_definition = find_type(program, "MethodTables", "Expand`1");
+
+        CHECK(expand_definition && !iron_type_make_generic(domain, expand_definition, &int32, 1), "an expanding generic base is refused (II.9.2)");
+        CHECK(expand_definition && !iron_type_make_generic(domain, expand_definition, &int32, 1), "and stays refused");
+    }
+
+    /* A facade forwards its types (ExportedType, II.22.14) to System.Private.CoreLib, which binds to the corlib. */
+    if (argc == 4) {
+        iron_assembly_t *facade;
+
+        CHECK(IRON_RESULT_OK(iron_domain_load_assembly(domain, argv[3], &facade)), "the System.Runtime facade loads");
+        CHECK(iron_assembly_find_type(facade, "System", "Object") == object, "System.Object is forwarded to the corlib");
+        CHECK(iron_assembly_find_type(facade, "System.Collections.Generic", "IComparer`1") ==
+              iron_assembly_find_type(corlib, "System.Collections.Generic", "IComparer`1"), "a generic type is forwarded to the corlib");
+        CHECK(iron_assembly_find_type(facade, "System", "NoSuchType") == NULL, "a type nobody defines is not found");
+    }
+
     iron_domain_destroy(domain);
+
+    /* The embedding API runs the same program through the host startup the ironnet host uses. */
+    {
+        iron_host_config_t config;
+        int exit_code = -1;
+
+        memset(&config, 0, sizeof(config));
+        config.corlib_path = argv[1];
+        CHECK(IRON_RESULT_OK(iron_run_assembly(&config, argv[2], 0, NULL, &exit_code)) && exit_code == 0, "iron_run_assembly loads the corlib and runs the program");
+        config.corlib_path = NULL;
+        CHECK(!IRON_RESULT_OK(iron_run_assembly(&config, argv[2], 0, NULL, &exit_code)), "iron_run_assembly needs a corlib");
+    }
     iron_shutdown();
     if (g_failures != 0) {
         printf("%d failure(s)\n", g_failures);

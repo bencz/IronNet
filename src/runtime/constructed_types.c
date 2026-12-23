@@ -34,18 +34,7 @@ void iron_constructed_type_free(iron_domain_t *domain, iron_runtime_type_t *type
     if (type->methods) {
         for (index = 0; index < type->method_count; index++) {
             if (type->methods[index]) {
-                if (type->methods[index]->params) {
-                    iron_params_free(domain->allocator, type->methods[index]->params, type->methods[index]->param_count);
-                }
-                if (type->methods[index]->locals) {
-                    iron_free(domain->allocator,
-                              type->methods[index]->locals,
-                              (iron_size)type->methods[index]->local_count * sizeof(iron_runtime_type_t *));
-                }
-                if (type->methods[index]->generic_params) {
-                    iron_generic_parameters_free(domain->allocator, type->methods[index]->generic_params, type->methods[index]->generic_param_count);
-                }
-                iron_token_cache_release(&type->methods[index]->token_cache);
+                iron_method_release(domain, type->methods[index], IRON_FALSE);
                 iron_free(domain->allocator, type->methods[index], sizeof(iron_runtime_method_t));
             }
         }
@@ -81,6 +70,7 @@ void iron_constructed_type_free(iron_domain_t *domain, iron_runtime_type_t *type
         iron_free(domain->allocator, type->interfaces, type->interface_count * sizeof(iron_runtime_type_t *));
     }
     iron_token_cache_release(&type->dispatch_cache);
+    iron_gc_type_release(domain->allocator, type);
     iron_type_free_method_table(domain->allocator, type);
     if (type->static_data) {
         iron_free(domain->allocator, type->static_data, type->static_data_size);

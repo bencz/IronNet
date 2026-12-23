@@ -60,6 +60,14 @@
       }
     },
     {
+      "name": "nogoto",
+      "inherits": "default",
+      "displayName": "Switch dispatch of the IronIR loop (computed goto off)",
+      "cacheVariables": {
+        "IRON_ENABLE_COMPUTED_GOTO": "OFF"
+      }
+    },
+    {
       "name": "cross-ppc64le",
       "inherits": "default",
       "displayName": "Linux ppc64le (cross, run under qemu-ppc64le)",
@@ -114,6 +122,10 @@
     {
       "name": "m32",
       "configurePreset": "m32"
+    },
+    {
+      "name": "nogoto",
+      "configurePreset": "nogoto"
     },
     {
       "name": "cross-ppc64le",
@@ -175,6 +187,13 @@
     {
       "name": "m32",
       "configurePreset": "m32",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "nogoto",
+      "configurePreset": "nogoto",
       "output": {
         "outputOnFailure": true
       }

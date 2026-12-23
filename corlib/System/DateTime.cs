@@ -1,3 +1,9 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/DateTime.cs
+// (adapted for IronNet: the arithmetic and argument checks; the value is kept as ticks and a kind field, and the local
+// time conversions use the platform's zone rules).
+
 using System.Runtime.CompilerServices;
 
 namespace System
@@ -22,6 +28,11 @@ namespace System
         public static readonly DateTime MinValue = new DateTime(MinTicks, DateTimeKind.Unspecified);
         public static readonly DateTime MaxValue = new DateTime(MaxTicks, DateTimeKind.Unspecified);
 
+        // The kind of a local time converted from a UTC instant in daylight saving time that falls in the hour the clock
+        // is set back: Kind reports it as Local, and the conversion back to UTC uses the daylight offset (.NET's
+        // KindLocalAmbiguousDst).
+        private const DateTimeKind LocalAmbiguousDst = (DateTimeKind)3;
+
         private readonly long _ticks;
         private readonly DateTimeKind _kind;
 
@@ -35,6 +46,13 @@ namespace System
             ValidateKind(kind);
             _ticks = ticks;
             _kind = kind;
+        }
+
+        // Keeps an internal kind (LocalAmbiguousDst included) without validation, for results derived from this value.
+        private DateTime(DateTimeKind internalKind, long ticks)
+        {
+            _ticks = ticks;
+            _kind = internalKind;
         }
 
         public DateTime(int year, int month, int day) : this(year, month, day, 0, 0, 0, 0, DateTimeKind.Unspecified)
@@ -64,12 +82,12 @@ namespace System
         public static DateTime UtcNow => new DateTime(Environment.GetUtcNowTicks(), DateTimeKind.Utc);
         public static DateTime Today => Now.Date;
 
-        public DateTime Date => new DateTime(_ticks - _ticks % TimeSpan.TicksPerDay, _kind);
+        public DateTime Date => new DateTime(_kind, _ticks - _ticks % TimeSpan.TicksPerDay);
         public int Day => GetDatePart(2);
         public DayOfWeek DayOfWeek => (DayOfWeek)((_ticks / TimeSpan.TicksPerDay + 1) % 7);
         public int DayOfYear => GetDatePart(3);
         public int Hour => (int)((_ticks / TimeSpan.TicksPerHour) % 24);
-        public DateTimeKind Kind => _kind;
+        public DateTimeKind Kind => _kind == LocalAmbiguousDst ? DateTimeKind.Local : _kind;
         public int Millisecond => (int)((_ticks / TimeSpan.TicksPerMillisecond) % 1000);
         public int Minute => (int)((_ticks / TimeSpan.TicksPerMinute) % 60);
         public int Month => GetDatePart(1);
@@ -83,98 +101,108 @@ namespace System
             return AddTicks(value.Ticks);
         }
 
-        public DateTime AddDays(double value)
+        // value units of ticksPerUnit ticks: the whole units, then the fraction truncated to a tick (DateTime.AddUnits).
+        private DateTime AddUnits(double value, long maxUnitCount, long ticksPerUnit)
         {
-            return AddMilliseconds(value * 86400000);
-        }
-
-        public DateTime AddHours(double value)
-        {
-            return AddMilliseconds(value * 3600000);
-        }
-
-        public DateTime AddMilliseconds(double value)
-        {
-            if (Double.IsNaN(value))
+            if (Math.Abs(value) > maxUnitCount)
             {
-                throw new ArgumentOutOfRangeException("value");
+                ThrowAddOutOfRange();
             }
 
-            double rounded = value + (value >= 0 ? 0.5 : -0.5);
-            if (rounded <= -315537897600000 || rounded >= 315537897600000)
-            {
-                throw new ArgumentOutOfRangeException("value");
-            }
-
-            return AddTicks((long)rounded * TimeSpan.TicksPerMillisecond);
+            double integralPart = Math.Truncate(value);
+            double fractionalPart = value - integralPart;
+            long ticks = (long)integralPart * ticksPerUnit;
+            ticks += (long)(fractionalPart * ticksPerUnit);
+            return AddTicks(ticks);
         }
 
-        public DateTime AddMinutes(double value)
-        {
-            return AddMilliseconds(value * 60000);
-        }
+        public DateTime AddDays(double value) => AddUnits(value, MaxDays, TimeSpan.TicksPerDay);
 
-        public DateTime AddSeconds(double value)
-        {
-            return AddMilliseconds(value * 1000);
-        }
+        public DateTime AddHours(double value) => AddUnits(value, MaxHours, TimeSpan.TicksPerHour);
+
+        public DateTime AddMilliseconds(double value) => AddUnits(value, MaxMillis, TimeSpan.TicksPerMillisecond);
+
+        public DateTime AddMinutes(double value) => AddUnits(value, MaxMinutes, TimeSpan.TicksPerMinute);
+
+        public DateTime AddSeconds(double value) => AddUnits(value, MaxSeconds, TimeSpan.TicksPerSecond);
 
         public DateTime AddTicks(long value)
         {
-            if (value > MaxTicks - _ticks || value < -_ticks)
+            ulong ticks = (ulong)(_ticks + value);
+            if (ticks > MaxTicks)
             {
-                throw new ArgumentOutOfRangeException("value");
+                ThrowDateArithmetic(0);
             }
-
-            return new DateTime(_ticks + value, _kind);
+            return new DateTime(_kind, (long)ticks);
         }
 
         public DateTime AddMonths(int months)
         {
             if (months < -120000 || months > 120000)
             {
-                throw new ArgumentOutOfRangeException("months");
+                throw new ArgumentOutOfRangeException(nameof(months), SR.ArgumentOutOfRange_DateTimeBadMonths);
             }
 
-            int year = Year;
-            int month = Month;
-            int day = Day;
-            int monthIndex = month - 1 + months;
-            if (monthIndex >= 0)
+            int y = Year;
+            int d = Day;
+            int m = Month + months;
+            int q = m > 0 ? (int)((uint)(m - 1) / 12) : m / 12 - 1;
+            y += q;
+            m -= q * 12;
+            if (y < 1 || y > 9999)
             {
-                month = monthIndex % 12 + 1;
-                year += monthIndex / 12;
-            }
-            else
-            {
-                month = 12 + (monthIndex + 1) % 12;
-                year += (monthIndex - 11) / 12;
+                ThrowDateArithmetic(2);
             }
 
-            if (year < 1 || year > 9999)
+            int[] daysTo = IsLeapYear(y) ? DaysToMonth366 : DaysToMonth365;
+            int days = daysTo[m] - daysTo[m - 1];
+            if (d > days)
             {
-                throw new ArgumentOutOfRangeException("months");
+                d = days;
             }
-
-            int daysInMonth = DaysInMonth(year, month);
-            if (day > daysInMonth)
-            {
-                day = daysInMonth;
-            }
-
-            long dateTicks = DateToTicks(year, month, day);
-            return new DateTime(dateTicks + _ticks % TimeSpan.TicksPerDay, _kind);
+            return new DateTime(_kind, DateToTicks(y, m, d) + _ticks % TimeSpan.TicksPerDay);
         }
 
         public DateTime AddYears(int value)
         {
             if (value < -10000 || value > 10000)
             {
-                throw new ArgumentOutOfRangeException("value");
+                throw new ArgumentOutOfRangeException(nameof(value), SR.ArgumentOutOfRange_DateTimeBadYears);
             }
 
-            return AddMonths(value * 12);
+            int y = Year + value;
+            if (y < 1 || y > 9999)
+            {
+                ThrowDateArithmetic(0);
+            }
+
+            int m = Month;
+            int d = Day;
+            if (m == 2 && d == 29 && !IsLeapYear(y))
+            {
+                d = 28;
+            }
+            return new DateTime(_kind, DateToTicks(y, m, d) + _ticks % TimeSpan.TicksPerDay);
         }
+
+        // The largest number of each unit that AddUnits accepts: the span from MinValue to the end of year 9999.
+        private const long DaysTo10000 = 3652059;
+        private const long MaxDays = DaysTo10000;
+        private const long MaxHours = DaysTo10000 * 24;
+        private const long MaxMinutes = DaysTo10000 * 24 * 60;
+        private const long MaxSeconds = DaysTo10000 * 24 * 3600;
+        private const long MaxMillis = DaysTo10000 * 24 * 3600 * 1000;
+
+        private static void ThrowTicksOutOfRange() => throw new ArgumentOutOfRangeException("ticks", SR.ArgumentOutOfRange_DateTimeBadTicks);
+
+        private static void ThrowInvalidKind() => throw new ArgumentException(SR.Argument_InvalidDateTimeKind, "kind");
+
+        private static void ThrowMillisecondOutOfRange() => throw new ArgumentOutOfRangeException("millisecond", SR.Format(SR.ArgumentOutOfRange_Range, 0, 999));
+
+        // The parameter .NET names: 0 for value, 1 for the TimeSpan operand of an operator, 2 for months.
+        private static void ThrowDateArithmetic(int param) => throw new ArgumentOutOfRangeException(param == 0 ? "value" : param == 1 ? "t" : "months", SR.ArgumentOutOfRange_DateArithmetic);
+
+        private static void ThrowAddOutOfRange() => throw new ArgumentOutOfRangeException("value", SR.ArgumentOutOfRange_AddValue);
 
         public TimeSpan Subtract(DateTime value)
         {
@@ -183,23 +211,40 @@ namespace System
 
         public DateTime Subtract(TimeSpan value)
         {
-            if (value.Ticks == Int64.MinValue)
+            ulong ticks = (ulong)(_ticks - value.Ticks);
+            if (ticks > MaxTicks)
             {
-                throw new ArgumentOutOfRangeException("value");
+                ThrowDateArithmetic(0);
             }
-
-            return AddTicks(-value.Ticks);
+            return new DateTime(_kind, (long)ticks);
         }
 
         public DateTime ToLocalTime()
         {
-            if (_kind == DateTimeKind.Local)
+            if (Kind == DateTimeKind.Local)
             {
                 return this;
             }
 
-            long localTicks = AddTicksClamped(_ticks, UtcOffsetAtUtc(_ticks, out _));
-            return new DateTime(localTicks, DateTimeKind.Local);
+            long offset = UtcOffsetAtUtc(_ticks, out bool isDaylightSaving);
+            long localTicks = _ticks + offset;
+            if (localTicks < MinTicks || localTicks > MaxTicks)
+            {
+                return new DateTime(localTicks < MinTicks ? MinTicks : MaxTicks, DateTimeKind.Local);
+            }
+            bool isAmbiguousDst = isDaylightSaving && UtcOffsetAtLocal(localTicks, false, out _) != offset;
+            return new DateTime(isAmbiguousDst ? LocalAmbiguousDst : DateTimeKind.Local, localTicks);
+        }
+
+        public bool IsDaylightSavingTime()
+        {
+            if (_kind == DateTimeKind.Utc)
+            {
+                return false;
+            }
+
+            UtcOffsetAtLocal(_ticks, _kind == LocalAmbiguousDst, out bool isDaylightSaving);
+            return isDaylightSaving;
         }
 
         public DateTime ToUniversalTime()
@@ -209,7 +254,7 @@ namespace System
                 return this;
             }
 
-            long utcTicks = AddTicksClamped(_ticks, -UtcOffsetAtLocal(_ticks));
+            long utcTicks = AddTicksClamped(_ticks, -UtcOffsetAtLocal(_ticks, _kind == LocalAmbiguousDst, out _));
             return new DateTime(utcTicks, DateTimeKind.Utc);
         }
 
@@ -217,7 +262,7 @@ namespace System
         // otherwise (the rule of TimeZoneInfo.Local.GetUtcOffset).
         internal static TimeSpan LocalUtcOffset(DateTime value)
         {
-            return new TimeSpan(value._kind == DateTimeKind.Utc ? UtcOffsetAtUtc(value._ticks, out _) : UtcOffsetAtLocal(value._ticks));
+            return new TimeSpan(value._kind == DateTimeKind.Utc ? UtcOffsetAtUtc(value._ticks, out _) : UtcOffsetAtLocal(value._ticks, value._kind == LocalAmbiguousDst, out _));
         }
 
         // The local offset in ticks at the UTC instant utcTicks, from the platform's time-zone rules; zero (UTC) when
@@ -237,11 +282,23 @@ namespace System
                 return 0;
             }
             isDaylightSaving = (packed & 1) != 0;
-            // Zone data may carry seconds (local mean time). TimeZoneInfo keeps whole minutes: it truncates the base
-            // offset, and the difference of every other offset from the base, toward zero.
-            long baseSeconds = BaseUtcOffsetSeconds();
-            long offsetSeconds = packed >> 1;
-            return (baseSeconds + (offsetSeconds - baseSeconds) / 60 * 60) * TimeSpan.TicksPerSecond;
+            return NormalizeUtcOffsetSeconds(packed >> 1, BaseUtcOffsetSeconds()) * TimeSpan.TicksPerSecond;
+        }
+
+        // The offset TimeZoneInfo derives from a zone's offset: zone data may carry seconds (local mean time), and
+        // TimeZoneInfo keeps the difference from the base offset as the hours and minutes of a TimeSpan, which drops whole
+        // days and seconds (TZif_CalculateTransitionOffsetFromBase); the result is then held within 14 hours of UTC
+        // (NormalizeAdjustmentRuleOffset).
+        private static long NormalizeUtcOffsetSeconds(long offsetSeconds, long baseSeconds)
+        {
+            long delta = offsetSeconds - baseSeconds;
+            if (delta % 60 != 0)
+            {
+                delta = delta / 3600 % 24 * 3600 + delta / 60 % 60 * 60;
+            }
+            long offset = baseSeconds + delta;
+            const long maxOffsetSeconds = 14 * 3600;
+            return offset > maxOffsetSeconds ? maxOffsetSeconds : offset < -maxOffsetSeconds ? -maxOffsetSeconds : offset;
         }
 
         // The standard offset of the local zone now (TimeZoneInfo.Local.BaseUtcOffset), in whole minutes: the offset
@@ -273,26 +330,38 @@ namespace System
 
         private static int s_baseUtcOffsetMinutes = int.MinValue;
 
-        // The local offset in ticks that applies to the local time localTicks. A local time that occurs twice (when the
-        // clock is set back) or never (when it is set forward) takes the standard offset, the one without daylight
-        // saving time, as TimeZoneInfo.GetUtcOffset does. The candidates are the offsets in force a day before and a
-        // day after; one is valid when converting back with it lands on a UTC instant that has it.
-        private static long UtcOffsetAtLocal(long localTicks)
+        // The local offset in ticks that applies to the local time localTicks, and whether it is a daylight saving
+        // offset. A local time that occurs twice (when the clock is set back) takes the standard offset, the one without
+        // daylight saving time, unless preferDaylight (the kind LocalAmbiguousDst) asks for the daylight one; a local
+        // time that never occurs (when the clock is set forward) takes the standard offset. This is the rule of
+        // TimeZoneInfo.GetUtcOffset and TimeZoneInfo.IsDaylightSavingTime. The candidates are the offsets in force a
+        // day before and a day after; one is valid when converting back with it lands on a UTC instant that has it.
+        private static long UtcOffsetAtLocal(long localTicks, bool preferDaylight, out bool isDaylightSaving)
         {
             long before = UtcOffsetAtUtc(ClampTicks(localTicks - TimeSpan.TicksPerDay), out bool beforeDst);
             long after = UtcOffsetAtUtc(ClampTicks(localTicks + TimeSpan.TicksPerDay), out bool afterDst);
             bool beforeValid = UtcOffsetAtUtc(ClampTicks(localTicks - before), out _) == before;
             bool afterValid = UtcOffsetAtUtc(ClampTicks(localTicks - after), out _) == after;
 
+            bool takeAfter;
             if (before == after || (beforeValid && !afterValid))
             {
-                return before;
+                takeAfter = false;
             }
-            if (afterValid && !beforeValid)
+            else if (afterValid && !beforeValid)
             {
-                return after;
+                takeAfter = true;
             }
-            return beforeDst && !afterDst ? after : before;
+            else if (beforeValid && preferDaylight && beforeDst != afterDst)
+            {
+                takeAfter = afterDst;
+            }
+            else
+            {
+                takeAfter = beforeDst && !afterDst;
+            }
+            isDaylightSaving = takeAfter ? afterDst : beforeDst;
+            return takeAfter ? after : before;
         }
 
         private static long ClampTicks(long ticks)
@@ -305,7 +374,8 @@ namespace System
 
         public static DateTime SpecifyKind(DateTime value, DateTimeKind kind)
         {
-            return new DateTime(value._ticks, kind);
+            ValidateKind(kind);
+            return new DateTime(kind, value._ticks);
         }
 
         public static int Compare(DateTime left, DateTime right)
@@ -325,25 +395,20 @@ namespace System
 
         public static int DaysInMonth(int year, int month)
         {
-            if (year < 1 || year > 9999)
-            {
-                throw new ArgumentOutOfRangeException("year");
-            }
-
             if (month < 1 || month > 12)
             {
-                throw new ArgumentOutOfRangeException("month");
+                throw new ArgumentOutOfRangeException(nameof(month), month, SR.ArgumentOutOfRange_Month);
             }
 
+            // IsLeapYear checks the year.
             int[] days = IsLeapYear(year) ? DaysToMonth366 : DaysToMonth365;
             return days[month] - days[month - 1];
         }
-
         public static bool IsLeapYear(int year)
         {
             if (year < 1 || year > 9999)
             {
-                throw new ArgumentOutOfRangeException("year");
+                throw new ArgumentOutOfRangeException(nameof(year), SR.ArgumentOutOfRange_Year);
             }
 
             return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
@@ -375,14 +440,24 @@ namespace System
 
         public string ToShortTimeString() => DateTimeFormat.Format(this, "t", null);
 
-        public static DateTime operator +(DateTime value, TimeSpan duration)
+        public static DateTime operator +(DateTime d, TimeSpan t)
         {
-            return value.Add(duration);
+            ulong ticks = (ulong)(d._ticks + t.Ticks);
+            if (ticks > MaxTicks)
+            {
+                ThrowDateArithmetic(1);
+            }
+            return new DateTime(d._kind, (long)ticks);
         }
 
-        public static DateTime operator -(DateTime value, TimeSpan duration)
+        public static DateTime operator -(DateTime d, TimeSpan t)
         {
-            return value.Subtract(duration);
+            ulong ticks = (ulong)(d._ticks - t.Ticks);
+            if (ticks > MaxTicks)
+            {
+                ThrowDateArithmetic(1);
+            }
+            return new DateTime(d._kind, (long)ticks);
         }
 
         public static TimeSpan operator -(DateTime left, DateTime right)
@@ -422,48 +497,30 @@ namespace System
 
         private static long DateToTicks(int year, int month, int day)
         {
-            if (year < 1 || year > 9999)
+            if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1)
             {
-                throw new ArgumentOutOfRangeException("year");
-            }
-
-            if (month < 1 || month > 12)
-            {
-                throw new ArgumentOutOfRangeException("month");
+                throw new ArgumentOutOfRangeException(null, SR.ArgumentOutOfRange_BadYearMonthDay);
             }
 
             int[] days = IsLeapYear(year) ? DaysToMonth366 : DaysToMonth365;
-            int daysInMonth = days[month] - days[month - 1];
-            if (day < 1 || day > daysInMonth)
+            if (day > days[month] - days[month - 1])
             {
-                throw new ArgumentOutOfRangeException("day");
+                throw new ArgumentOutOfRangeException(null, SR.ArgumentOutOfRange_BadYearMonthDay);
             }
 
             int previousYear = year - 1;
             int totalDays = previousYear * 365 + previousYear / 4 - previousYear / 100 + previousYear / 400 + days[month - 1] + day - 1;
             return (long)totalDays * TimeSpan.TicksPerDay;
         }
-
         private static long TimeToTicks(int hour, int minute, int second)
         {
-            if (hour < 0 || hour >= 24)
+            if ((uint)hour >= 24 || (uint)minute >= 60 || (uint)second >= 60)
             {
-                throw new ArgumentOutOfRangeException("hour");
-            }
-
-            if (minute < 0 || minute >= 60)
-            {
-                throw new ArgumentOutOfRangeException("minute");
-            }
-
-            if (second < 0 || second >= 60)
-            {
-                throw new ArgumentOutOfRangeException("second");
+                throw new ArgumentOutOfRangeException(null, SR.ArgumentOutOfRange_BadHourMinuteSecond);
             }
 
             return ((long)hour * 3600 + minute * 60 + second) * TimeSpan.TicksPerSecond;
         }
-
         private int GetDatePart(int part)
         {
             int days = (int)(_ticks / TimeSpan.TicksPerDay);
@@ -513,9 +570,9 @@ namespace System
 
         private static int ValidateMillisecond(int millisecond)
         {
-            if (millisecond < 0 || millisecond >= 1000)
+            if ((uint)millisecond >= 1000)
             {
-                throw new ArgumentOutOfRangeException("millisecond");
+                ThrowMillisecondOutOfRange();
             }
 
             return millisecond;
@@ -523,20 +580,18 @@ namespace System
 
         private static void ValidateTicks(long ticks)
         {
-            if (ticks < MinTicks || ticks > MaxTicks)
+            if ((ulong)ticks > MaxTicks)
             {
-                throw new ArgumentOutOfRangeException("ticks");
+                ThrowTicksOutOfRange();
             }
         }
-
         private static void ValidateKind(DateTimeKind kind)
         {
-            if (kind < DateTimeKind.Unspecified || kind > DateTimeKind.Local)
+            if ((uint)kind > (uint)DateTimeKind.Local)
             {
-                throw new ArgumentException("Invalid DateTimeKind value.");
+                ThrowInvalidKind();
             }
         }
-
         private static long AddTicksClamped(long ticks, long value)
         {
             if (value > MaxTicks - ticks)

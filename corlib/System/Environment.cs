@@ -31,13 +31,16 @@ namespace System
         // the VM does not record yet (docs/review/managed-corlib.md, "Exceptions have no stack traces").
         public static void FailFast(string message, Exception exception)
         {
-            string text = "Process terminated." + NewLine + message;
+            string text = "Process terminated." + NewLine + (message ?? FailFastDefaultMessage);
             if (exception != null)
             {
                 text += NewLine + exception.ToString();
             }
             FailFastCore(text);
         }
+
+        // The text CoreCLR writes for a null message (a native resource, with COR_E_FAILFAST).
+        private const string FailFastDefaultMessage = "Runtime operation halted by call to System.Environment.FailFast(). (0x80131623)";
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         private static extern void FailFastCore(string text);

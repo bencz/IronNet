@@ -1,0 +1,16 @@
+main first: 0 null 0 null 0
+Initialized.cctor
+main seeded: 42
+main after: 7 main-name 14 main-pair 30064771072 main-generic 1007
+worker first: 0 null 0 null 0 null 0
+worker seeded: 0
+worker after: 6 worker-name 12 worker-pair 25769803776 worker-generic 1006
+another first: 0 null 0 null 0 null 0
+another seeded: 0
+another after: 7 another-name 14 another-pair 30064771072 another-generic 1007
+main again: 7 main-name 14 main-pair 30064771072 main-generic 1007
+main seeded again: 42
+shared: 20
+cctor runs: 1
+lambda seeded: 0
+main seeded last: 5

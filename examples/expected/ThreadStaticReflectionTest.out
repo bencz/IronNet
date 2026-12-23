@@ -1,0 +1,5 @@
+7 main
+worker 0 null
+worker 11 worker
+7 main True Public, Static
+False Attribute ThreadStaticAttribute

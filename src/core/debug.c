@@ -10,19 +10,6 @@
 #include <stdarg.h>
 #include <time.h>
 
-/* strcasecmp for portability */
-static int iron_strcasecmp(const char *s1, const char *s2)
-{
-    while (*s1 && *s2) {
-        int c1 = (*s1 >= 'A' && *s1 <= 'Z') ? *s1 + 32 : *s1;
-        int c2 = (*s2 >= 'A' && *s2 <= 'Z') ? *s2 + 32 : *s2;
-        if (c1 != c2) return c1 - c2;
-        s1++;
-        s2++;
-    }
-    return *s1 - *s2;
-}
-
 /* ============================================================================
  * Global State
  * ============================================================================ */
@@ -455,7 +442,7 @@ iron_u32 iron_debug_parse_components(const char *str)
         *end = '\0';
         
         for (i = 0; g_component_info[i].name != NULL; i++) {
-            if (iron_strcasecmp(token, g_component_info[i].name) == 0) {
+            if (iron_ascii_compare_ignore_case(token, g_component_info[i].name) == 0) {
                 result |= (iron_u32)g_component_info[i].comp;
                 break;
             }

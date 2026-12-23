@@ -1,0 +1,345 @@
+/*
+ * IronNet CLR Interpreter
+ * ir_opcodes.def - The IronIR instruction set (docs/design/ironir.md, section 5.2)
+ *
+ * One row per IR opcode; the includer defines every row macro. Rows of a family share an operand format and a
+ * handler template (ir_run.c), parameterized by the slot members they read and write and by the rule helper of
+ * ir_arith.h that computes the result.
+ * Operands: A, B, C are the 16-bit fields of the first unit; slots are indices from the frame pointer.
+ *
+ *   IR_BINARY(name, member, helper)         S(A).m = helper(S(B).m, S(C).m)
+ *   IR_SHIFT(name, member, helper)          S(A).m = helper(S(B).m, S(C).i4)
+ *   IR_BINARY_IMM(name, helper)             S(A).i4 = helper(S(B).i4, imm16 C)
+ *   IR_CHECKED(name, member, helper)        S(A).m = helper(S(B).m, S(C).m), or the helper's exception
+ *   IR_UNARY(name, dst, src, helper)        S(A).dst = helper(S(B).src)
+ *   IR_CHECKED_UNARY(name, dst, src, helper) the same, or OverflowException
+ *   IR_COMPARE(name, member, helper)        S(A).i4 = helper(S(B).m, S(C).m)
+ *   IR_BRANCH(name, member, helper)         if helper(S(A).m, S(B).m), go to the instruction disp16 C units away
+ *   IR_BRANCH_IMM(name, helper)             if helper(S(A).i4, imm16 B), the same
+ *   IR_BRANCH1(name, member, taken_if)      if (S(A).m != 0) == taken_if, the same
+ *   IR_LOAD(kind, ctype, member)            a memory read of ctype into S(A).m, one opcode per access family:
+ *       LDFLD_kind A, B, C                  S(A) = field at offset C of the object S(B); null throws
+ *       LDSFLD_kind A [address]             S(A) = the static at address
+ *       LDSFLD_INIT_kind A [field]          the same once field's type is initialized (I.8.9.5, design 10.1): runs the
+ *                                           initializer when it is due, then rewrites itself into LDSFLD_kind with the
+ *                                           field's address
+ *       LDELEM_kind A, B, C                 S(A) = element S(C).i4 of the vector S(B); null and bounds are checked
+ *   IR_STORE(kind, ctype, member, store)    a memory write of S(m) as ctype through store, one opcode per family:
+ *       STFLD_kind A, B, C                  field at offset C of the object S(A) = S(B)
+ *       STSFLD_kind A [address], STSFLD_INIT_kind A [field]    the static = S(A)
+ *       STELEM_kind A, B, C                 element S(B).i4 of the vector S(A) = S(C); a reference store checks the
+ *                                           array's element type (III.4.26, ArrayTypeMismatchException)
+ *   IR_SPECIAL(name, units)                 written out in ir_run.c; units 0 for a variable length
+ *
+ * Field, static and element accesses copy bytes with memcpy, which is defined at any alignment (design 4.5); a value
+ * sits at offset 0 of its slot with its own width, so a store of n bytes copies the first n bytes of the slot.
+ */
+
+/* Wrapping integer arithmetic and float arithmetic (III.3: add, sub, mul, and, or, xor; div and rem on floats). */
+IR_BINARY(ADD_I4, i4, ir_add_i4)
+IR_BINARY(SUB_I4, i4, ir_sub_i4)
+IR_BINARY(MUL_I4, i4, ir_mul_i4)
+IR_BINARY(AND_I4, i4, ir_and_i4)
+IR_BINARY(OR_I4, i4, ir_or_i4)
+IR_BINARY(XOR_I4, i4, ir_xor_i4)
+IR_BINARY(ADD_I8, i8, ir_add_i8)
+IR_BINARY(SUB_I8, i8, ir_sub_i8)
+IR_BINARY(MUL_I8, i8, ir_mul_i8)
+IR_BINARY(AND_I8, i8, ir_and_i8)
+IR_BINARY(OR_I8, i8, ir_or_i8)
+IR_BINARY(XOR_I8, i8, ir_xor_i8)
+IR_BINARY(ADD_R4, r4, ir_add_r4)
+IR_BINARY(SUB_R4, r4, ir_sub_r4)
+IR_BINARY(MUL_R4, r4, ir_mul_r4)
+IR_BINARY(DIV_R4, r4, ir_div_r4)
+IR_BINARY(REM_R4, r4, ir_rem_r4)
+IR_BINARY(ADD_R8, r8, ir_add_r8)
+IR_BINARY(SUB_R8, r8, ir_sub_r8)
+IR_BINARY(MUL_R8, r8, ir_mul_r8)
+IR_BINARY(DIV_R8, r8, ir_div_r8)
+IR_BINARY(REM_R8, r8, ir_rem_r8)
+
+/* Shifts: the count is an int32 (III.3.58, III.3.59, III.3.60). */
+IR_SHIFT(SHL_I4, i4, ir_shl_i4)
+IR_SHIFT(SHR_I4, i4, ir_shr_i4)
+IR_SHIFT(SHR_UN_I4, i4, ir_shr_un_i4)
+IR_SHIFT(SHL_I8, i8, ir_shl_i8)
+IR_SHIFT(SHR_I8, i8, ir_shr_i8)
+IR_SHIFT(SHR_UN_I8, i8, ir_shr_un_i8)
+
+/* int32 operations with a constant right operand of 16 bits. */
+IR_BINARY_IMM(ADD_I4_IMM, ir_add_i4)
+IR_BINARY_IMM(MUL_I4_IMM, ir_mul_i4)
+IR_BINARY_IMM(AND_I4_IMM, ir_and_i4)
+IR_BINARY_IMM(OR_I4_IMM, ir_or_i4)
+IR_BINARY_IMM(XOR_I4_IMM, ir_xor_i4)
+IR_BINARY_IMM(SHL_I4_IMM, ir_shl_i4)
+IR_BINARY_IMM(SHR_I4_IMM, ir_shr_i4)
+IR_BINARY_IMM(SHR_UN_I4_IMM, ir_shr_un_i4)
+
+/* Integer division, remainder and overflow-checked arithmetic, which can throw. */
+IR_CHECKED(DIV_I4, i4, ir_div_i4)
+IR_CHECKED(DIV_UN_I4, i4, ir_div_un_i4)
+IR_CHECKED(REM_I4, i4, ir_rem_i4)
+IR_CHECKED(REM_UN_I4, i4, ir_rem_un_i4)
+IR_CHECKED(ADD_OVF_I4, i4, ir_add_ovf_i4)
+IR_CHECKED(ADD_OVF_UN_I4, i4, ir_add_ovf_un_i4)
+IR_CHECKED(SUB_OVF_I4, i4, ir_sub_ovf_i4)
+IR_CHECKED(SUB_OVF_UN_I4, i4, ir_sub_ovf_un_i4)
+IR_CHECKED(MUL_OVF_I4, i4, ir_mul_ovf_i4)
+IR_CHECKED(MUL_OVF_UN_I4, i4, ir_mul_ovf_un_i4)
+IR_CHECKED(DIV_I8, i8, ir_div_i8)
+IR_CHECKED(DIV_UN_I8, i8, ir_div_un_i8)
+IR_CHECKED(REM_I8, i8, ir_rem_i8)
+IR_CHECKED(REM_UN_I8, i8, ir_rem_un_i8)
+IR_CHECKED(ADD_OVF_I8, i8, ir_add_ovf_i8)
+IR_CHECKED(ADD_OVF_UN_I8, i8, ir_add_ovf_un_i8)
+IR_CHECKED(SUB_OVF_I8, i8, ir_sub_ovf_i8)
+IR_CHECKED(SUB_OVF_UN_I8, i8, ir_sub_ovf_un_i8)
+IR_CHECKED(MUL_OVF_I8, i8, ir_mul_ovf_i8)
+IR_CHECKED(MUL_OVF_UN_I8, i8, ir_mul_ovf_un_i8)
+
+/* Negation and complement. */
+IR_UNARY(NEG_I4, i4, i4, ir_neg_i4)
+IR_UNARY(NEG_I8, i8, i8, ir_neg_i8)
+IR_UNARY(NEG_R4, r4, r4, ir_neg_r4)
+IR_UNARY(NEG_R8, r8, r8, ir_neg_r8)
+IR_UNARY(NOT_I4, i4, i4, ir_not_i4)
+IR_UNARY(NOT_I8, i8, i8, ir_not_i8)
+
+/* Small integers in their homes: widening loads to int32 and truncating stores of one and two bytes. */
+IR_UNARY(LD_I1, i4, i1, ir_ld_i1)
+IR_UNARY(LD_U1, i4, u1, ir_ld_u1)
+IR_UNARY(LD_I2, i4, i2, ir_ld_i2)
+IR_UNARY(LD_U2, i4, u2, ir_ld_u2)
+IR_UNARY(ST_1, u1, i4, ir_st_1)
+IR_UNARY(ST_2, u2, i4, ir_st_2)
+
+/* Conversions of Table III.8: CONV_<source>_<target>, where RUN is conv.r.un; float sources saturate (design 6.5). */
+IR_UNARY(CONV_I4_I1, i4, i4, ir_conv_i4_i1)
+IR_UNARY(CONV_I4_U1, i4, i4, ir_conv_i4_u1)
+IR_UNARY(CONV_I4_I2, i4, i4, ir_conv_i4_i2)
+IR_UNARY(CONV_I4_U2, i4, i4, ir_conv_i4_u2)
+IR_UNARY(CONV_I4_I4, i4, i4, ir_conv_i4_i4)
+IR_UNARY(CONV_I4_U4, i4, i4, ir_conv_i4_u4)
+IR_UNARY(CONV_I4_I8, i8, i4, ir_conv_i4_i8)
+IR_UNARY(CONV_I4_U8, i8, i4, ir_conv_i4_u8)
+IR_UNARY(CONV_I4_R4, r4, i4, ir_conv_i4_r4)
+IR_UNARY(CONV_I4_R8, r8, i4, ir_conv_i4_r8)
+IR_UNARY(CONV_I4_RUN, r8, i4, ir_conv_i4_run)
+IR_UNARY(CONV_I8_I1, i4, i8, ir_conv_i8_i1)
+IR_UNARY(CONV_I8_U1, i4, i8, ir_conv_i8_u1)
+IR_UNARY(CONV_I8_I2, i4, i8, ir_conv_i8_i2)
+IR_UNARY(CONV_I8_U2, i4, i8, ir_conv_i8_u2)
+IR_UNARY(CONV_I8_I4, i4, i8, ir_conv_i8_i4)
+IR_UNARY(CONV_I8_U4, i4, i8, ir_conv_i8_u4)
+IR_UNARY(CONV_I8_I8, i8, i8, ir_conv_i8_i8)
+IR_UNARY(CONV_I8_U8, i8, i8, ir_conv_i8_u8)
+IR_UNARY(CONV_I8_R4, r4, i8, ir_conv_i8_r4)
+IR_UNARY(CONV_I8_R8, r8, i8, ir_conv_i8_r8)
+IR_UNARY(CONV_I8_RUN, r8, i8, ir_conv_i8_run)
+IR_UNARY(CONV_R4_I1, i4, r4, ir_conv_r4_i1)
+IR_UNARY(CONV_R4_U1, i4, r4, ir_conv_r4_u1)
+IR_UNARY(CONV_R4_I2, i4, r4, ir_conv_r4_i2)
+IR_UNARY(CONV_R4_U2, i4, r4, ir_conv_r4_u2)
+IR_UNARY(CONV_R4_I4, i4, r4, ir_conv_r4_i4)
+IR_UNARY(CONV_R4_U4, i4, r4, ir_conv_r4_u4)
+IR_UNARY(CONV_R4_I8, i8, r4, ir_conv_r4_i8)
+IR_UNARY(CONV_R4_U8, i8, r4, ir_conv_r4_u8)
+IR_UNARY(CONV_R4_R4, r4, r4, ir_conv_r4_r4)
+IR_UNARY(CONV_R4_R8, r8, r4, ir_conv_r4_r8)
+IR_UNARY(CONV_R8_I1, i4, r8, ir_conv_r8_i1)
+IR_UNARY(CONV_R8_U1, i4, r8, ir_conv_r8_u1)
+IR_UNARY(CONV_R8_I2, i4, r8, ir_conv_r8_i2)
+IR_UNARY(CONV_R8_U2, i4, r8, ir_conv_r8_u2)
+IR_UNARY(CONV_R8_I4, i4, r8, ir_conv_r8_i4)
+IR_UNARY(CONV_R8_U4, i4, r8, ir_conv_r8_u4)
+IR_UNARY(CONV_R8_I8, i8, r8, ir_conv_r8_i8)
+IR_UNARY(CONV_R8_U8, i8, r8, ir_conv_r8_u8)
+IR_UNARY(CONV_R8_R4, r4, r8, ir_conv_r8_r4)
+IR_UNARY(CONV_R8_R8, r8, r8, ir_conv_r8_r8)
+
+/* Overflow-checked conversions: CONV_OVF_<source>_<target>; I4UN and I8UN read the source as unsigned (.un). */
+IR_CHECKED_UNARY(CONV_OVF_I4_I1, i4, i4, ir_conv_ovf_i4_i1)
+IR_CHECKED_UNARY(CONV_OVF_I4_U1, i4, i4, ir_conv_ovf_i4_u1)
+IR_CHECKED_UNARY(CONV_OVF_I4_I2, i4, i4, ir_conv_ovf_i4_i2)
+IR_CHECKED_UNARY(CONV_OVF_I4_U2, i4, i4, ir_conv_ovf_i4_u2)
+IR_CHECKED_UNARY(CONV_OVF_I4_I4, i4, i4, ir_conv_ovf_i4_i4)
+IR_CHECKED_UNARY(CONV_OVF_I4_U4, i4, i4, ir_conv_ovf_i4_u4)
+IR_CHECKED_UNARY(CONV_OVF_I4_I8, i8, i4, ir_conv_ovf_i4_i8)
+IR_CHECKED_UNARY(CONV_OVF_I4_U8, i8, i4, ir_conv_ovf_i4_u8)
+IR_CHECKED_UNARY(CONV_OVF_I8_I1, i4, i8, ir_conv_ovf_i8_i1)
+IR_CHECKED_UNARY(CONV_OVF_I8_U1, i4, i8, ir_conv_ovf_i8_u1)
+IR_CHECKED_UNARY(CONV_OVF_I8_I2, i4, i8, ir_conv_ovf_i8_i2)
+IR_CHECKED_UNARY(CONV_OVF_I8_U2, i4, i8, ir_conv_ovf_i8_u2)
+IR_CHECKED_UNARY(CONV_OVF_I8_I4, i4, i8, ir_conv_ovf_i8_i4)
+IR_CHECKED_UNARY(CONV_OVF_I8_U4, i4, i8, ir_conv_ovf_i8_u4)
+IR_CHECKED_UNARY(CONV_OVF_I8_I8, i8, i8, ir_conv_ovf_i8_i8)
+IR_CHECKED_UNARY(CONV_OVF_I8_U8, i8, i8, ir_conv_ovf_i8_u8)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_I1, i4, i4, ir_conv_ovf_i4un_i1)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_U1, i4, i4, ir_conv_ovf_i4un_u1)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_I2, i4, i4, ir_conv_ovf_i4un_i2)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_U2, i4, i4, ir_conv_ovf_i4un_u2)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_I4, i4, i4, ir_conv_ovf_i4un_i4)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_U4, i4, i4, ir_conv_ovf_i4un_u4)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_I8, i8, i4, ir_conv_ovf_i4un_i8)
+IR_CHECKED_UNARY(CONV_OVF_I4UN_U8, i8, i4, ir_conv_ovf_i4un_u8)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_I1, i4, i8, ir_conv_ovf_i8un_i1)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_U1, i4, i8, ir_conv_ovf_i8un_u1)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_I2, i4, i8, ir_conv_ovf_i8un_i2)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_U2, i4, i8, ir_conv_ovf_i8un_u2)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_I4, i4, i8, ir_conv_ovf_i8un_i4)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_U4, i4, i8, ir_conv_ovf_i8un_u4)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_I8, i8, i8, ir_conv_ovf_i8un_i8)
+IR_CHECKED_UNARY(CONV_OVF_I8UN_U8, i8, i8, ir_conv_ovf_i8un_u8)
+IR_CHECKED_UNARY(CONV_OVF_R4_I1, i4, r4, ir_conv_ovf_r4_i1)
+IR_CHECKED_UNARY(CONV_OVF_R4_U1, i4, r4, ir_conv_ovf_r4_u1)
+IR_CHECKED_UNARY(CONV_OVF_R4_I2, i4, r4, ir_conv_ovf_r4_i2)
+IR_CHECKED_UNARY(CONV_OVF_R4_U2, i4, r4, ir_conv_ovf_r4_u2)
+IR_CHECKED_UNARY(CONV_OVF_R4_I4, i4, r4, ir_conv_ovf_r4_i4)
+IR_CHECKED_UNARY(CONV_OVF_R4_U4, i4, r4, ir_conv_ovf_r4_u4)
+IR_CHECKED_UNARY(CONV_OVF_R4_I8, i8, r4, ir_conv_ovf_r4_i8)
+IR_CHECKED_UNARY(CONV_OVF_R4_U8, i8, r4, ir_conv_ovf_r4_u8)
+IR_CHECKED_UNARY(CONV_OVF_R8_I1, i4, r8, ir_conv_ovf_r8_i1)
+IR_CHECKED_UNARY(CONV_OVF_R8_U1, i4, r8, ir_conv_ovf_r8_u1)
+IR_CHECKED_UNARY(CONV_OVF_R8_I2, i4, r8, ir_conv_ovf_r8_i2)
+IR_CHECKED_UNARY(CONV_OVF_R8_U2, i4, r8, ir_conv_ovf_r8_u2)
+IR_CHECKED_UNARY(CONV_OVF_R8_I4, i4, r8, ir_conv_ovf_r8_i4)
+IR_CHECKED_UNARY(CONV_OVF_R8_U4, i4, r8, ir_conv_ovf_r8_u4)
+IR_CHECKED_UNARY(CONV_OVF_R8_I8, i8, r8, ir_conv_ovf_r8_i8)
+IR_CHECKED_UNARY(CONV_OVF_R8_U8, i8, r8, ir_conv_ovf_r8_u8)
+
+/* Comparisons (III.3.21-25), sharing the conditions of the branches. */
+IR_COMPARE(CEQ_I4, i4, ir_beq_i4)
+IR_COMPARE(CGT_I4, i4, ir_bgt_i4)
+IR_COMPARE(CGT_UN_I4, i4, ir_bgt_un_i4)
+IR_COMPARE(CLT_I4, i4, ir_blt_i4)
+IR_COMPARE(CLT_UN_I4, i4, ir_blt_un_i4)
+IR_COMPARE(CEQ_I8, i8, ir_beq_i8)
+IR_COMPARE(CGT_I8, i8, ir_bgt_i8)
+IR_COMPARE(CGT_UN_I8, i8, ir_bgt_un_i8)
+IR_COMPARE(CLT_I8, i8, ir_blt_i8)
+IR_COMPARE(CLT_UN_I8, i8, ir_blt_un_i8)
+IR_COMPARE(CEQ_R4, r4, ir_beq_r4)
+IR_COMPARE(CGT_R4, r4, ir_bgt_r4)
+IR_COMPARE(CGT_UN_R4, r4, ir_bgt_un_r4)
+IR_COMPARE(CLT_R4, r4, ir_blt_r4)
+IR_COMPARE(CLT_UN_R4, r4, ir_blt_un_r4)
+IR_COMPARE(CEQ_R8, r8, ir_beq_r8)
+IR_COMPARE(CGT_R8, r8, ir_bgt_r8)
+IR_COMPARE(CGT_UN_R8, r8, ir_bgt_un_r8)
+IR_COMPARE(CLT_R8, r8, ir_blt_r8)
+IR_COMPARE(CLT_UN_R8, r8, ir_blt_un_r8)
+
+/* Compare-and-branch (III.3.5-20), with an int32 constant form. */
+IR_BRANCH(BEQ_I4, i4, ir_beq_i4)
+IR_BRANCH(BNE_UN_I4, i4, ir_bne_un_i4)
+IR_BRANCH(BGE_I4, i4, ir_bge_i4)
+IR_BRANCH(BGT_I4, i4, ir_bgt_i4)
+IR_BRANCH(BLE_I4, i4, ir_ble_i4)
+IR_BRANCH(BLT_I4, i4, ir_blt_i4)
+IR_BRANCH(BGE_UN_I4, i4, ir_bge_un_i4)
+IR_BRANCH(BGT_UN_I4, i4, ir_bgt_un_i4)
+IR_BRANCH(BLE_UN_I4, i4, ir_ble_un_i4)
+IR_BRANCH(BLT_UN_I4, i4, ir_blt_un_i4)
+IR_BRANCH(BEQ_I8, i8, ir_beq_i8)
+IR_BRANCH(BNE_UN_I8, i8, ir_bne_un_i8)
+IR_BRANCH(BGE_I8, i8, ir_bge_i8)
+IR_BRANCH(BGT_I8, i8, ir_bgt_i8)
+IR_BRANCH(BLE_I8, i8, ir_ble_i8)
+IR_BRANCH(BLT_I8, i8, ir_blt_i8)
+IR_BRANCH(BGE_UN_I8, i8, ir_bge_un_i8)
+IR_BRANCH(BGT_UN_I8, i8, ir_bgt_un_i8)
+IR_BRANCH(BLE_UN_I8, i8, ir_ble_un_i8)
+IR_BRANCH(BLT_UN_I8, i8, ir_blt_un_i8)
+IR_BRANCH(BEQ_R4, r4, ir_beq_r4)
+IR_BRANCH(BNE_UN_R4, r4, ir_bne_un_r4)
+IR_BRANCH(BGE_R4, r4, ir_bge_r4)
+IR_BRANCH(BGT_R4, r4, ir_bgt_r4)
+IR_BRANCH(BLE_R4, r4, ir_ble_r4)
+IR_BRANCH(BLT_R4, r4, ir_blt_r4)
+IR_BRANCH(BGE_UN_R4, r4, ir_bge_un_r4)
+IR_BRANCH(BGT_UN_R4, r4, ir_bgt_un_r4)
+IR_BRANCH(BLE_UN_R4, r4, ir_ble_un_r4)
+IR_BRANCH(BLT_UN_R4, r4, ir_blt_un_r4)
+IR_BRANCH(BEQ_R8, r8, ir_beq_r8)
+IR_BRANCH(BNE_UN_R8, r8, ir_bne_un_r8)
+IR_BRANCH(BGE_R8, r8, ir_bge_r8)
+IR_BRANCH(BGT_R8, r8, ir_bgt_r8)
+IR_BRANCH(BLE_R8, r8, ir_ble_r8)
+IR_BRANCH(BLT_R8, r8, ir_blt_r8)
+IR_BRANCH(BGE_UN_R8, r8, ir_bge_un_r8)
+IR_BRANCH(BGT_UN_R8, r8, ir_bgt_un_r8)
+IR_BRANCH(BLE_UN_R8, r8, ir_ble_un_r8)
+IR_BRANCH(BLT_UN_R8, r8, ir_blt_un_r8)
+IR_BRANCH_IMM(BEQ_I4_IMM, ir_beq_i4)
+IR_BRANCH_IMM(BNE_UN_I4_IMM, ir_bne_un_i4)
+IR_BRANCH_IMM(BGE_I4_IMM, ir_bge_i4)
+IR_BRANCH_IMM(BGT_I4_IMM, ir_bgt_i4)
+IR_BRANCH_IMM(BLE_I4_IMM, ir_ble_i4)
+IR_BRANCH_IMM(BLT_I4_IMM, ir_blt_i4)
+IR_BRANCH_IMM(BGE_UN_I4_IMM, ir_bge_un_i4)
+IR_BRANCH_IMM(BGT_UN_I4_IMM, ir_bgt_un_i4)
+IR_BRANCH_IMM(BLE_UN_I4_IMM, ir_ble_un_i4)
+IR_BRANCH_IMM(BLT_UN_I4_IMM, ir_blt_un_i4)
+IR_BRANCH1(BRTRUE_I4, i4, 1)
+IR_BRANCH1(BRFALSE_I4, i4, 0)
+IR_BRANCH1(BRTRUE_I8, i8, 1)
+IR_BRANCH1(BRFALSE_I8, i8, 0)
+
+/* Memory access kinds: 1- and 2-byte integers widened to int32, 4- and 8-byte values copied as they are (int32,
+ * float32, int64, float64, and native ints by the target's pointer width), and object references (P loads, REF
+ * stores), kept apart so the handlers of vectors can check the element type. */
+IR_LOAD(I1, int8_t, i4)
+IR_LOAD(U1, uint8_t, i4)
+IR_LOAD(I2, int16_t, i4)
+IR_LOAD(U2, uint16_t, i4)
+IR_LOAD(X4, int32_t, i4)
+IR_LOAD(X8, int64_t, i8)
+IR_LOAD(P, void *, p)
+IR_STORE(S1, uint8_t, i4, IR_STORE_PLAIN)
+IR_STORE(S2, uint16_t, i4, IR_STORE_PLAIN)
+IR_STORE(S4, int32_t, i4, IR_STORE_PLAIN)
+IR_STORE(S8, int64_t, i8, IR_STORE_PLAIN)
+IR_STORE(REF, void *, p, IR_STORE_REF)
+
+/* MOV A, B copies slot B to slot A. LDC_I4 A, imm32 (one unit, the ri view); LDC_I8, LDC_R4 and LDC_R8 A carry the
+ * constant in the second unit. BR jumps disp16 C units. SWITCH A: the second unit holds the case count n, then n units
+ * of int32 displacements from the SWITCH unit; an index (unsigned) of n or more falls through after the table.
+ * CALL A: the callee's frame starts at slot A, where its arguments are; the second unit points at the call site
+ * (iron_ir_call_site_t). CALL_INIT is CALL guarded by the callee's type initializer (I.8.9.5, design 10.1): it runs the
+ * initializer when it is due and rewrites itself to CALL once the type is initialized. RET A returns slot A; RET_VOID
+ * returns nothing.
+ * CALLVIRT A, B: the call of CALL for a callvirt (III.3.19); B holds IR_CALL_* flags: a null check of the receiver S(A)
+ * and, for a virtual method, the implementation found on the receiver's type through the site's inline cache.
+ * NEWOBJ A, B (and NEWOBJ_INIT, guarded like CALL_INIT): allocates an object of the site's type, moves the constructor
+ * arguments at slot A up one slot, stores the object at slot A and in the hidden slot B, and calls the constructor; the
+ * emitter follows it with MOV A, B and LDNULL B (design 7.1).
+ * LDNULL A; LDSTR A [string]: the interned literal, rooted by the intern table. LDLEN A, B: S(A) = length of the vector
+ * S(B) as a native int. NEWARR A, B [element type]: a vector of S(B).i4 elements. CASTCLASS A, B, C [type site] and
+ * ISINST A, B, C: the tests of III.4.3 and III.4.6 of S(B), C holding IR_MAYBE_DESCRIPTOR. BOX A, B [type]: a box of
+ * the number in S(B). UNBOX_ANY A, B, C [type]: the number in the box S(B), read as access kind C, after the type test
+ * of III.4.33. THROW A: throws S(A) (III.4.34). */
+IR_SPECIAL(MOV, 1)
+IR_SPECIAL(LDC_I4, 1)
+IR_SPECIAL(LDC_I8, 2)
+IR_SPECIAL(LDC_R4, 2)
+IR_SPECIAL(LDC_R8, 2)
+IR_SPECIAL(BR, 1)
+IR_SPECIAL(SWITCH, 0)
+IR_SPECIAL(CALL, 2)
+IR_SPECIAL(CALL_INIT, 2)
+IR_SPECIAL(RET, 1)
+IR_SPECIAL(RET_VOID, 1)
+IR_SPECIAL(CALLVIRT, 2)
+IR_SPECIAL(NEWOBJ, 2)
+IR_SPECIAL(NEWOBJ_INIT, 2)
+IR_SPECIAL(LDNULL, 1)
+IR_SPECIAL(LDSTR, 2)
+IR_SPECIAL(LDLEN, 1)
+IR_SPECIAL(NEWARR, 2)
+IR_SPECIAL(CASTCLASS, 2)
+IR_SPECIAL(ISINST, 2)
+IR_SPECIAL(BOX, 2)
+IR_SPECIAL(UNBOX_ANY, 2)
+IR_SPECIAL(THROW, 1)

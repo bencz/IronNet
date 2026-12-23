@@ -87,9 +87,26 @@ namespace System.Reflection
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern Assembly GetAssemblyCore(Type type);
 
-        public virtual AssemblyName GetName()
+        public virtual AssemblyName GetName() => GetName(copiedName: false);
+
+        public virtual AssemblyName GetName(bool copiedName)
         {
-            return new AssemblyName(FullName);
+            throw new NotImplementedException();
+        }
+
+        // The AssemblyName constructor checks the string, as in .NET (its parameter is assemblyName).
+        public static Assembly Load(string assemblyString)
+        {
+            return Load(new AssemblyName(assemblyString));
+        }
+
+        // Binds the identity as CoreCLR's binder does (iron_domain_bind_assembly): an assembly already loaded or found
+        // beside the application with that name (without case) and culture and at least that version; public key
+        // tokens are not compared. The contract facades (mscorlib, netstandard, System.Runtime) bind to the corlib.
+        public static Assembly Load(AssemblyName assemblyRef)
+        {
+            ArgumentNullException.ThrowIfNull(assemblyRef);
+            return RuntimeAssembly.LoadByName(assemblyRef);
         }
 
         public override string ToString()

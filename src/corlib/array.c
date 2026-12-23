@@ -30,7 +30,7 @@ static iron_result_t get_array_indices(void *array,
     }
 
     rank = iron_array_get_rank(array);
-    if (rank == 0 || rank > 32 || first_index > argument_count) {
+    if (rank == 0 || rank > IRON_ARRAY_MAX_RANK || first_index > argument_count) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid array rank");
     }
 
@@ -75,7 +75,7 @@ static iron_result_t get_array_element_storage(void *array,
                                                iron_runtime_type_t **element_type,
                                                void **storage)
 {
-    iron_i32 indices[32];
+    iron_i32 indices[IRON_ARRAY_MAX_RANK];
     iron_u32 index_count = 0;
     iron_size offset;
     iron_result_t result;
@@ -690,7 +690,9 @@ iron_result_t icall_Array_SetValue(
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_Array_CreateInstance(
+/* Array.CreateInstanceCore(Type elementType, int[] lengths, int[] lowerBounds): the array, with zero lower bounds when
+ * lowerBounds is null, or null when the element type cannot have arrays; Array.CreateInstance checks for null arguments. */
+iron_result_t icall_Array_CreateInstanceCore(
     iron_exec_context_t *ctx,
     iron_stack_value_t *args,
     iron_u32 arg_count,
@@ -702,24 +704,23 @@ iron_result_t icall_Array_CreateInstance(
     void *lower_bound_array;
     const iron_i32 *managed_lengths;
     const iron_i32 *managed_lower_bounds;
-    iron_u32 lengths[32];
-    iron_i32 lower_bounds[32];
+    iron_u32 lengths[IRON_ARRAY_MAX_RANK];
+    iron_i32 lower_bounds[IRON_ARRAY_MAX_RANK];
     iron_u32 rank;
     iron_u32 dimension;
     void *array;
 
-    if (!ctx || !args || !result || (arg_count != 2 && arg_count != 3)) {
+    if (!ctx || !args || !result || arg_count != 3) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array.CreateInstance requires an element type and array bounds");
     }
 
     element_type = (iron_runtime_type_t *)args[0].value.obj;
     length_array = args[1].value.obj;
-    lower_bound_array = arg_count == 3 ? args[2].value.obj : NULL;
-    if (!element_type || !length_array || (arg_count == 3 && !lower_bound_array)) {
+    lower_bound_array = args[2].value.obj;
+    if (!element_type || !length_array) {
         return IRON_ERROR(IRON_ERR_ARGUMENT_NULL, "Array creation arguments cannot be null");
     }
-    if (!iron_domain_is_type_descriptor(ctx->domain, element_type) || element_type->element_type == IRON_TYPE_VOID ||
-        element_type->kind == IRON_KIND_BYREF || element_type->kind == IRON_KIND_POINTER || iron_type_contains_generic_parameters(element_type)) {
+    if (!iron_domain_is_type_descriptor(ctx->domain, element_type) || element_type->kind == IRON_KIND_POINTER) {
         return IRON_ERROR(IRON_ERR_INVALID_TYPE, "The element type cannot be used to create an array");
     }
 
@@ -728,7 +729,7 @@ iron_result_t icall_Array_CreateInstance(
     }
 
     rank = iron_array_get_length(length_array);
-    if (rank == 0 || rank > 32) {
+    if (rank == 0 || rank > IRON_ARRAY_MAX_RANK) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array rank must be between one and thirty-two");
     }
     if (lower_bound_array && (iron_array_get_rank(lower_bound_array) != 1 || iron_array_get_length(lower_bound_array) != rank ||
@@ -749,6 +750,14 @@ iron_result_t icall_Array_CreateInstance(
             (lengths[dimension] > 0 && (iron_i64)lower_bounds[dimension] + (iron_i64)lengths[dimension] - 1 > INT_MAX)) {
             return IRON_ERROR(IRON_ERR_ARITHMETIC_OVERFLOW, "Array bounds exceed the Int32 index range");
         }
+    }
+
+    /* Void, byref and open element types are refused after the bounds, as .NET's InternalCreate does; the managed caller
+     * throws NotSupportedException with the message for the element type. */
+    if (iron_corlib_type_is_void(element_type) || element_type->kind == IRON_KIND_BYREF || iron_type_contains_generic_parameters(element_type)) {
+        result->type = IRON_VAL_OBJ;
+        result->value.obj = NULL;
+        return IRON_SUCCESS;
     }
 
     array_type = rank == 1 && !lower_bound_array ? iron_type_make_array(ctx->domain, element_type, 1) : iron_type_make_mdarray(ctx->domain, element_type, rank);

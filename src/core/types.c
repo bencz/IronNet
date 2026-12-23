@@ -440,3 +440,15 @@ void iron_token_to_string(iron_token_t token, char *buf, iron_size buf_size)
     
     snprintf(buf, buf_size, "%s[0x%06X]", iron_table_name(table), index);
 }
+
+int iron_ascii_compare_ignore_case(const char *left, const char *right)
+{
+    for (;; left++, right++) {
+        int a = *left >= 'A' && *left <= 'Z' ? *left - 'A' + 'a' : (unsigned char)*left;
+        int b = *right >= 'A' && *right <= 'Z' ? *right - 'A' + 'a' : (unsigned char)*right;
+
+        if (a != b || a == 0) {
+            return a - b;
+        }
+    }
+}

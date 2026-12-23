@@ -1,0 +1,20 @@
+B.M,B.W,B.get_P,B.set_P,D.M,D.S,D.V,D.W,D.get_P,D.get_Q,D.set_P,D.set_Q
+B.M,B.W,B.get_P,B.set_P,D.M,D.V,D.get_P,D.get_Q,D.set_P,D.set_Q,E.W
+B.S,D.S
+B.F,D.F
+D.P,D.Q
+St..cctor,St..ctor,St..ctor | St..ctor | St..cctor | 
+D D E D D D
+D 2 1
+.cctor True True True
+Q.cctor 1
+True
+1
+MemberAccessException: Type initializer was not callable.
+TargetParameterCountException: Parameter count mismatch.
+TypeInitializationException: The type initializer for 'Bad' threw an exception. / InvalidOperationException: bad
+TypeInitializationException: The type initializer for 'Bad' threw an exception. / InvalidOperationException: bad
+TypeInitializationException: The type initializer for 'Bad' threw an exception. / InvalidOperationException: bad
+ArgumentException: Handle is not initialized. (Parameter 'type')
+True True True True
+ArgumentNullException: Value cannot be null. (Parameter 'o')

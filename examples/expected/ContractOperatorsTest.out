@@ -1,0 +1,15 @@
+True False False True True True True True
+True False False True False True True False
+False True True False True False
+2024-01-02T03:04:05.0000000+00:00 True True
+-02:00:00 True
+False False
+True True
+||True
+ArgumentNullException value
+InvalidOperationException: This operation must be performed on the same thread as that represented by the Thread instance.
+InvalidOperationException: This operation must be performed on the same thread as that represented by the Thread instance.
+ArgumentNullException: Value cannot be null. (Parameter 'value')
+True True
+InvalidOperationException: This operation must be performed on the same thread as that represented by the Thread instance.
+InvalidOperationException: This operation must be performed on the same thread as that represented by the Thread instance.

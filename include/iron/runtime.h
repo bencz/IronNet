@@ -18,6 +18,7 @@
 #include "forward.h"
 #include "memory.h"
 #include "metadata.h"
+#include "thread.h"
 
 /* ============================================================================
  * Application Domain
@@ -77,6 +78,7 @@ typedef enum iron_well_known_type {
     IRON_WELL_KNOWN_ARRAY_ENUMERATOR,             /* System.Array+ArrayEnumerator */
     IRON_WELL_KNOWN_TYPE_INITIALIZATION_EXCEPTION,
     IRON_WELL_KNOWN_FLAGS_ATTRIBUTE,
+    IRON_WELL_KNOWN_THREAD_STATIC_ATTRIBUTE,
     IRON_WELL_KNOWN_THREAD,                       /* System.Threading.Thread */
     IRON_WELL_KNOWN_RUNTIME_ASSEMBLY,             /* System.Reflection.RuntimeAssembly */
     IRON_WELL_KNOWN_RUNTIME_METHOD_INFO,
@@ -110,6 +112,10 @@ typedef enum iron_well_known_type {
     IRON_WELL_KNOWN_PLATFORM_NOT_SUPPORTED_EXCEPTION,
     IRON_WELL_KNOWN_COUNT
 } iron_well_known_type_t;
+
+/* Frees method->ir; set on the domain by the execution core. Called when the loader frees a method descriptor that
+ * has one, possibly after the execution context is destroyed, so it uses only the domain's allocator. */
+typedef void (*iron_method_ir_release_fn)(iron_runtime_method_t *method);
 
 /* Application domain - isolation boundary */
 struct iron_domain {
@@ -146,7 +152,20 @@ struct iron_domain {
     /* The one execution context running code of this domain. Statics, type initializer results and the per-method
      * caches (strings of ldstr among them) hold objects of that context's heap, so a domain serves one context. */
     iron_exec_context_t *exec_context;
+    iron_method_ir_release_fn method_ir_release;
 
+    /* Guards the type initializer state of every type (static_initializing, static_initialized, static_init_thread,
+     * static_init_exception) for threads that wait without the execution lock; type_init_done is broadcast when an
+     * initializer ends (statics.c). */
+    iron_mutex_t type_init_lock;
+    iron_cond_t type_init_done;
+
+    /* The types with [ThreadStatic] fields, indexed by their thread_static_slot: the block of each thread's
+     * iron_thread_statics_t at that index holds that type's thread statics (statics.c). Grown under the execution
+     * lock. */
+    iron_runtime_type_t **thread_static_types;
+    iron_u32 thread_static_type_count;
+    iron_u32 thread_static_type_capacity;
 };
 
 /* Domain API */
@@ -174,6 +193,9 @@ IRON_API iron_bool iron_domain_bind_context(iron_domain_t *domain, iron_exec_con
 IRON_API void iron_domain_unbind_context(iron_domain_t *domain, iron_exec_context_t *ctx);
 /* The well-known type id of the corlib, loading it on first request; NULL when the corlib does not define it. */
 IRON_API iron_runtime_type_t *iron_domain_well_known_type(iron_domain_t *domain, iron_well_known_type_t id);
+/* Whether the CustomAttribute rows (II.22.10) of parent, a token of module, include an attribute of the well-known
+ * type id. Only an attribute type with id's name is resolved, so the parent's other attributes load nothing. */
+IRON_API iron_bool iron_has_well_known_attribute(iron_module_t *module, iron_token_t parent, iron_well_known_type_t id);
 /* The corlib type an element type names in a signature (System.Int32 for IRON_TYPE_I4, ...); NULL for other kinds. */
 IRON_API iron_runtime_type_t *iron_domain_primitive_type(iron_domain_t *domain, iron_element_type_t element_type);
 
@@ -211,6 +233,23 @@ struct iron_assembly {
     iron_runtime_method_t *methods;
     iron_u32 method_count;
 
+    /* The assemblies the AssemblyRef rows bind to (index = row - 1), bound on first use, and each row's binding state;
+     * one allocation holds both (binding.c) */
+    iron_assembly_t **references;
+    iron_u8 *reference_states;
+    iron_u32 reference_count;
+
+    /* The PropertyMap and EventMap row of each TypeDef, read on first use; indexed by iron_member_list_kind_t
+     * (member_lists.c) */
+    iron_u32 *member_maps[2];
+    /* The TypeDef rows nested in each TypeDef: nested_rows[nested_starts[t] .. nested_starts[t + 1]) (member_lists.c) */
+    iron_u32 *nested_starts;
+    iron_u32 *nested_rows;
+
+    /* Top-level TypeDef rows by namespace and name, built on the first lookup (assembly.c) */
+    iron_hashmap_t type_names;
+    iron_bool type_names_built;
+
     /* Resolved TypeRef rows (index = row - 1), filled on first resolution under the execution lock */
     iron_runtime_type_t **type_ref_cache;
     iron_u32 type_ref_cache_count;
@@ -234,10 +273,41 @@ IRON_API iron_result_t iron_assembly_load_memory(iron_assembly_t **out_assembly,
                                                   const iron_u8 *data,
                                                   iron_size size);
 IRON_API void iron_assembly_free(iron_assembly_t *assembly);
+/* The top-level type namespace_.name that assembly defines, or forwards to another assembly (ExportedType); NULL when
+ * neither. Loads only the type found. */
 IRON_API iron_runtime_type_t *iron_assembly_find_type(iron_assembly_t *assembly,
                                                        const char *namespace_,
                                                        const char *name);
 IRON_API iron_runtime_method_t *iron_assembly_get_entry_point(iron_assembly_t *assembly);
+
+/* The size of a public key token (II.6.2.1.3). */
+#define IRON_PUBLIC_KEY_TOKEN_SIZE 8u
+
+/* An assembly identity to bind (II.6.2.1), as .NET's binder compares it: the name of an AssemblyRef row, or one a
+ * program asks for by display name (Assembly.Load). A NULL, empty or "neutral" culture is the neutral culture; the
+ * version is checked when has_version is set, components a display name leaves out given as 0. The binder does not
+ * compare public key tokens, so the identity has none. */
+typedef struct iron_assembly_name {
+    const char *name;
+    const char *culture;
+    iron_u16 version[4];                  /* major, minor, build, revision */
+    iron_bool has_version;
+} iron_assembly_name_t;
+
+/* The public key token of the size bytes of public_key (a strong-name key blob, II.6.2.1.3): the last 8 bytes of its
+ * SHA-1 hash, in reverse order. */
+IRON_API void iron_public_key_token(const iron_u8 *public_key, iron_size size, iron_u8 token[IRON_PUBLIC_KEY_TOKEN_SIZE]);
+/* The public key token of a strong-named assembly (iron_public_key_token of its public key); IRON_FALSE when the
+ * assembly has no public key. */
+IRON_API iron_bool iron_assembly_get_public_key_token(const iron_assembly_t *assembly, iron_u8 token[IRON_PUBLIC_KEY_TOKEN_SIZE]);
+/* Whether assembly satisfies wanted as .NET's binder decides: the same name (without case) and culture, and a version
+ * at least the one asked for; the public key token is not compared. */
+IRON_API iron_bool iron_assembly_matches_name(const iron_assembly_t *assembly, const iron_assembly_name_t *wanted);
+/* The assembly wanted binds to: one already loaded into domain with that name, the corlib for the contract facades
+ * (mscorlib, netstandard, System.Runtime, System.Private.CoreLib), else <name>.dll loaded from the directory of
+ * requesting (when not NULL), the application directory or a search path, else the domain's load callback. NULL when
+ * none is found or the one found does not match wanted. */
+IRON_API iron_assembly_t *iron_domain_bind_assembly(iron_domain_t *domain, const iron_assembly_name_t *wanted, const iron_assembly_t *requesting);
 IRON_API iron_runtime_method_t *iron_resolve_method_token(iron_assembly_t *assembly, iron_token_t token);
 
 /* ============================================================================
@@ -285,6 +355,10 @@ typedef enum iron_load_level {
     IRON_LOAD_FAILED             /* the load failed and is not retried; resolution returns NULL */
 } iron_load_level_t;
 
+/* The deepest nesting of generic instances IronNet constructs (List<List<int>> nests 2): a bound on the expanding
+ * instantiations II.9.2 forbids. */
+#define IRON_GENERIC_MAX_NESTING 64u
+
 /* The largest array rank IronNet constructs; .NET has the same limit. */
 #define IRON_ARRAY_MAX_RANK 32u
 
@@ -329,8 +403,6 @@ struct iron_runtime_type {
     iron_u32 metadata_size;
     iron_bool layout_computed;
     iron_bool layout_in_progress;         /* set while its instance layout is computed, under the execution lock */
-    iron_u8 gc_reference_state;           /* 0 not known yet, 1 instances hold no managed reference, 2 they do (gc.c) */
-    iron_bool static_layout_pending;      /* a static field of a value type could not be laid out yet; retried on access */
     
     /* Hierarchy */
     iron_runtime_type_t *base_type;
@@ -380,9 +452,15 @@ struct iron_runtime_type {
     iron_u32 interface_map_capacity;
     iron_u8 method_table_state;
     
-    /* Static fields storage */
+    /* The reference slots and finalizer of instances, built by the collector on first use (gc.c) */
+    struct iron_gc_descriptor *gc_descriptor;
+
+    /* Static fields storage, laid out on the first static access (statics.c) */
     void *static_data;
     iron_u32 static_data_size;
+    iron_u32 thread_static_size;          /* bytes of each thread's block of the [ThreadStatic] fields; 0: none */
+    iron_u32 thread_static_slot;          /* the index of that block in iron_thread_statics_t, when the size is not 0 */
+    iron_bool static_layout_computed;     /* unset while a static field's value type cannot be laid out: retried */
     iron_bool static_initializing;
     iron_bool static_initialized;
     iron_thread_context_t *static_init_thread;   /* the thread running the type initializer, while static_initializing */
@@ -429,17 +507,20 @@ IRON_API iron_bool iron_type_is_assignable_to(iron_runtime_type_t *source, iron_
 /* Whether definition is one of the generic interfaces a vector implements (I.8.7.1, II.14.2): IEnumerable`1,
  * ICollection`1, IList`1, IReadOnlyCollection`1, IReadOnlyList`1. */
 IRON_API iron_bool iron_type_is_array_generic_interface(const iron_runtime_type_t *definition);
-IRON_API iron_runtime_method_t *iron_type_find_method_implementation(iron_runtime_type_t *type, const iron_runtime_method_t *contract);
 /* Builds the method table and interface map of type (and of its bases and interfaces) once; later calls return the
  * first result. Fails for a type that did not load and for invalid overrides (a final method overridden). */
 IRON_API iron_result_t iron_type_load_method_table(iron_runtime_type_t *type);
+/* Whether the method table of type is built (iron_type_load_method_table succeeded); reads only, loads nothing. */
+IRON_API iron_bool iron_type_method_table_built(const iron_runtime_type_t *type);
 /* The method a callvirt of method runs on an instance whose exact type is type (III.4.2, II.10.3, II.12.2): the
- * method itself when it is not virtual; for a virtual class method, type's method in its slot; for an interface
- * method, type's implementation from its interface map (exact interface first, then the first variant-compatible one,
- * then default interface methods). A generic method instance gives the implementation instantiated over the same
- * method arguments. NULL when type does not derive from or implement the method's declaring type, when the method
- * has no implementation (abstract, ambiguous defaults), or for interface methods of a vector's generic interfaces
- * (iron_type_is_array_generic_interface), which arrays implement through the VM's array bridges. */
+ * method itself when it is not virtual (or a static method of a class); for a virtual class method, type's method in its
+ * slot; for an interface method, walking from type to its bases, the implementation of the first class that lists the
+ * interface, or else a variance-compatible instance of it, then of interfaces reached only through other interfaces,
+ * then the most specific default interface method; static virtual members of interfaces resolve the same way. A generic
+ * method instance gives the implementation instantiated over the same method arguments. NULL when type does not derive
+ * from or implement the method's declaring type, when the method has no implementation (abstract, ambiguous defaults),
+ * or for interface methods of a vector's generic interfaces (iron_type_is_array_generic_interface), which arrays
+ * implement through the VM's array bridges. */
 IRON_API iron_runtime_method_t *iron_type_find_implementation(iron_runtime_type_t *type, iron_runtime_method_t *method);
 IRON_API iron_bool iron_type_contains_generic_parameters(const iron_runtime_type_t *type);
 IRON_API iron_runtime_type_t *iron_field_resolve_deferred_type(iron_runtime_field_t *field);
@@ -460,6 +541,31 @@ IRON_API void iron_type_append_name(iron_string_builder_t *builder, const iron_r
 IRON_API iron_result_t iron_type_compute_layout(iron_runtime_type_t *type);
 IRON_API iron_result_t iron_type_init_static(iron_runtime_type_t *type,
                                               struct iron_exec_context *ctx);
+
+/* What an instruction does to a type, for the type initializer triggers of I.8.9.5. */
+typedef enum iron_type_init_trigger {
+    IRON_TYPE_INIT_STATIC_FIELD,      /* ldsfld, ldsflda, stsfld */
+    IRON_TYPE_INIT_STATIC_METHOD,     /* call of a static method */
+    IRON_TYPE_INIT_INSTANCE_METHOD,   /* call of an instance or virtual method */
+    IRON_TYPE_INIT_CONSTRUCTOR        /* newobj, or call of a constructor */
+} iron_type_init_trigger_t;
+
+/* Whether trigger must run the initializer of type first (I.8.9.5): a static field access always does; without
+ * beforefieldinit, so do static methods and constructors, and instance methods of a value type. Then call
+ * iron_type_init_static. */
+static inline iron_bool iron_type_init_required(const iron_runtime_type_t *type, iron_type_init_trigger_t trigger)
+{
+    if (!type || type->static_initialized) {
+        return IRON_FALSE;
+    }
+    if (trigger == IRON_TYPE_INIT_STATIC_FIELD) {
+        return IRON_TRUE;
+    }
+    if ((type->attrs & IRON_TYPE_BEFORE_FIELD_INIT) != 0) {
+        return IRON_FALSE;
+    }
+    return trigger != IRON_TYPE_INIT_INSTANCE_METHOD || type->kind == IRON_KIND_VALUETYPE || type->kind == IRON_KIND_ENUM;
+}
 IRON_API iron_runtime_method_t *iron_type_find_method(iron_runtime_type_t *type,
                                                        const char *name);
 IRON_API iron_runtime_field_t *iron_type_find_instance_field(iron_runtime_type_t *type,
@@ -504,6 +610,10 @@ struct iron_runtime_method {
 
     /* Tokens of the body resolved for this method's generic context (src/runtime/token_cache.h) */
     iron_token_cache_t *token_cache;
+
+    /* The method translated by the execution core; NULL until translated. Owned by the execution core, which frees it
+     * through domain->method_ir_release when the loader frees the method. */
+    struct iron_ir_method *ir;
     
     /* Name (interned) */
     const char *name;
@@ -586,9 +696,10 @@ struct iron_runtime_field {
     iron_element_type_t element_type;
     iron_u32 generic_param_index;
     iron_bool field_type_deferred;
+    iron_bool thread_static;  /* a static field marked [ThreadStatic]: one copy per thread (fields.c) */
     
     /* Layout */
-    iron_u32 offset;  /* Offset in instance or static data */
+    iron_u32 offset;  /* Offset in the instance, the type's static data, or each thread's block of thread statics */
     iron_u32 size;
     
     /* Constant value (for literal fields) */
@@ -609,10 +720,44 @@ static inline iron_runtime_type_t *iron_field_get_type(iron_runtime_field_t *fie
     return field->field_type_deferred ? iron_field_resolve_deferred_type(field) : field->field_type;
 }
 
+/* Whether field is a static field with one copy per thread (System.ThreadStaticAttribute): its address comes from
+ * iron_field_get_thread_static_address, never from iron_field_get_address. */
+static inline iron_bool iron_field_is_thread_static(const iron_runtime_field_t *field)
+{
+    return field->thread_static;
+}
+
+/* Whether field is a static field stored in its type's static data or a thread's block: not a literal, which has no
+ * storage (II.22.15), and not one with an RVA, which lives in the image (II.16.3.2). */
+static inline iron_bool iron_field_has_static_storage(const iron_runtime_field_t *field)
+{
+    return (field->attrs & IRON_FIELD_STATIC) != 0 && (field->attrs & (IRON_FIELD_LITERAL | IRON_FIELD_HAS_FIELD_RVA)) == 0;
+}
+
 /* Field API */
 IRON_API iron_runtime_field_t *iron_field_resolve_token(iron_module_t *module,
                                                          iron_token_t token);
+/* The storage of field: in instance for an instance field, in the type's static data or the image (RVA) for a static
+ * one. NULL for a thread-static field, and when the storage is not available (layout pending, allocation failure). */
 IRON_API void *iron_field_get_address(iron_runtime_field_t *field, void *instance);
+
+/* A thread's copies of the [ThreadStatic] fields: blocks[slot] holds the fields of the type whose thread_static_slot
+ * is slot (domain->thread_static_types), zeroed when allocated on the thread's first access; NULL entries are blocks
+ * not allocated yet. Owned by the type loader (statics.c) and reached through iron_thread_context_t.thread_statics. */
+typedef struct iron_thread_statics {
+    void **blocks;
+    iron_u32 count;
+} iron_thread_statics_t;
+
+/* The storage of the thread-static field for thread: the field's offset in thread's block for the field's type,
+ * allocated zeroed on first access. No type initializer runs per thread: the caller triggers the type's initializer
+ * once, as for any static field. NULL when field is not thread static, when its type's static layout is pending, or
+ * when the block cannot be allocated (the caller raises OutOfMemoryException). Called under the execution lock. */
+IRON_API void *iron_field_get_thread_static_address(iron_runtime_field_t *field, iron_thread_context_t *thread);
+
+/* Frees thread's blocks of thread statics and clears thread->thread_statics; safe to call more than once. Called when a
+ * thread context is destroyed, while the domain and its types are alive. */
+IRON_API void iron_thread_statics_release(iron_domain_t *domain, iron_thread_context_t *thread);
 
 /* ============================================================================
  * Runtime Parameter

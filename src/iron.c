@@ -1,42 +1,19 @@
 /*
  * IronNet CLR Interpreter
- * iron.c - Main entry point and high-level API
+ * iron.c - Runtime initialization and the host startup sequence shared by the embedding API and the ironnet host
  */
 
 #include "iron/iron.h"
 #include "iron/corlib.h"
-#include <stdio.h>
 #include <string.h>
-
-/* ============================================================================
- * Global State
- * ============================================================================ */
-
-static iron_bool g_initialized = IRON_FALSE;
-
-/* ============================================================================
- * Initialization
- * ============================================================================ */
 
 iron_result_t iron_init(void)
 {
-    if (g_initialized) {
-        return IRON_SUCCESS;
-    }
-    
-    /* Platform-specific initialization could go here */
-    
-    g_initialized = IRON_TRUE;
     return IRON_SUCCESS;
 }
 
 void iron_shutdown(void)
 {
-    if (!g_initialized) return;
-    
-    /* Cleanup global resources */
-    
-    g_initialized = IRON_FALSE;
 }
 
 const char *iron_version(void)
@@ -44,147 +21,115 @@ const char *iron_version(void)
     return IRON_VERSION_STRING;
 }
 
-/* ============================================================================
- * High-Level Execution API
- * ============================================================================ */
-
-iron_result_t iron_run_assembly(const char *path, int argc, const char **argv,
-                                int *exit_code)
+iron_result_t iron_host_start(iron_host_t *host, const iron_host_config_t *config)
 {
+    iron_domain_config_t domain_config;
     iron_result_t result;
-    iron_domain_t *domain = NULL;
-    iron_assembly_t *assembly = NULL;
-    iron_exec_context_t *ctx = NULL;
-    iron_runtime_method_t *entry_point;
-    iron_domain_config_t config;
-    
-    if (!path || !exit_code) {
-        return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
+
+    if (!host || !config || !config->corlib_path) {
+        return IRON_ERROR(IRON_ERR_NULL_POINTER, "The host needs a configuration with the corlib path");
     }
-    
-    *exit_code = 0;
-    
-    /* Initialize runtime if needed */
-    result = iron_init();
+    memset(host, 0, sizeof(*host));
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "IronNet";
+    domain_config.base_path = config->base_path ? config->base_path : ".";
+    domain_config.assembly_paths = config->search_paths;
+    domain_config.assembly_path_count = config->search_path_count;
+    result = iron_domain_create(&host->domain, &domain_config, config->allocator);
     if (!IRON_RESULT_OK(result)) {
         return result;
     }
-    
-    /* Create domain */
-    memset(&config, 0, sizeof(config));
-    config.name = "DefaultDomain";
-    
-    result = iron_domain_create(&domain, &config, NULL);
+
+    result = iron_exec_create(&host->ctx, host->domain, config->exec_config);
+    if (IRON_RESULT_OK(result)) {
+        result = iron_register_corlib(host->ctx);
+    }
+    /* The corlib is the first assembly of the domain (domain->corlib). */
+    if (IRON_RESULT_OK(result)) {
+        result = iron_domain_load_assembly(host->domain, config->corlib_path, &host->corlib);
+    }
     if (!IRON_RESULT_OK(result)) {
-        return result;
+        iron_host_stop(host);
     }
-    
-    /* Load assembly */
-    result = iron_domain_load_assembly(domain, path, &assembly);
-    if (!IRON_RESULT_OK(result)) {
-        iron_domain_destroy(domain);
-        return result;
-    }
-    
-    /* Get entry point */
-    entry_point = iron_assembly_get_entry_point(assembly);
-    if (!entry_point) {
-        iron_domain_destroy(domain);
-        return IRON_ERROR(IRON_ERR_METHOD_NOT_FOUND, "No entry point found");
-    }
-    
-    /* Create execution context */
-    result = iron_exec_create(&ctx, domain, NULL);
-    if (!IRON_RESULT_OK(result)) {
-        iron_domain_destroy(domain);
-        return result;
-    }
-    
-    /* Register corlib internal calls */
-    result = iron_register_corlib(ctx);
-    if (!IRON_RESULT_OK(result)) {
-        iron_exec_destroy(ctx);
-        iron_domain_destroy(domain);
-        return result;
-    }
-    
-    result = iron_exec_entry_point(ctx, entry_point, argv, argc, exit_code);
-    
-    /* Cleanup */
-    iron_exec_destroy(ctx);
-    iron_domain_destroy(domain);
-    
     return result;
 }
 
-iron_result_t iron_run_assembly_memory(const iron_u8 *data, iron_size size,
-                                       int argc, const char **argv,
-                                       int *exit_code)
+iron_result_t iron_host_run(iron_host_t *host, iron_assembly_t *assembly, int argc, const char **argv, int *exit_code)
 {
-    iron_result_t result;
-    iron_domain_t *domain = NULL;
-    iron_assembly_t *assembly = NULL;
-    iron_exec_context_t *ctx = NULL;
     iron_runtime_method_t *entry_point;
-    iron_domain_config_t config;
-    
-    if (!data || size == 0 || !exit_code) {
+    iron_result_t result;
+
+    if (!host || !host->ctx || !assembly || !exit_code) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
     }
-    
     *exit_code = 0;
-    
-    /* Initialize runtime if needed */
-    result = iron_init();
-    if (!IRON_RESULT_OK(result)) {
-        return result;
-    }
-    
-    /* Create domain */
-    memset(&config, 0, sizeof(config));
-    config.name = "DefaultDomain";
-    
-    result = iron_domain_create(&domain, &config, NULL);
-    if (!IRON_RESULT_OK(result)) {
-        return result;
-    }
-    
-    /* Load assembly from memory */
-    result = iron_domain_load_assembly_memory(domain, data, size, &assembly);
-    if (!IRON_RESULT_OK(result)) {
-        iron_domain_destroy(domain);
-        return result;
-    }
-    
-    /* Get entry point */
     entry_point = iron_assembly_get_entry_point(assembly);
     if (!entry_point) {
-        iron_domain_destroy(domain);
-        return IRON_ERROR(IRON_ERR_METHOD_NOT_FOUND, "No entry point found");
+        return IRON_ERROR(IRON_ERR_METHOD_NOT_FOUND, "The assembly has no entry point");
     }
-    
-    /* Create execution context */
-    result = iron_exec_create(&ctx, domain, NULL);
-    if (!IRON_RESULT_OK(result)) {
-        iron_domain_destroy(domain);
-        return result;
+    result = iron_exec_entry_point(host->ctx, entry_point, argv, argc, exit_code);
+    /* .NET waits for foreground threads only when Main returns; an unhandled exception ends the process at once. */
+    if (IRON_RESULT_OK(result)) {
+        host->abandon = iron_exec_wait_foreground_threads(host->ctx);
     }
-    
-    /* Register corlib internal calls */
-    result = iron_register_corlib(ctx);
-    if (!IRON_RESULT_OK(result)) {
-        iron_exec_destroy(ctx);
-        iron_domain_destroy(domain);
-        return result;
-    }
-    
-    result = iron_exec_entry_point(ctx, entry_point, argv, argc, exit_code);
-    
-    /* Cleanup */
-    iron_exec_destroy(ctx);
-    iron_domain_destroy(domain);
-    
     return result;
 }
 
-/* iron_register_corlib is now implemented in src/corlib/corlib.c */
+void iron_host_stop(iron_host_t *host)
+{
+    if (!host) {
+        return;
+    }
+    if (host->abandon) {
+        iron_exec_abandon(host->ctx);
+    } else {
+        if (host->ctx) {
+            iron_exec_destroy(host->ctx);
+        }
+        if (host->domain) {
+            iron_domain_destroy(host->domain);
+        }
+    }
+    memset(host, 0, sizeof(*host));
+}
+
+/* Starts a host, loads the program from path (or from the image in data), runs it and stops the host. */
+static iron_result_t run_program(const iron_host_config_t *config, const char *path, const iron_u8 *data, iron_size size, int argc, const char **argv,
+                                 int *exit_code)
+{
+    iron_host_t host;
+    iron_assembly_t *assembly;
+    iron_result_t result;
+
+    if (!exit_code) {
+        return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
+    }
+    *exit_code = 0;
+    result = iron_host_start(&host, config);
+    if (!IRON_RESULT_OK(result)) {
+        return result;
+    }
+    result = path ? iron_domain_load_assembly(host.domain, path, &assembly) : iron_domain_load_assembly_memory(host.domain, data, size, &assembly);
+    if (IRON_RESULT_OK(result)) {
+        result = iron_host_run(&host, assembly, argc, argv, exit_code);
+    }
+    iron_host_stop(&host);
+    return result;
+}
+
+iron_result_t iron_run_assembly(const iron_host_config_t *config, const char *path, int argc, const char **argv, int *exit_code)
+{
+    if (!path) {
+        return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
+    }
+    return run_program(config, path, NULL, 0, argc, argv, exit_code);
+}
+
+iron_result_t iron_run_assembly_memory(const iron_host_config_t *config, const iron_u8 *data, iron_size size, int argc, const char **argv, int *exit_code)
+{
+    if (!data || size == 0) {
+        return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
+    }
+    return run_program(config, NULL, data, size, argc, argv, exit_code);
+}

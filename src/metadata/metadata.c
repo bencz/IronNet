@@ -756,9 +756,10 @@ iron_bool iron_metadata_encode_coded(const iron_metadata_t *meta, iron_coded_ind
     return IRON_FALSE;
 }
 
-/* Offset and size of the primary-key column of the sorted tables (II.22) the runtime searches: ClassLayout, Constant,
- * CustomAttribute, FieldRVA, GenericParam, GenericParamConstraint, InterfaceImpl, MethodImpl, MethodSemantics and
- * NestedClass. IRON_FALSE for any other table, which iron_metadata_key_rows then scans whole. */
+/* Offset and size of the primary-key column of each table II.22 requires sorted: ClassLayout, Constant,
+ * CustomAttribute, DeclSecurity, FieldLayout, FieldMarshal, FieldRVA, GenericParam, GenericParamConstraint, ImplMap,
+ * InterfaceImpl, MethodImpl, MethodSemantics and NestedClass. IRON_FALSE for any other table, which
+ * iron_metadata_key_rows then scans whole. */
 static iron_bool sorted_table_key_column(const iron_metadata_t *meta, iron_table_id_t table, iron_u32 *offset, iron_u32 *size)
 {
     switch (table) {
@@ -774,9 +775,25 @@ static iron_bool sorted_table_key_column(const iron_metadata_t *meta, iron_table
             *offset = 0;
             *size = meta->coded_index_sizes[IRON_CODED_HAS_CUSTOM_ATTRIBUTE];
             return IRON_TRUE;
+        case IRON_TABLE_DECL_SECURITY:
+            *offset = 2;
+            *size = meta->coded_index_sizes[IRON_CODED_HAS_DECL_SECURITY];
+            return IRON_TRUE;
+        case IRON_TABLE_FIELD_LAYOUT:
+            *offset = 4;
+            *size = meta->table_index_sizes[IRON_TABLE_FIELD];
+            return IRON_TRUE;
+        case IRON_TABLE_FIELD_MARSHAL:
+            *offset = 0;
+            *size = meta->coded_index_sizes[IRON_CODED_HAS_FIELD_MARSHAL];
+            return IRON_TRUE;
         case IRON_TABLE_FIELD_RVA:
             *offset = 4;
             *size = meta->table_index_sizes[IRON_TABLE_FIELD];
+            return IRON_TRUE;
+        case IRON_TABLE_IMPL_MAP:
+            *offset = 2;
+            *size = meta->coded_index_sizes[IRON_CODED_MEMBER_FORWARDED];
             return IRON_TRUE;
         case IRON_TABLE_GENERIC_PARAM:
             *offset = 4;

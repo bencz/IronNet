@@ -18,16 +18,16 @@ deleted; each finding carries the recipe to reproduce it.
 - Row sizes and coded-index tables match ECMA-335 II.22/II.24.2.6 for all 45 tables, except one wrong tag
   (HasCustomAttribute tag 8).
 - **Performance:** the row API decodes whole rows. Sorted tables are searched with `iron_metadata_key_rows` and member
-  owners with `iron_metadata_list_owner`, both binary searches, but some scans and `iron_assembly_find_type` remain
-  linear.
+  owners with `iron_metadata_list_owner`, both binary searches; top-level types by name, and the property, event and
+  nested-type lists of types, through indexes built once per assembly.
 - **Safety:** PE headers, method bodies and exception sections are read through bounds-checked spans, signature
   decoding has a depth limit, list columns are validated at load, and the type loader rejects metadata cycles. A
   malformed-image test (`iron.images`) checks this under the sanitizers. Field access through a byref or pointer is not
   bounds-checked, so a hostile image can make `stfld` write past an object; a fuzz harness and validation of row counts
   and heap indexes are still missing.
-- **Top risk, compatibility:** `AssemblyRef` and `ExportedType` are never read. Only corlib and the main executable are
-  ever loaded and `-L` does nothing. MemberRef signature matching compares types by simple name, so the wrong overload
-  gets called.
+- **Top risk, compatibility:** MemberRef signature matching compares types by simple name, so the wrong overload gets
+  called. AssemblyRef rows bind and ExportedType forwarders are followed (type-system.md, "Assembly binding is
+  minimal").
 - Conformance gaps: the heap-sizes extra-data bit, `#-` pointer tables for Field/Method/Param, and signed compressed
   integers.
 - Unit tests for PE, metadata and signature decoding are limited to `tests/test_images.c`: malformed-image checks, and
@@ -45,12 +45,13 @@ deleted; each finding carries the recipe to reproduce it.
   because `iron_metadata_init` rejects list columns that decrease. TypeRefs are resolved once per row.
   `tests/test_images.c` (`check_metadata_lookups`) compares both helpers with brute force and checks that
   `iron_metadata_encode_coded` round-trips through `iron_metadata_decode_coded`.
-- Still linear in the type loader (`src/runtime`): FieldLayout (sorted by II.22 but not covered by
-  `iron_metadata_key_rows`, nor are DeclSecurity, FieldMarshal and ImplMap), NestedClass by enclosing class (two passes
-  per type), PropertyMap and EventMap, and `iron_assembly_find_type`, a `strcmp` scan that also loads every type it
-  passes (its first miss loads the whole corlib).
-- Fix: see section 4. Precomputed column offsets with inline column getters, a per-assembly name hash that does not
-  load types, and per-RID token caches for MemberRef, TypeSpec and MethodSpec.
+- `iron_metadata_key_rows` covers every table II.22 requires sorted (FieldLayout, DeclSecurity, FieldMarshal and ImplMap
+  included). The type loader finds top-level types through a per-assembly (namespace, name) index that loads only the
+  type found (`assembly.c`), and the property, event and nested-type lists of a type through per-assembly indexes
+  (`member_lists.c`). Still linear: ExportedType rows by name (`binding.c`), and the owner of a property or event when
+  the image has Ptr tables.
+- Fix: see section 4. Precomputed column offsets with inline column getters, and per-RID token caches for MemberRef,
+  TypeSpec and MethodSpec.
 
 ### [medium] Field access through a pointer with no recorded owner is not bounds-checked
 - Category: hostile-input, memory-safety
@@ -98,27 +99,9 @@ deleted; each finding carries the recipe to reproduce it.
   Console.WriteLine(g.M(new B.Inner())); ``` The C# compiler binds the second call to `M(B.Inner)`, so the output must
   be `A` then `B`. IronNet prints `A` then `A`.
 - Cause: two TypeDef/TypeRef tokens count as equal when namespace and name strings match. The enclosing type and the
-  resolution scope are ignored, and tokens from the same module are not even compared by value first. The same weakness
-  is in `iron_assembly_find_type` (`assembly.c`), which will return a nested type for a top-level name.
+  resolution scope are ignored, and tokens from the same module are not even compared by value first.
 - Fix: compare resolved type identity. Same module means token equality. Otherwise resolve both sides through the
   per-RID TypeRef cache and compare pointers. Custom modifiers must take part in the comparison too.
-
-### [high] `AssemblyRef` and `ExportedType` are never consumed: no reference loading or type forwarding
-- Category: missing-feature
-- Where: no use of `IRON_TABLE_ASSEMBLY_REF`, `IRON_TABLE_EXPORTED_TYPE`, `IRON_TABLE_MODULE_REF` or `IRON_TABLE_FILE`
-  outside `metadata.c` and `types.c`. `iron_domain_add_search_path` (`domain.c`) stores paths that nothing reads.
-  `main.c:326,337` are the only load calls. `type_loader.c` (`resolve_type_ref_uncached`) resolves a TypeRef by scanning
-  all loaded assemblies by name.
-- Status: CONFIRMED (probe).
-- Repro: `Lib.dll` with `A`, `B`, `C` plus `App.exe` referencing it, same directory, `ironnet -L . App.exe`. Result:
-  `Unresolved method: Inner::.ctor (token 0x0A000006)` and `Cannot resolve constructor token`, visible only with
-  `--debug-level warn`. By default nothing is printed.
-- Impact: any program with a second assembly fails. Binaries built against the official reference assemblies point at
-  `System.Runtime` or `netstandard` and depend on `ExportedType` forwarders, so that stated goal is not reachable yet.
-- Fix: resolve `TypeRef.ResolutionScope` properly. AssemblyRef: load by name, version and public key token from the
-  search paths, cached per AssemblyRef RID. ModuleRef and Module: same assembly. TypeRef: nested lookup. Consult
-  `ExportedType` when the target lacks the TypeDef, with a hop limit.
-- This overlaps the loader reviewer's area; it is listed here because the tables are parsed and then dropped.
 
 ### [medium] Signed compressed integers are decoded incorrectly
 - Category: correctness (ECMA-335 II.23.2)
@@ -275,8 +258,8 @@ deleted; each finding carries the recipe to reproduce it.
 
 **Metadata streams and tables**
 - Extra-data bit; FieldPtr, MethodPtr and ParamPtr; deleted-row markers in `#-`; no use of the Sorted vector.
-- Tables parsed but never used by the VM: AssemblyRef, ExportedType, ModuleRef, File, ManifestResource, ImplMap
-  (P/Invoke), FieldMarshal, DeclSecurity. CustomAttribute is used only for `[Flags]` detection (`enum.c:258`).
+- Tables parsed but never used by the VM: ModuleRef, File, ManifestResource, ImplMap (P/Invoke), FieldMarshal,
+  DeclSecurity. CustomAttribute is used only for `[Flags]` detection (`enum.c:258`).
 - No whole-table validation pass for the remaining II.22 rules (row counts, heap index ranges). List columns are checked
   at load, sortedness is recorded per table, and cycles and the `#Strings` heap are checked where the loader meets
   them.
@@ -331,10 +314,9 @@ deleted; each finding carries the recipe to reproduce it.
     indirection.
   - Owner of a child row: `iron_metadata_list_owner` (an upper-bound binary search on the list column for Method and
     Field to TypeDef, Param to MethodDef, Property and Event to their map row).
-  - Enclosing-to-nested index built once from NestedClass.
-- Name lookup: a per-assembly open-addressing hash from (namespace, name) to TypeDef RID for top-level types only, plus
-  ExportedType entries, built in one pass at load with the hash stored in the slot. It replaces
-  `iron_assembly_find_type`'s scan.
+  - Enclosing-to-nested index built once from NestedClass (done: `member_lists.c`).
+- Name lookup: a per-assembly hash from (namespace, name) to TypeDef RID for top-level types (done: `assembly.c`);
+  ExportedType entries could join it.
 - Token caches: flat arrays indexed by RID per module (`void *typeref_cache[rows]`, likewise MemberRef, TypeSpec,
   MethodSpec, StandAloneSig), filled lazily and published atomically.
 - Expected effect: the 60-80% of instructions now spent in row scans drops to noise, and load becomes O(n log n) instead
@@ -372,10 +354,8 @@ deleted; each finding carries the recipe to reproduce it.
 2. Small conformance fixes: signed compressed integers, the extra-data bit, HasCustomAttribute tag 8, storing the Sorted
    vector.
 3. Schema-driven table layout with inline column getters.
-4. List ranges with the Ptr indirection; port the remaining scans of the type loader (FieldLayout, NestedClass by
-   enclosing type, PropertyMap, EventMap).
-5. Type-name hash and per-RID token caches; fix TypeRef resolution to honour ResolutionScope; AssemblyRef loading from
-   the search paths; ExportedType forwarding.
+4. List ranges with the Ptr indirection for Field, Method and Param.
+5. Per-RID token caches.
 6. Unified signature module; port the consumers; delete the five walkers; fix the nested-type identity comparison.
 7. `ldstr` literal table; mmap-backed images.
 8. Unit tests and a fuzz target in CI. Then the missing grammars: custom attribute blobs, marshalling descriptors,

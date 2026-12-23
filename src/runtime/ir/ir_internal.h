@@ -1,0 +1,308 @@
+/*
+ * IronNet CLR Interpreter
+ * ir_internal.h - IronIR data structures shared by the translator (ir_emit.c) and the loop (ir_run.c)
+ *
+ * The layouts are those of docs/design/ironir.md: 8-byte slots (section 4.1), 8-byte instruction units (section 5.1),
+ * frame records kept apart from the slots (section 4.3). None of this is visible outside src/runtime/ir and the
+ * execution core; runtime.h only declares the pointer iron_runtime_method_t::ir.
+ */
+
+#ifndef IRON_IR_INTERNAL_H
+#define IRON_IR_INTERNAL_H
+
+#include "iron/exec.h"
+#include <stdint.h>
+#include <string.h>
+
+/* A frame slot. A value sits at offset 0 with its own width, so a narrower value occupies the same bytes on little-
+ * and big-endian hosts; the alignment is on the member because C11 has no aligned typedefs. */
+typedef struct iron_ir_slot {
+    _Alignas(8) union {
+        int32_t i4;
+        int64_t i8;
+        float r4;
+        double r8;
+        void *p;
+        int8_t i1;
+        uint8_t u1;
+        int16_t i2;
+        uint16_t u2;
+    } v;
+} iron_ir_slot_t;
+_Static_assert(sizeof(iron_ir_slot_t) == 8 && _Alignof(iron_ir_slot_t) == 8, "slots are 8 bytes, 8-aligned");
+
+/* An instruction unit: an opcode with three 16-bit operands, an opcode with one operand and a 32-bit immediate, or a
+ * whole 64-bit or pointer operand. */
+typedef struct iron_ir_unit {
+    _Alignas(8) union {
+        struct { uint16_t op; uint16_t a; uint16_t b; uint16_t c; } r;
+        struct { uint16_t op; uint16_t a; int32_t i; } ri;
+        int64_t i8;
+        double r8;
+        int32_t i4;
+        float r4;
+        void *p;
+    } u;
+} iron_ir_unit_t;
+_Static_assert(sizeof(iron_ir_unit_t) == 8 && _Alignof(iron_ir_unit_t) == 8, "units are 8 bytes, 8-aligned");
+
+typedef enum iron_ir_opcode {
+#define IR_BINARY(name, member, helper) IR_OP_##name,
+#define IR_SHIFT(name, member, helper) IR_OP_##name,
+#define IR_BINARY_IMM(name, helper) IR_OP_##name,
+#define IR_CHECKED(name, member, helper) IR_OP_##name,
+#define IR_UNARY(name, dst, src, helper) IR_OP_##name,
+#define IR_CHECKED_UNARY(name, dst, src, helper) IR_OP_##name,
+#define IR_COMPARE(name, member, helper) IR_OP_##name,
+#define IR_BRANCH(name, member, helper) IR_OP_##name,
+#define IR_BRANCH_IMM(name, helper) IR_OP_##name,
+#define IR_BRANCH1(name, member, taken_if) IR_OP_##name,
+#define IR_LOAD(kind, ctype, member) IR_OP_LDFLD_##kind, IR_OP_LDSFLD_##kind, IR_OP_LDSFLD_INIT_##kind, IR_OP_LDELEM_##kind,
+#define IR_STORE(kind, ctype, member, store) IR_OP_STFLD_##kind, IR_OP_STSFLD_##kind, IR_OP_STSFLD_INIT_##kind, IR_OP_STELEM_##kind,
+#define IR_SPECIAL(name, units) IR_OP_##name,
+#include "ir_opcodes.def"
+#undef IR_BINARY
+#undef IR_SHIFT
+#undef IR_BINARY_IMM
+#undef IR_CHECKED
+#undef IR_UNARY
+#undef IR_CHECKED_UNARY
+#undef IR_COMPARE
+#undef IR_BRANCH
+#undef IR_BRANCH_IMM
+#undef IR_BRANCH1
+#undef IR_LOAD
+#undef IR_STORE
+#undef IR_SPECIAL
+    IR_OP_COUNT
+} iron_ir_opcode_t;
+
+/* The memory access kinds of the IR_LOAD and IR_STORE rows, in row order: what a field, static, element or box access
+ * reads or writes. */
+typedef enum iron_ir_access {
+#define IR_LOAD(kind, ctype, member) IR_ACCESS_##kind,
+#define IR_STORE(kind, ctype, member, store) IR_ACCESS_##kind,
+#define IR_BINARY(name, member, helper)
+#define IR_SHIFT(name, member, helper)
+#define IR_BINARY_IMM(name, helper)
+#define IR_CHECKED(name, member, helper)
+#define IR_UNARY(name, dst, src, helper)
+#define IR_CHECKED_UNARY(name, dst, src, helper)
+#define IR_COMPARE(name, member, helper)
+#define IR_BRANCH(name, member, helper)
+#define IR_BRANCH_IMM(name, helper)
+#define IR_BRANCH1(name, member, taken_if)
+#define IR_SPECIAL(name, units)
+#include "ir_opcodes.def"
+#undef IR_BINARY
+#undef IR_SHIFT
+#undef IR_BINARY_IMM
+#undef IR_CHECKED
+#undef IR_UNARY
+#undef IR_CHECKED_UNARY
+#undef IR_COMPARE
+#undef IR_BRANCH
+#undef IR_BRANCH_IMM
+#undef IR_BRANCH1
+#undef IR_LOAD
+#undef IR_STORE
+#undef IR_SPECIAL
+    IR_ACCESS_COUNT
+} iron_ir_access_t;
+
+/* How a value is held in a slot: the C type an instruction reads and writes. Native int is IR_REP_I8 on 64-bit
+ * targets and IR_REP_I4 on 32-bit ones (design 5.2). */
+typedef enum iron_ir_rep {
+    IR_REP_I4,
+    IR_REP_I8,
+    IR_REP_R4,
+    IR_REP_R8,
+    IR_REP_REF,                    /* an object reference (the p member) */
+    IR_REP_VOID
+} iron_ir_rep_t;
+
+#define IR_REP_NATIVE (sizeof(void *) == 8 ? IR_REP_I8 : IR_REP_I4)
+
+/* Whether a value of element type is a native int on the stack: native ints, unmanaged and function pointers. */
+static inline iron_bool iron_ir_is_native_int(iron_element_type_t element_type)
+{
+    return element_type == IRON_TYPE_I || element_type == IRON_TYPE_U || element_type == IRON_TYPE_PTR || element_type == IRON_TYPE_FNPTR;
+}
+
+/* Memory whose first byte is 8-aligned whatever the allocator gives (design 4.5: the core allocator ignores alignment,
+ * and m68k's C ABI aligns 8-byte types to 2): an allocation of size + 8 bytes, of which *data is the aligned part. */
+typedef struct iron_ir_block {
+    void *block;
+    iron_size block_size;
+    void *data;
+} iron_ir_block_t;
+
+static inline iron_bool iron_ir_block_alloc(iron_allocator_t *allocator, iron_size size, iron_ir_block_t *block)
+{
+    iron_u8 *memory = size <= (iron_size)-1 - 8u ? (iron_u8 *)iron_alloc(allocator, size + 8u) : NULL;
+
+    block->block = memory;
+    block->block_size = size + 8u;
+    block->data = memory ? memory + ((8u - ((uintptr_t)memory & 7u)) & 7u) : NULL;
+    return memory != NULL;
+}
+
+static inline void iron_ir_block_free(iron_allocator_t *allocator, iron_ir_block_t *block)
+{
+    if (block->block) {
+        iron_free(allocator, block->block, block->block_size);
+    }
+    block->block = NULL;
+    block->data = NULL;
+}
+
+/* A call instruction's target (CALL, CALL_INIT, CALLVIRT, NEWOBJ, NEWOBJ_INIT). method is the method called: the
+ * one the instruction names, or for a virtual call the implementation found for the receiver type `type` (a monomorphic
+ * inline cache, design 7.2). ir is NULL until the first call translates method; a method IronIR does not run (an
+ * internal call, a runtime-implemented delegate method, a method the translator does not support yet) keeps it NULL,
+ * sets native and is called through the old interpreter's call path with its arguments marshaled to tagged values
+ * (design 7.10). For NEWOBJ, type is the class allocated. */
+typedef struct iron_ir_call_site {
+    struct iron_ir_method *ir;
+    iron_runtime_method_t *method;
+    iron_runtime_method_t *declared;   /* the method the instruction names */
+    iron_runtime_type_t *type;
+    iron_u32 arg_slots;                /* argument slots of method, `this` included */
+    iron_bool native;
+} iron_ir_call_site_t;
+
+/* A type operand with its cache (CASTCLASS, ISINST): the last receiver types that passed and failed the test, so a
+ * repeated test does not search the type hierarchy again. */
+typedef struct iron_ir_type_site {
+    iron_runtime_type_t *type;
+    iron_runtime_type_t *pass;
+    iron_runtime_type_t *fail;
+} iron_ir_type_site_t;
+
+/* The temporaries holding object references at one IR offset (design 4.4): count slot indices from
+ * iron_ir_method::shape_slots[first]. Shapes are sorted by unit; an offset without a shape has none. */
+typedef struct iron_ir_shape {
+    iron_u32 unit;
+    iron_u32 first;
+    iron_u32 count;
+} iron_ir_shape_t;
+
+/* A translated method. One allocation holds this header, the code, the sites, the GC maps and the argument kinds. */
+struct iron_ir_method {
+    iron_ir_unit_t *code;
+    iron_u32 arg_slots;            /* arguments, from slot 0, `this` first */
+    iron_u32 local_slots;          /* locals and hidden locals, after the arguments; zeroed at entry */
+    iron_u32 frame_slots;          /* arguments, locals, hidden locals and temporaries */
+    iron_runtime_method_t *method;
+    iron_ir_call_site_t *sites;
+    iron_u32 site_count;
+    iron_ir_type_site_t *type_sites;
+    iron_u32 type_site_count;
+    iron_u16 *ref_homes;           /* the frame descriptor: argument, local and hidden slots holding object references */
+    iron_u32 ref_home_count;
+    iron_ir_shape_t *shapes;
+    iron_u32 shape_count;
+    iron_u16 *shape_slots;
+    iron_u8 *arg_reps;             /* iron_ir_rep_t of each argument, for entries from tagged values */
+    iron_u8 return_rep;
+    iron_allocator_t *allocator;
+    iron_ir_block_t memory;        /* the allocation holding all of the above */
+};
+
+/* Flags of CALLVIRT (field B): the receiver is checked for null; the target is found on the receiver's type; the
+ * receiver may be a runtime type descriptor rather than a heap object (its static class admits System.Type), so its
+ * type is found through iron_managed_reference_get_type instead of the object header. The last flag is also field C
+ * of CASTCLASS and ISINST. */
+#define IR_CALL_NULL_CHECK 0x01u
+#define IR_CALL_VIRTUAL 0x02u
+#define IR_MAYBE_DESCRIPTOR 0x04u
+
+/* Length in units of every call instruction: a callee returns to the instruction after its caller's call. */
+#define IR_CALL_UNITS 2
+
+/* Every store of an object reference into managed memory: the one place of the write barrier of roadmap Stage 3
+ * (design 4.4); a plain store today. The address may be misaligned in packed layouts. */
+#define IR_STORE_REF(owner, address, value) ((void)(owner), memcpy((address), &(value), sizeof(void *)))
+#define IR_STORE_PLAIN(owner, address, value) ((void)(owner), memcpy((address), &(value), sizeof(value)))
+
+/* A frame record (design 4.3): one per activation of a translated method, in a stack of record chunks apart from the
+ * slots, so a callee's arguments can be the caller's temporaries. */
+typedef struct iron_ir_frame {
+    struct iron_ir_method *ir;
+    iron_ir_slot_t *fp;
+    iron_ir_unit_t *pc;                   /* where the frame resumes once its callee returns */
+    struct iron_ir_frame *caller;         /* the record below, possibly of an outer activation; NULL at the bottom */
+    iron_ir_slot_t *ret;                  /* where RET stores the return value */
+    iron_ir_slot_t *slot_limit;           /* end of the slot chunk holding fp */
+    struct iron_ir_frame *record_limit;   /* end of the record chunk holding this record */
+    struct iron_ir_chunk *slot_chunk;     /* the chunks themselves, for the slow paths that open the next one */
+    struct iron_ir_chunk *record_chunk;
+    iron_u32 flags;
+} iron_ir_frame_t;
+
+/* The record that started an activation (iron_ir_execute): its RET leaves the loop. */
+#define IR_FRAME_ENTRY 0x01u
+
+/* The IronIR state of a thread: its frame stack. */
+struct iron_ir_thread {
+    iron_ir_frame_t *top;          /* the innermost record while the loop runs code outside IronIR, else stale */
+    struct iron_ir_chunk *slot_chunks;
+    struct iron_ir_chunk *record_chunks;
+    iron_size reserved;            /* bytes of every chunk, against ctx->ir_stack_limit */
+    iron_allocator_t *allocator;
+};
+
+/* The type of argument index of method, `this` first for an instance method (its declaring type). */
+static inline iron_runtime_type_t *iron_ir_argument_type(const iron_runtime_method_t *method, iron_u32 index)
+{
+    if ((method->attrs & IRON_METHOD_STATIC) == 0) {
+        if (index == 0) {
+            return method->declaring_type;
+        }
+        index--;
+    }
+    return method->params && method->params[index] ? method->params[index]->param_type : NULL;
+}
+
+/* Whether op is a call instruction: during the call, its arguments (from slot A on) belong to the callee's frame. */
+static inline iron_bool iron_ir_is_call(iron_u32 op)
+{
+    return op == IR_OP_CALL || op == IR_OP_CALL_INIT || op == IR_OP_CALLVIRT || op == IR_OP_NEWOBJ || op == IR_OP_NEWOBJ_INIT;
+}
+
+/* The shape of ir at unit, NULL when no temporary holds a reference there (a binary search; GC time only). */
+const iron_ir_shape_t *iron_ir_find_shape(const struct iron_ir_method *ir, iron_u32 unit);
+
+/* The representation of a value of type in a frame, small integers and enums travelling as int32; IR_REP_VOID for
+ * void and for every type IronIR does not translate yet (managed pointers, value types other than numbers). */
+iron_ir_rep_t iron_ir_type_rep(const iron_runtime_type_t *type);
+
+/* Whether method's signature alone rules out IronIR today (exception clauses, synchronized or vararg, a value-type
+ * `this`, an argument or return value that is neither a number nor an object reference); checked before the front end
+ * runs. NULL when not, else the reason. */
+const char *iron_ir_unsupported_signature(iron_runtime_method_t *method);
+
+/* Translates method (design section 3); NULL when it cannot be translated yet, with reason set to a static text. Runs
+ * under the execution lock; resolves tokens in the method's generic context. */
+struct iron_ir_method *iron_ir_translate(iron_thread_context_t *thread, iron_runtime_method_t *method, const char **reason);
+
+/* Frees a method's IR (domain->method_ir_release). */
+void iron_ir_release_method(iron_runtime_method_t *method);
+
+/* The IR of method for execution: translated on first use; NULL when IronIR does not run it, which is remembered.
+ * Runs under the execution lock. */
+struct iron_ir_method *iron_ir_prepare(iron_thread_context_t *thread, iron_runtime_method_t *method);
+
+/* Runs ir with tagged arguments as the old interpreter passes them, and stores a tagged result; the calling thread
+ * holds the execution lock. Returns IRON_ERR_EXCEPTION with the thread's current exception set when an exception
+ * leaves the method. */
+iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_method *ir, const iron_stack_value_t *args,
+                              iron_u32 arg_count, iron_stack_value_t *result);
+
+/* Whether args can enter ir: every argument a plain number or an object reference, as the parameter expects. */
+iron_bool iron_ir_arguments_supported(const struct iron_ir_method *ir, const iron_stack_value_t *args, iron_u32 arg_count);
+
+/* Frees the IronIR state of a thread (frame chunks). */
+void iron_ir_thread_destroy(iron_thread_context_t *thread);
+
+#endif /* IRON_IR_INTERNAL_H */

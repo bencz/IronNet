@@ -1,3 +1,9 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Threading/Thread.cs
+// (adapted for IronNet: the culture members and their checks; starting, joining and the thread state are IronNet's,
+// over the runtime's threads).
+
 using System.Runtime.CompilerServices;
 
 namespace System.Threading
@@ -17,6 +23,10 @@ namespace System.Threading
         // The thread's current cultures (CultureInfo.CurrentCulture and CurrentUICulture); null selects the default.
         internal Globalization.CultureInfo _currentCulture;
         internal Globalization.CultureInfo _currentUICulture;
+
+        // Cultures set on the thread before it starts; they replace the flowed ones when it starts, as .NET's StartHelper.
+        private Globalization.CultureInfo _startCulture;
+        private Globalization.CultureInfo _startUICulture;
 
         // Debug.IndentLevel, which .NET keeps per thread.
         internal int _debugIndentLevel;
@@ -43,6 +53,60 @@ namespace System.Threading
 
         public int ManagedThreadId => _managedThreadId;
 
+        public Globalization.CultureInfo CurrentCulture
+        {
+            get
+            {
+                RequireCurrentThread();
+                return Globalization.CultureInfo.CurrentCulture;
+            }
+            set
+            {
+                if (this != CurrentThread)
+                {
+                    _startCulture = ValidateCultureForUnstartedThread(value);
+                    return;
+                }
+                Globalization.CultureInfo.CurrentCulture = value;
+            }
+        }
+
+        public Globalization.CultureInfo CurrentUICulture
+        {
+            get
+            {
+                RequireCurrentThread();
+                return Globalization.CultureInfo.CurrentUICulture;
+            }
+            set
+            {
+                if (this != CurrentThread)
+                {
+                    _startUICulture = ValidateCultureForUnstartedThread(value);
+                    return;
+                }
+                Globalization.CultureInfo.CurrentUICulture = value;
+            }
+        }
+
+        private void RequireCurrentThread()
+        {
+            if (this != CurrentThread)
+            {
+                throw new InvalidOperationException(SR.Thread_Operation_RequiresCurrentThread);
+            }
+        }
+
+        private Globalization.CultureInfo ValidateCultureForUnstartedThread(Globalization.CultureInfo value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            if (_started)
+            {
+                throw new InvalidOperationException(SR.Thread_Operation_RequiresCurrentThread);
+            }
+            return value;
+        }
+
         public bool IsAlive
         {
             get
@@ -51,7 +115,43 @@ namespace System.Threading
             }
         }
 
-        public bool IsBackground { get; set; }
+        // Kept here until Start; afterwards the runtime's thread holds it, so that the process does not wait for a
+        // background thread at exit.
+        private bool _isBackground;
+
+        public bool IsBackground
+        {
+            get
+            {
+                ThrowIfDeadState();
+                int state = GetIsBackgroundCore();
+                return state < 0 ? _isBackground : state != 0;
+            }
+            set
+            {
+                ThrowIfDeadState();
+                if (!SetIsBackgroundCore(value))
+                {
+                    _isBackground = value;
+                }
+            }
+        }
+
+        private void ThrowIfDeadState()
+        {
+            if (_started && !IsAlive)
+            {
+                throw new ThreadStateException(SR.ThreadState_Dead_State);
+            }
+        }
+
+        // The flag of the runtime's thread: 1 or 0, or -1 when the thread has not been started.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private extern int GetIsBackgroundCore();
+
+        // Sets the flag of the runtime's thread; false when the thread has not been started.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private extern bool SetIsBackgroundCore(bool isBackground);
 
         // The priority relative to Normal, so that the zeroed field of a Thread object the runtime creates without running
         // a constructor (the main thread) reads as Normal.
@@ -110,7 +210,15 @@ namespace System.Threading
             bool hasParameter = _paramStart != null;
             _started = true;
             FlowedCultures.Capture().ApplyTo(this);
-            StartInternal(start, hasParameter && parameterSupplied ? parameter : null, hasParameter);
+            if (_startCulture != null)
+            {
+                _currentCulture = _startCulture;
+            }
+            if (_startUICulture != null)
+            {
+                _currentUICulture = _startUICulture;
+            }
+            StartInternal(start, hasParameter && parameterSupplied ? parameter : null, hasParameter, _isBackground);
         }
 
         public void Join()
@@ -156,7 +264,7 @@ namespace System.Threading
         }
 
         [MethodImpl(MethodImplOptions.InternalCall)]
-        private extern void StartInternal(Delegate start, object parameter, bool hasParameter);
+        private extern void StartInternal(Delegate start, object parameter, bool hasParameter, bool isBackground);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         private extern bool GetIsAliveInternal();

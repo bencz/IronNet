@@ -37,12 +37,19 @@ namespace System.Reflection
         public override bool Equals(object obj)
         {
             MemberInfo other = obj as MemberInfo;
-            return other != null && GetType() == other.GetType() && _handle == other._handle;
+            return other is not null && GetType() == other.GetType() && _handle == other._handle;
         }
 
         public override int GetHashCode()
         {
             return _handle.GetHashCode();
         }
+
+        public static bool operator ==(MemberInfo left, MemberInfo right)
+        {
+            return ReferenceEquals(left, right) || (left is not null && right is not null && left.Equals(right));
+        }
+
+        public static bool operator !=(MemberInfo left, MemberInfo right) => !(left == right);
     }
 }

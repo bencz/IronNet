@@ -8,138 +8,6 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct sha1_state {
-    iron_u32 words[5];
-    iron_u64 byte_count;
-    iron_u8 block[64];
-    iron_u32 block_size;
-} sha1_state_t;
-
-static iron_u32 rotate_left(iron_u32 value, iron_u32 count)
-{
-    return (value << count) | (value >> (32 - count));
-}
-
-static void sha1_process_block(sha1_state_t *state, const iron_u8 *block)
-{
-    iron_u32 schedule[80];
-    iron_u32 a;
-    iron_u32 b;
-    iron_u32 c;
-    iron_u32 d;
-    iron_u32 e;
-    iron_u32 index;
-
-    for (index = 0; index < 16; index++) {
-        schedule[index] = ((iron_u32)block[index * 4] << 24) |
-                          ((iron_u32)block[index * 4 + 1] << 16) |
-                          ((iron_u32)block[index * 4 + 2] << 8) |
-                          (iron_u32)block[index * 4 + 3];
-    }
-    for (index = 16; index < 80; index++) {
-        schedule[index] = rotate_left(schedule[index - 3] ^ schedule[index - 8] ^ schedule[index - 14] ^ schedule[index - 16], 1);
-    }
-
-    a = state->words[0];
-    b = state->words[1];
-    c = state->words[2];
-    d = state->words[3];
-    e = state->words[4];
-
-    for (index = 0; index < 80; index++) {
-        iron_u32 function;
-        iron_u32 constant;
-        iron_u32 temporary;
-
-        if (index < 20) {
-            function = (b & c) | ((~b) & d);
-            constant = 0x5A827999U;
-        } else if (index < 40) {
-            function = b ^ c ^ d;
-            constant = 0x6ED9EBA1U;
-        } else if (index < 60) {
-            function = (b & c) | (b & d) | (c & d);
-            constant = 0x8F1BBCDCU;
-        } else {
-            function = b ^ c ^ d;
-            constant = 0xCA62C1D6U;
-        }
-
-        temporary = rotate_left(a, 5) + function + e + constant + schedule[index];
-        e = d;
-        d = c;
-        c = rotate_left(b, 30);
-        b = a;
-        a = temporary;
-    }
-
-    state->words[0] += a;
-    state->words[1] += b;
-    state->words[2] += c;
-    state->words[3] += d;
-    state->words[4] += e;
-}
-
-static void sha1_initialize(sha1_state_t *state)
-{
-    memset(state, 0, sizeof(*state));
-    state->words[0] = 0x67452301U;
-    state->words[1] = 0xEFCDAB89U;
-    state->words[2] = 0x98BADCFEU;
-    state->words[3] = 0x10325476U;
-    state->words[4] = 0xC3D2E1F0U;
-}
-
-static void sha1_update(sha1_state_t *state, const iron_u8 *data, iron_u32 size)
-{
-    iron_u32 copied;
-
-    state->byte_count += size;
-    while (size != 0) {
-        copied = 64 - state->block_size;
-        if (copied > size) {
-            copied = size;
-        }
-
-        memcpy(state->block + state->block_size, data, copied);
-        state->block_size += copied;
-        data += copied;
-        size -= copied;
-
-        if (state->block_size == 64) {
-            sha1_process_block(state, state->block);
-            state->block_size = 0;
-        }
-    }
-}
-
-static void sha1_finalize(sha1_state_t *state, iron_u8 digest[20])
-{
-    iron_u64 bit_count;
-    iron_u32 index;
-
-    bit_count = state->byte_count * 8;
-    state->block[state->block_size++] = 0x80;
-    if (state->block_size > 56) {
-        memset(state->block + state->block_size, 0, 64 - state->block_size);
-        sha1_process_block(state, state->block);
-        state->block_size = 0;
-    }
-
-    memset(state->block + state->block_size, 0, 56 - state->block_size);
-    for (index = 0; index < 8; index++) {
-        state->block[63 - index] = (iron_u8)(bit_count >> (index * 8));
-    }
-    sha1_process_block(state, state->block);
-
-    for (index = 0; index < 5; index++) {
-        digest[index * 4] = (iron_u8)(state->words[index] >> 24);
-        digest[index * 4 + 1] = (iron_u8)(state->words[index] >> 16);
-        digest[index * 4 + 2] = (iron_u8)(state->words[index] >> 8);
-        digest[index * 4 + 3] = (iron_u8)state->words[index];
-    }
-}
-
 static iron_assembly_t *assembly_from_managed_object(void *managed_object)
 {
     iron_runtime_field_t *handle_field;
@@ -259,31 +127,6 @@ static iron_bool ascii_names_equal(const char *left, const char *right, iron_boo
     return *left == *right;
 }
 
-static void format_public_key_token(const iron_assembly_t *assembly, char token[17])
-{
-    static const char hex[] = "0123456789abcdef";
-    sha1_state_t state;
-    iron_u8 digest[20];
-    iron_u32 index;
-
-    if (!assembly->public_key || assembly->public_key_size == 0) {
-        memcpy(token, "null", 5);
-        return;
-    }
-
-    sha1_initialize(&state);
-    sha1_update(&state, assembly->public_key, assembly->public_key_size);
-    sha1_finalize(&state, digest);
-    for (index = 0; index < 8; index++) {
-        iron_u8 value;
-
-        value = digest[19 - index];
-        token[index * 2] = hex[value >> 4];
-        token[index * 2 + 1] = hex[value & 0x0F];
-    }
-    token[16] = '\0';
-}
-
 iron_result_t icall_Assembly_GetExecutingAssembly(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_thread_context_t *thread;
@@ -329,39 +172,150 @@ iron_result_t icall_Assembly_GetAssembly(iron_exec_context_t *ctx, iron_stack_va
     return return_managed_assembly(ctx, type->module ? type->module->assembly : NULL, result);
 }
 
-iron_result_t icall_RuntimeAssembly_get_FullName(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+/* RuntimeAssembly.GetSimpleName(): the assembly's name (II.22.2). */
+iron_result_t icall_RuntimeAssembly_GetSimpleName(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_assembly_t *assembly;
     iron_result_t argument_result;
-    char public_key_token[17];
-    char full_name[512];
-    const char *culture;
-    int written;
 
     argument_result = get_assembly_argument(args, arg_count, &assembly);
     if (!IRON_RESULT_OK(argument_result) || !result) {
-        return !IRON_RESULT_OK(argument_result) ? argument_result : IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Assembly.FullName requires a result slot");
+        return !IRON_RESULT_OK(argument_result) ? argument_result : IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Assembly.GetSimpleName requires a result slot");
     }
-
-    format_public_key_token(assembly, public_key_token);
-    culture = assembly->culture && assembly->culture[0] ? assembly->culture : "neutral";
-    written = snprintf(full_name,
-                       sizeof(full_name),
-                       "%s, Version=%u.%u.%u.%u, Culture=%s, PublicKeyToken=%s",
-                       assembly->name ? assembly->name : "",
-                       assembly->major_version,
-                       assembly->minor_version,
-                       assembly->build_number,
-                       assembly->revision_number,
-                       culture,
-                       public_key_token);
-    if (written < 0 || (iron_size)written >= sizeof(full_name)) {
-        return IRON_ERROR(IRON_ERR_BUFFER_OVERFLOW, "Assembly.FullName exceeded its formatting buffer");
-    }
-
     result->type = IRON_VAL_OBJ;
-    result->value.obj = iron_string_new_utf8(ctx, full_name);
-    return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate Assembly.FullName");
+    result->value.obj = iron_string_new_utf8(ctx, assembly->name ? assembly->name : "");
+    return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the assembly name");
+}
+
+/* RuntimeAssembly.GetCultureName(): the assembly's culture, "" for the neutral culture. */
+iron_result_t icall_RuntimeAssembly_GetCultureName(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_assembly_t *assembly;
+    iron_result_t argument_result;
+
+    argument_result = get_assembly_argument(args, arg_count, &assembly);
+    if (!IRON_RESULT_OK(argument_result) || !result) {
+        return !IRON_RESULT_OK(argument_result) ? argument_result : IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Assembly.GetCultureName requires a result slot");
+    }
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = iron_string_new_utf8(ctx, assembly->culture ? assembly->culture : "");
+    return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the assembly culture");
+}
+
+/* RuntimeAssembly.GetVersionCore(): major, minor, build and revision as the 16-bit fields of a long, major highest. */
+iron_result_t icall_RuntimeAssembly_GetVersionCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_assembly_t *assembly;
+    iron_result_t argument_result;
+
+    (void)ctx;
+    argument_result = get_assembly_argument(args, arg_count, &assembly);
+    if (!IRON_RESULT_OK(argument_result) || !result) {
+        return !IRON_RESULT_OK(argument_result) ? argument_result : IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Assembly.GetVersionCore requires a result slot");
+    }
+    result->type = IRON_VAL_I64;
+    result->value.i64 = (iron_i64)(((iron_u64)assembly->major_version << 48) | ((iron_u64)assembly->minor_version << 32) |
+                                   ((iron_u64)assembly->build_number << 16) | (iron_u64)assembly->revision_number);
+    return IRON_SUCCESS;
+}
+
+/* RuntimeAssembly.GetPublicKeyCore(): a copy of the assembly's public key (II.22.2), empty when it has none. */
+iron_result_t icall_RuntimeAssembly_GetPublicKeyCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_assembly_t *assembly;
+    iron_result_t argument_result;
+    iron_runtime_type_t *byte_type;
+    iron_u32 size;
+    void *array;
+
+    argument_result = get_assembly_argument(args, arg_count, &assembly);
+    if (!IRON_RESULT_OK(argument_result) || !result) {
+        return !IRON_RESULT_OK(argument_result) ? argument_result : IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Assembly.GetPublicKeyCore requires a result slot");
+    }
+    size = assembly->public_key ? assembly->public_key_size : 0;
+    byte_type = iron_domain_primitive_type(ctx->domain, IRON_TYPE_U1);
+    array = byte_type ? iron_gc_alloc_array(ctx, byte_type, size) : NULL;
+    if (!array) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the assembly public key");
+    }
+    if (size != 0) {
+        memcpy(iron_array_get_data(array), assembly->public_key, size);
+    }
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = array;
+    return IRON_SUCCESS;
+}
+
+/* AssemblyNameHelpers.ComputePublicKeyTokenCore(byte[] publicKey, byte[] token): the token of a validated key blob,
+ * written into the 8-byte token array (iron_public_key_token, II.6.2.1.3). */
+iron_result_t icall_AssemblyNameHelpers_ComputePublicKeyTokenCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    void *key;
+    void *token;
+
+    (void)ctx;
+    if (!args || arg_count < 2) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ComputePublicKeyTokenCore requires a key and a token array");
+    }
+    key = iron_corlib_object_argument(&args[0]);
+    token = iron_corlib_object_argument(&args[1]);
+    if (!key || !token || iron_array_get_length(token) != IRON_PUBLIC_KEY_TOKEN_SIZE) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ComputePublicKeyTokenCore requires a key and an 8-byte token array");
+    }
+    iron_public_key_token((const iron_u8 *)iron_array_get_const_data(key), iron_array_get_length(key), (iron_u8 *)iron_array_get_data(token));
+    if (result) {
+        result->type = IRON_VAL_VOID;
+    }
+    return IRON_SUCCESS;
+}
+
+/* RuntimeAssembly.LoadCore(string name, string culture, int major, int minor, int build, int revision): the assembly
+ * iron_domain_bind_assembly binds the identity to, or null. A negative major asks for no version, a negative build or
+ * revision for any. Public key tokens play no part in binding, as in CoreCLR. */
+iron_result_t icall_RuntimeAssembly_LoadCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_assembly_name_t wanted;
+    iron_assembly_t *assembly;
+    char *name;
+    char *culture;
+    iron_u32 index;
+
+    if (!ctx || !args || arg_count < 6 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Assembly.LoadCore requires an identity and a result slot");
+    }
+    if (!iron_corlib_object_argument(&args[0])) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Assembly.LoadCore requires a name");
+    }
+
+    memset(&wanted, 0, sizeof(wanted));
+    wanted.has_version = args[2].value.i32 >= 0;
+    for (index = 0; index < 4; index++) {
+        iron_i32 component = args[2 + index].value.i32;
+
+        wanted.version[index] = (iron_u16)(component < 0 ? 0 : component);
+    }
+    name = iron_string_to_utf8(ctx, iron_corlib_object_argument(&args[0]));
+    culture = iron_corlib_object_argument(&args[1]) ? iron_string_to_utf8(ctx, iron_corlib_object_argument(&args[1])) : NULL;
+    if (!name || (iron_corlib_object_argument(&args[1]) && !culture)) {
+        if (name) {
+            iron_free(ctx->allocator, name, strlen(name) + 1);
+        }
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to convert the assembly identity");
+    }
+    wanted.name = name;
+    wanted.culture = culture;
+    assembly = iron_domain_bind_assembly(ctx->domain, &wanted, NULL);
+    iron_free(ctx->allocator, name, strlen(name) + 1);
+    if (culture) {
+        iron_free(ctx->allocator, culture, strlen(culture) + 1);
+    }
+
+    if (!assembly) {
+        result->type = IRON_VAL_OBJ;
+        result->value.obj = NULL;
+        return IRON_SUCCESS;
+    }
+    return return_managed_assembly(ctx, assembly, result);
 }
 
 iron_result_t icall_RuntimeAssembly_get_Location(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
@@ -527,11 +481,19 @@ static void *create_reflection_object(iron_exec_context_t *ctx, iron_well_known_
     return managed_object;
 }
 
+/* Instance constructors and the type initializer, which reflection presents as ConstructorInfo. The kind of a method of
+ * a generic instantiation may be unset, so the reserved names (II.10.5.1, II.10.5.3) decide too. */
+static iron_bool method_is_constructor(const iron_runtime_method_t *method)
+{
+    return method->kind == IRON_METHOD_CONSTRUCTOR || method->kind == IRON_METHOD_STATIC_CONSTRUCTOR ||
+           (method->name && (strcmp(method->name, ".ctor") == 0 || strcmp(method->name, ".cctor") == 0));
+}
+
 void *iron_reflection_create_method_info(iron_exec_context_t *ctx, iron_runtime_method_t *method)
 {
     iron_well_known_type_t managed_type_id;
 
-    managed_type_id = method && method->kind == IRON_METHOD_CONSTRUCTOR ? IRON_WELL_KNOWN_RUNTIME_CONSTRUCTOR_INFO : IRON_WELL_KNOWN_RUNTIME_METHOD_INFO;
+    managed_type_id = method && method_is_constructor(method) ? IRON_WELL_KNOWN_RUNTIME_CONSTRUCTOR_INFO : IRON_WELL_KNOWN_RUNTIME_METHOD_INFO;
     return create_reflection_object(ctx, managed_type_id, method);
 }
 
@@ -660,36 +622,16 @@ static iron_bool member_scope_matches(iron_u16 attributes, iron_u32 binding_flag
     return IRON_TRUE;
 }
 
-static iron_bool method_signatures_equal(iron_runtime_method_t *left, iron_runtime_method_t *right)
+/* An inherited method is left out only when it is virtual and a derived class overrides it: the reflected type's method
+ * table runs another method in its slot. A method a derived class hides by name and signature (new, or a new slot) stays,
+ * as in .NET's RuntimeType member cache. */
+static iron_bool method_is_overridden(iron_runtime_type_t *type, iron_runtime_method_t *candidate)
 {
-    iron_u32 parameter_index;
-
-    if (!left || !right || strcmp(left->name, right->name) != 0 || left->param_count != right->param_count ||
-        ((left->attrs ^ right->attrs) & IRON_METHOD_STATIC) != 0) {
+    if ((candidate->attrs & IRON_METHOD_VIRTUAL) == 0 || !IRON_RESULT_OK(iron_type_load_method_table(type)) || !candidate->has_slot ||
+        candidate->slot >= type->vtable_count) {
         return IRON_FALSE;
     }
-    if (!IRON_RESULT_OK(iron_method_load_signature(left)) || !IRON_RESULT_OK(iron_method_load_signature(right))) {
-        return IRON_FALSE;
-    }
-
-    for (parameter_index = 0; parameter_index < left->param_count; parameter_index++) {
-        if (left->params[parameter_index]->param_type != right->params[parameter_index]->param_type) {
-            return IRON_FALSE;
-        }
-    }
-    return IRON_TRUE;
-}
-
-static iron_bool method_is_hidden(iron_runtime_method_t **methods, iron_u32 method_count, iron_runtime_method_t *candidate)
-{
-    iron_u32 method_index;
-
-    for (method_index = 0; method_index < method_count; method_index++) {
-        if (method_signatures_equal(methods[method_index], candidate)) {
-            return IRON_TRUE;
-        }
-    }
-    return IRON_FALSE;
+    return type->vtable[candidate->slot].implementation != candidate;
 }
 
 static iron_result_t collect_methods(iron_exec_context_t *ctx,
@@ -732,9 +674,10 @@ static iron_result_t collect_methods(iron_exec_context_t *ctx,
                 continue;
             }
 
-            is_constructor = method->kind == IRON_METHOD_CONSTRUCTOR || strcmp(method->name, ".ctor") == 0;
-            if (is_constructor != constructors || strcmp(method->name, ".cctor") == 0 || !member_visibility_matches(method->attrs, binding_flags) ||
-                !member_scope_matches(method->attrs, binding_flags, inherited) || (!constructors && inherited && method_is_hidden(methods, method_count, method))) {
+            /* The type initializer is a constructor too: GetConstructors lists it under BindingFlags.Static. */
+            is_constructor = method_is_constructor(method);
+            if (is_constructor != constructors || !member_visibility_matches(method->attrs, binding_flags) ||
+                !member_scope_matches(method->attrs, binding_flags, inherited) || (!constructors && inherited && method_is_overridden(type, method))) {
                 continue;
             }
 
@@ -785,18 +728,6 @@ iron_result_t icall_Type_GetConstructors(iron_exec_context_t *ctx, iron_stack_va
     return collect_methods(ctx, type, (iron_u32)args[1].value.i32 | REFLECTION_BIND_DECLARED_ONLY, IRON_TRUE, result);
 }
 
-static iron_bool field_is_hidden(iron_runtime_field_t **fields, iron_u32 field_count, iron_runtime_field_t *candidate)
-{
-    iron_u32 field_index;
-
-    for (field_index = 0; field_index < field_count; field_index++) {
-        if (fields[field_index]->name && candidate->name && strcmp(fields[field_index]->name, candidate->name) == 0) {
-            return IRON_TRUE;
-        }
-    }
-    return IRON_FALSE;
-}
-
 iron_result_t icall_Type_GetFields(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_runtime_type_t *type;
@@ -840,8 +771,8 @@ iron_result_t icall_Type_GetFields(iron_exec_context_t *ctx, iron_stack_value_t 
             iron_runtime_field_t *field;
 
             field = current->fields[field_index];
-            if (!field || !field->name || !member_visibility_matches(field->attrs, binding_flags) || !member_scope_matches(field->attrs, binding_flags, inherited) ||
-                (inherited && field_is_hidden(fields, field_count, field))) {
+            /* Inherited fields stay even when a derived field has the same name, as in .NET. */
+            if (!field || !field->name || !member_visibility_matches(field->attrs, binding_flags) || !member_scope_matches(field->attrs, binding_flags, inherited)) {
                 continue;
             }
             fields[field_count++] = field;
@@ -1530,7 +1461,8 @@ static iron_result_t invoke_reflected_method(iron_exec_context_t *ctx,
     parameter_objects = parameter_array ? (void **)iron_array_get_data(parameter_array) : NULL;
 
     is_static = (method->attrs & IRON_METHOD_STATIC) != 0;
-    is_constructor = method->kind == IRON_METHOD_CONSTRUCTOR || (method->name && strcmp(method->name, ".ctor") == 0);
+    /* Type initializers never get here: RuntimeConstructorInfo runs them through RuntimeHelpers.RunClassConstructor. */
+    is_constructor = method_is_constructor(method) && !is_static;
     if (is_constructor && !target) {
         iron_stack_value_t target_value;
 
@@ -1634,7 +1566,8 @@ static iron_result_t invoke_reflected_method(iron_exec_context_t *ctx,
             invoke_args[first_parameter + parameter_index].type = IRON_VAL_BYREF;
             invoke_args[first_parameter + parameter_index].value.byref.ptr = byref_storage[parameter_index];
         } else {
-            operation_result = managed_object_to_stack_value(ctx, parameter_objects[parameter_index], parameter_type, IRON_FALSE, &invoke_args[first_parameter + parameter_index]);
+            /* A null argument of a value type passes the default value (RuntimeType.CheckValue). */
+            operation_result = managed_object_to_stack_value(ctx, parameter_objects[parameter_index], parameter_type, IRON_TRUE, &invoke_args[first_parameter + parameter_index]);
             if (!IRON_RESULT_OK(operation_result)) {
                 free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
                 return operation_result;
@@ -1684,7 +1617,7 @@ static iron_result_t invoke_reflected_method(iron_exec_context_t *ctx,
         result->value.obj = invoke_result.type == IRON_VAL_OBJ && invoke_result.value.obj ? invoke_result.value.obj : target;
     } else {
         result->value.obj = NULL;
-        if (method->return_type->element_type != IRON_TYPE_VOID && !iron_stack_value_box(ctx, method->return_type, &invoke_result, &result->value.obj)) {
+        if (!iron_corlib_type_is_void(method->return_type) && !iron_stack_value_box(ctx, method->return_type, &invoke_result, &result->value.obj)) {
             free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
             return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to box a reflection invocation result");
         }
@@ -1775,7 +1708,15 @@ static iron_result_t get_reflected_field_address(iron_exec_context_t *ctx, iron_
         if (!IRON_RESULT_OK(initialization_result)) {
             return initialization_result;
         }
-        *address = iron_field_get_address(field, NULL);
+        if (iron_field_is_thread_static(field)) {
+            /* The calling thread's copy of a [ThreadStatic] field. */
+            *address = iron_field_get_thread_static_address(field, iron_exec_get_current_thread(ctx));
+            if (!*address) {
+                return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Cannot allocate the thread's static field storage");
+            }
+        } else {
+            *address = iron_field_get_address(field, NULL);
+        }
     } else {
         iron_runtime_type_t *target_type;
 
@@ -2239,4 +2180,36 @@ iron_result_t icall_Delegate_GetMethodCore(iron_exec_context_t *ctx, iron_stack_
     result->type = IRON_VAL_OBJ;
     result->value.obj = iron_reflection_create_method_info(ctx, method);
     return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to create the method reflection object");
+}
+
+/* Delegate.BindCore(Type delegateType, object target, MethodInfo method): the delegate iron_delegate_bind creates, or
+ * null when the method does not bind to the delegate type (II.14.6). Every shape is allowed here: Delegate.Bind has
+ * already applied the restrictions of the CreateDelegate family. */
+iron_result_t icall_Delegate_BindCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_type_t *delegate_type;
+    iron_runtime_method_t *method;
+    void *delegate_object;
+    iron_result_t status;
+
+    if (!ctx || !args || arg_count < 3 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Delegate.BindCore requires a delegate type, a target, a method and a result slot");
+    }
+    delegate_type = (iron_runtime_type_t *)iron_corlib_object_argument(&args[0]);
+    method = (iron_runtime_method_t *)reflection_descriptor_from_object(iron_corlib_object_argument(&args[2]));
+    if (!delegate_type || !method || !iron_domain_is_type_descriptor(ctx->domain, delegate_type)) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Delegate.BindCore received no delegate type or method");
+    }
+
+    delegate_object = NULL;
+    status = iron_delegate_bind(ctx, delegate_type, iron_corlib_object_argument(&args[1]), method, IRON_TRUE, &delegate_object);
+    if (status.error == IRON_ERR_INVALID_SIGNATURE) {
+        delegate_object = NULL;
+    } else if (!IRON_RESULT_OK(status)) {
+        return status;
+    }
+
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = delegate_object;
+    return IRON_SUCCESS;
 }

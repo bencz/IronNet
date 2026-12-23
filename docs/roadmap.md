@@ -67,22 +67,34 @@ Reports: [type-system](review/type-system.md), [pe-metadata](review/pe-metadata.
 3. Method tables per ECMA-335 II.10.3 and interface maps per II.12.2 (newslot, final, MethodImpl, variance, default
    interface methods, array interfaces); `callvirt` by slot.
 4. Static initialization: precise and `beforefieldinit` triggers, a parked cross-thread wait instead of the yield
-   loop; thread statics; RVA statics aliasing the image.
+   loop; thread statics; RVA statics aliasing the image. Done in the loader: the triggers (`iron_type_init_required`),
+   the parked wait, RVA statics, and per-thread storage of `[ThreadStatic]` fields
+   (`iron_field_get_thread_static_address`, marked by the GC); both engines run the triggers at calls and `newobj`;
+   the old interpreter and reflection reach thread statics through that address (IronIR does not translate static
+   field accesses yet). Remaining: a wait record per type.
 5. Metadata access: schema-driven inline column getters, binary search over the sorted tables not covered yet
    (FieldLayout, DeclSecurity, FieldMarshal, ImplMap), a type-name hash per assembly, per-row token caches, one
    depth-limited signature module replacing the five walkers, and
-   MemberRef signatures matched on resolved types rather than simple names.
+   MemberRef signatures matched on resolved types rather than simple names. Done: the sorted-table searches, the
+   type-name index, the per-method token caches, MemberRef matching on resolved types for methods and fields, and the
+   loader's signature module (`signature.c`). Remaining: the resolvers of `exec.c` that duplicate it
+   (type-system.md, Duplicated resolvers), function-pointer types, and the column getters.
 6. Assembly binding: AssemblyRef resolution through facades, loaded assemblies and probe paths; ExportedType
-   forwarding; one startup path shared by `src/iron.c` and `src/main.c`.
+   forwarding; one startup path shared by `src/iron.c` and `src/main.c`. Done, with CoreCLR's culture and version
+   checks and a binder for `Assembly.Load` (`iron_domain_bind_assembly`). Remaining: multi-module assemblies.
 7. Managed `RuntimeType` objects instead of raw descriptors.
 8. Value model fixes that do not wait for Stage 2: one native-int representation, saturating float-to-int conversion,
-   64-bit indices and lengths, `constrained.` boxing rule.
+   64-bit indices and lengths, `constrained.` boxing rule. Done: saturating conversions in both engines
+   (`src/runtime/ir/ir_arith.h`, `examples/ConversionSaturationTest.cs`).
 
 ## Stage 2: execution core
 
 Reports: [perf-interpreter](review/perf-interpreter.md), sections 4 and 5;
-[interpreter-semantics](review/interpreter-semantics.md), section 4. Design: [design/ironir.md](design/ironir.md)
-(planned, under review), which also gives the migration order.
+[interpreter-semantics](review/interpreter-semantics.md), section 4. Design: [design/ironir.md](design/ironir.md),
+which also gives the migration order. State: migration steps 1 and 2 are in (the front end, the translator, the loop
+and the frame stack, for static methods over numbers without exception clauses, beside the old interpreter, selected
+with `--engine`); items 1 to 3 below are done for that subset only, and the GC root enumeration hook exists but has
+nothing to enumerate yet. Next is step 3 (fields, arrays, objects).
 
 1. Preparation pass: basic blocks, abstract stack typing, validation (operands, branch targets, stack depth, value
    categories, entry into exception regions, prefix combinations, `InvalidProgramException`), resolved operands
@@ -104,7 +116,8 @@ token resolution leaves the hot path.
 
 ## Stage 3: memory manager
 
-Report: [gc-memory](review/gc-memory.md), sections 4 and 5.
+Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.md](design/gc.md) (planned, under
+review), which also gives the migration order.
 
 1. Two-word object header (method table, sync word with thin lock, hash or monitor index); precomputed GC descriptors.
 2. Size-class heap in aligned chunks, thread-local allocation, O(1) address-to-object lookup, large-object space,
@@ -134,7 +147,8 @@ Report: [managed-corlib](review/managed-corlib.md), sections 3 to 5; [native-cor
 
 1. Contract-shape fixes that unblock netstandard2.0 binaries. Done: `Chars` indexers, dictionary enumerator structs,
    `Interlocked.CompareExchange<T>`, exception constructors, primitives' `Equals`/`GetHashCode`/`IFormattable`,
-   delegate equality, `Task.Result`, `IConvertible`, `Decimal`. Remaining: `Type : MemberInfo` (needs a managed
+   delegate equality, `Task.Result`, `IConvertible`, `Decimal`, the reflection equality operators and the members of
+   `examples/ContractOperatorsTest.cs`. Remaining: `Type : MemberInfo` (needs a managed
    `RuntimeType` from the VM).
 2. Assembly split: `System.Private.CoreLib` for what the VM knows; generated forwarder facades for `netstandard`,
    `mscorlib`, `System.Runtime` and the other contract assemblies.
@@ -148,9 +162,10 @@ Report: [managed-corlib](review/managed-corlib.md), sections 3 to 5; [native-cor
 4. Native bulk primitives for loops over raw memory. Done: string search, compare, hash, copy and fill
    (`SpanHelpers`), number digit loops. Next: transcoding, array fast paths; `Span<T>` first in its portable form, then
    with byref fields.
-5. Reflection beyond member lookup: custom attribute decoding, `MethodInfo.Invoke` binder rules with
-   `TargetInvocationException`, manifest resources, serialization support, and the `System.Reflection.Emit` surface of
-   the contract.
+5. Reflection beyond member lookup. Done: `MethodBase.Invoke` argument rules with `TargetInvocationException`,
+   `Delegate.CreateDelegate` over `iron_delegate_bind`, `DynamicInvoke`. Next: `ReflectedType`, custom attribute
+   decoding, a `Binder`, manifest resources, serialization support, and the `System.Reflection.Emit` surface of the
+   contract.
 6. ApiAudit reverse diff (extra members, base types, interfaces, flags) and three-way differential tests (our corlib,
    real .NET, the netstandard reference) in CTest.
 

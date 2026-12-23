@@ -1,0 +1,43 @@
+630822816000086400 630822816000005000 630822816000000000 630822762000000000 630822816012345678 630822816000000000 Utc 11/01/0001 00:00:00
+02/28/2025 00:00:00 02/29/2024 00:00:00 02/28/2023 00:00:00 937840050000 -01:00:00 12959
+max+1d !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 'value') [value]
+min-1t !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 'value') [value]
+addmonths !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 'months') [months]
+addmonths big !! ArgumentOutOfRangeException: Months value must be between +/-120000. (Parameter 'months') [months]
+addyears !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 'value') [value]
+addyears big !! ArgumentOutOfRangeException: Years value must be between +/-10000. (Parameter 'value') [value]
+feb29 !! ArgumentOutOfRangeException: Year, Month, and Day parameters describe an un-representable DateTime. []
+month13 !! ArgumentOutOfRangeException: Year, Month, and Day parameters describe an un-representable DateTime. []
+year0 !! ArgumentOutOfRangeException: Year, Month, and Day parameters describe an un-representable DateTime. []
+hour24 !! ArgumentOutOfRangeException: Hour, Minute, and Second parameters describe an un-representable DateTime. []
+ms1000 !! ArgumentOutOfRangeException: Valid values are between 0 and 999, inclusive. (Parameter 'millisecond') [millisecond]
+ticks !! ArgumentOutOfRangeException: Ticks must be between DateTime.MinValue.Ticks and DateTime.MaxValue.Ticks. (Parameter 'ticks') [ticks]
+kind !! ArgumentException: Invalid DateTimeKind value. (Parameter 'kind') [kind]
+dim13 !! ArgumentOutOfRangeException: Month must be between one and twelve. (Parameter 'month')
+Actual value was 13. [month]
+dim y0 !! ArgumentOutOfRangeException: Year must be between 1 and 9999. (Parameter 'year') [year]
+leap !! ArgumentOutOfRangeException: Year must be between 1 and 9999. (Parameter 'year') [year]
+dt sub !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 't') [t]
+dt add !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 't') [t]
+addms huge !! ArgumentOutOfRangeException: Value to add was out of range. (Parameter 'value') [value]
+ts ms nan !! ArgumentException: TimeSpan does not accept floating point Not-a-Number values. []
+ts days inf !! OverflowException: TimeSpan overflowed because the duration is too long.
+ts sec big !! OverflowException: TimeSpan overflowed because the duration is too long.
+ts neg !! OverflowException: Negating the minimum value of a twos complement number is invalid.
+ts dur !! OverflowException: The duration cannot be returned for TimeSpan.MinValue because the absolute value of TimeSpan.MinValue exceeds the value of TimeSpan.MaxValue.
+ts unary !! OverflowException: Negating the minimum value of a twos complement number is invalid.
+ts add !! OverflowException: TimeSpan overflowed because the duration is too long.
+ts sub !! OverflowException: TimeSpan overflowed because the duration is too long.
+ts ctor !! ArgumentOutOfRangeException: TimeSpan overflowed because the duration is too long. []
+dto offset !! ArgumentOutOfRangeException: Offset must be within plus or minus 14 hours. (Parameter 'offset') [offset]
+dto offset sec !! ArgumentException: Offset must be specified in whole minutes. (Parameter 'offset') [offset]
+dto range !! ArgumentOutOfRangeException: The UTC time represented when the offset is applied must be between year 0 and 10,000. (Parameter 'offset') [offset]
+dto utc mismatch !! ArgumentException: The UTC Offset for Utc DateTime instances must be 0. (Parameter 'offset') [offset]
+dto local mismatch !! ArgumentException: The UTC Offset of the local dateTime parameter does not match the offset argument. (Parameter 'offset') [offset]
+dto add !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 'value') [value]
+dto range2 !! ArgumentOutOfRangeException: The UTC time represented when the offset is applied must be between year 0 and 10,000. (Parameter 'offset') [offset]
+dto toffset !! ArgumentOutOfRangeException: The added or subtracted value results in an un-representable DateTime. (Parameter 't') [t]
+dto fromunix !! ArgumentOutOfRangeException: Valid values are between -62135596800 and 253402300799, inclusive. (Parameter 'seconds')
+Actual value was 9223372036854775807. [seconds]
+dto fromunixms !! ArgumentOutOfRangeException: Valid values are between -62135596800000 and 253402300799999, inclusive. (Parameter 'milliseconds')
+Actual value was -9223372036854775808. [milliseconds]

@@ -144,6 +144,36 @@ namespace MethodTables
         public override string Name() { return "Square"; }
     }
 
+    class VariantBase : IOut<object>
+    {
+        public object Get() { return "VariantBase.Get"; }
+    }
+
+    class VariantDerived : VariantBase, IOut<string>
+    {
+        string IOut<string>.Get() { return "VariantDerived.IOut<string>.Get"; }
+    }
+
+    class ExplicitAndPublic : I
+    {
+        string I.M() { return "ExplicitAndPublic.I.M"; }
+        public virtual string M() { return "ExplicitAndPublic.M"; }
+    }
+
+    class RelistsWithoutMethods : ExplicitAndPublic, I
+    {
+    }
+
+    class ExpandBase<T>
+    {
+        public virtual string M() { return "ExpandBase.M"; }
+    }
+
+    // II.9.2: no finite set of instantiations; the loader refuses to make Expand<int> (tests/test_type_system.c).
+    class Expand<T> : ExpandBase<Expand<Expand<T>>>
+    {
+    }
+
     static class Program
     {
         static void Main()
@@ -175,6 +205,9 @@ namespace MethodTables
             Console.WriteLine(numbers[0] + "," + numbers[1] + "," + numbers[2]);
             object square = new Square();
             Console.WriteLine(square.ToString());
+            IOut<object> variantInDerived = new VariantDerived();
+            Console.WriteLine(variantInDerived.Get());
+            Console.WriteLine(((I)new RelistsWithoutMethods()).M() + " " + new RelistsWithoutMethods().M());
         }
     }
 }

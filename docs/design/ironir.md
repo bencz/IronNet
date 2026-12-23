@@ -1,9 +1,11 @@
 # IronIR: the prepared internal representation
 
-Status: **planned design; migration step 1 is partly implemented** (section 14: the check-mode front end in
-`src/runtime/ir/ir_check.c` and its test). The interpreter today decodes raw IL on every instruction
-(`src/runtime/exec.c`, `iron_exec_instructions`, and `src/runtime/exec_method.c`, `iron_exec_method`); its current state
-and defects are in [review/perf-interpreter.md](../review/perf-interpreter.md) and
+Status: **migration steps 1 and 2 are implemented** (section 14): the front end (`src/runtime/ir/ir_check.c`), the
+translator (`ir_emit.c`) and the loop with its frame stack (`ir_run.c`) run the static methods over numbers that have
+no exception clauses; every other method runs on the old interpreter, which decodes raw IL on every instruction
+(`src/runtime/exec.c`, `iron_exec_instructions`, and `src/runtime/exec_method.c`, `iron_exec_method`). The rest of the
+design is planned. The old interpreter's state and defects are in
+[review/perf-interpreter.md](../review/perf-interpreter.md) and
 [review/interpreter-semantics.md](../review/interpreter-semantics.md). This document is the design of Stage 2 of the
 [roadmap](../roadmap.md): what replaces that loop, why each choice was made, and the order in which it lands. When a
 part is implemented, the text describing it becomes the description of the code and loses the "planned" label.
@@ -82,7 +84,8 @@ included; each benchmark weighted equally). Share of executed IL instructions:
 
 ### 2.4 Behavior that differs from .NET today and that this design changes
 
-Measured with probe programs on .NET and on the current `ironnet`:
+Measured with probe programs on .NET and on `ironnet` before step 2; since then both engines follow .NET for `rem`,
+the conversions and the type-initializer triggers (`ir_arith.h` holds the conversion and division rules both use):
 
 | Case | .NET | IronNet today | IronIR |
 | --- | --- | --- | --- |
@@ -157,11 +160,14 @@ that list is clear, or once the translator emits a `throw.resolution` instructio
 Translation resolves and loads types but never runs a type initializer: initialization stays at execution time
 (section 10).
 
-The code is split by contract, each module with one responsibility: `ir_decode.c` (decoding and structural
-validation), `ir_types.c` (abstract interpretation), `ir_emit.c` (slot assignment, emission, side tables),
-`ir_run.c` (the loop), `ir_frames.c` (frame stack, frame records, nested-activation boundaries), `ir_eh.c` (the
-two-pass exception dispatcher), `ir_gcmap.c` (frame descriptors, stack shapes, `iron_ir_enumerate_roots`),
-`ir_calls.c` (call sites, inline caches, internal-call marshaling, delegate stubs), `ir_intrinsics.c`.
+The code is split by contract, each module with one responsibility. Implemented: `ir_check.c` (decoding, structural
+validation and abstract interpretation; its state, shared with the emitter, is in `ir_front.h`), `ir_emit.c` (slot
+assignment, emission), `ir_run.c` (the loop, the frame stack, the entries from the old interpreter and the calls out
+of IronIR), `ir_arith.h` (the arithmetic, comparison and conversion rules as `static inline` functions, used by the
+handlers and by the emitter's constant folding), `ir_opcodes.def` (the instruction set) and `ir_internal.h` (slots,
+units, frame records, `iron_ir_method_t`). Planned as they are needed: `ir_eh.c` (the two-pass exception
+dispatcher), `ir_gcmap.c` (frame descriptors, stack shapes), `ir_calls.c` (inline caches, delegate stubs), and
+`ir_intrinsics.c`; the frame stack and the internal-call marshaling move out of `ir_run.c` when they grow.
 `iron_ir_method_t` is opaque outside them: `runtime.h` only declares the pointer field of `iron_runtime_method_t`.
 
 ## 4. Frames and values
@@ -253,9 +259,10 @@ the full slot, a rounding of an `R8` into an `R4` view); the copying form conver
   spans two chunks. The platform layer has no virtual-memory reservation API, and chunks avoid committing a large
   region on Windows.
 - A frame larger than a chunk gets its own chunk of the size it needs. A call whose callee frame does not fit in the
-  rest of the current chunk uses the copying call form: the arguments are copied into a new chunk, the callee runs
-  there, and its return value is copied back to the caller's temporary. One spare chunk is kept after a return to
-  the previous chunk, so a loop calling across a chunk boundary does not allocate and free a chunk per call.
+  rest of the current chunk uses the copying call form: the arguments are copied into the next chunk, the callee runs
+  there, and its return value goes to the caller's temporary (the record's return address). Chunks are kept until the
+  thread ends, and the next chunk is reused when it is large enough, so a loop calling across a chunk boundary
+  allocates nothing (implemented: `place_frame` and `next_chunk` in `ir_run.c`; records come in chunks of 4,096).
 - **Frame records** live in a separate per-thread stack of fixed-size record chunks, linked and never reallocated
   (`iron_ir_frame_t`: the method's IR, the frame pointer, the current IR offset of that frame, the caller record, a
   generic-context field reserved for shared generic code, flags), so a pointer to a record stays valid. Keeping
@@ -366,7 +373,8 @@ store; the card-marking write barrier of Stage 3 goes into it, in one place.
 - **64-bit atomics**: m68k has a native 32-bit compare-and-swap (`cas.l`) but no 64-bit one, so its 64-bit
   compare-and-swap and even its atomic 64-bit load are libatomic calls, which take a lock; some 32-bit ARM and x86
   configurations are similar. IronIR's own synchronization uses only pointer-size atomics (publication of
-  `method->ir`, inline-cache cells), which are lock-free everywhere; the poll budget is per thread and not atomic.
+  `method->ir`, inline-cache cells), which are lock-free everywhere; the poll budget is a local of each activation of
+  the loop and not atomic.
   64-bit atomics appear only where the program asks for them: `Interlocked` on `long` and `Volatile.Read`/`Write` of
   `long` use a configure-checked capability macro of `iron/atomic.h` and, where 64-bit compare-and-swap is absent, a
   fallback with a striped lock table (one lock per address hash), section 10.3.
@@ -421,7 +429,9 @@ depends on padding the C ABI might insert.
   file, so it has no byte-order concern.
 - Each opcode has a fixed length in units, listed in the opcode table; handlers advance `pc` by that constant.
 - Operands that do not fit their field have a long form (a 32-bit branch displacement, a 32-bit field offset, a
-  32-bit immediate) in an extra unit. Slot indices are limited to 65,535 per frame (512 KB of slots); a larger frame
+  32-bit immediate) in an extra unit. Step 2 has no long branch form yet: a method with a displacement beyond 16 bits
+  (more than 32,767 units) is left to the old interpreter, and an immediate that does not fit 16 bits is loaded into a
+  temporary instead. Slot indices are limited to 65,535 per frame (512 KB of slots); a larger frame
   is rejected at translation with `InvalidProgramException`, as .NET's JIT rejects frames past its own limits.
 
 Rejected alternatives, and why:
@@ -488,7 +498,11 @@ common supertype of two object types, else the merge fails (`InvalidProgramExcep
   Which kind results is IronIR's choice: `I`, with a sign-extending move on the `I4` edge (in an edge block when the
   predecessor has several successors), which is what the .NET JIT is expected to do; like every .NET behavior IronIR
   copies for IL C# does not emit, it is confirmed by an IL test against .NET (section 15) before it is relied on;
+- (the same applies to the zero extension of an `int32` stored into a native unsigned int or a pointer, section 4.2.1:
+  until the IL test exists, step 2 leaves such a store, argument or return to the old interpreter on 64-bit targets);
 - `R4` with `R8`: the `R4` edge is widened, the merged kind is `R8`;
+- (step 2: the front end computes these merges, but the emitter has no edge blocks yet and leaves a method where a
+  join changes a kind to the old interpreter);
 - `VT(T)` merges only with `VT(T)`;
 - anything else fails.
 
@@ -639,25 +653,24 @@ the top of the frame stack.
 `callvirt` on a non-virtual method is a null check plus a direct call (the null check is the part of `callvirt` that
 `call` lacks, III.4.2). On a virtual method:
 
-- the loader builds method tables and interface maps (`iron_type_load_method_table`, `iron_type_find_implementation`
-  in `method_table.c`); when it exposes slot numbers, the translator embeds the method's slot number and the call is
-  `type(obj)->vtable[slot]`;
-- until then, each call site has a **monomorphic inline cache**: a pointer to an immutable cell `{receiver type,
-  target method}` in the method's data area. A hit is one type compare and a direct call; a miss resolves through
-  `iron_type_find_implementation` (today's interpreter still uses its own `find_virtual_implementation`, cached per
-  type in `dispatch_cache`) and installs a new cell with one pointer
-  store. After four misses the site switches to a four-entry polymorphic cell, then to the per-type cache without
-  further cell updates.
+- a class virtual has a slot in the loader's method table (`method->has_slot`, `method->slot`; `type->vtable[slot]`
+  holds the declaration and the implementation, built by `iron_type_load_method_table`), so the translator embeds the
+  slot number and the call is `type(obj)->vtable[slot].implementation`, one load more than a direct call;
+- an interface method has no slot in the receiver's table, so each such call site has a **monomorphic inline
+  cache**: a pointer to an immutable cell `{receiver type, target method}` in the method's data area. A hit is one
+  type compare and a direct call; a miss resolves through `iron_type_find_implementation` (the interface map: exact,
+  variant-compatible, default interface method; today's interpreter calls it through `find_virtual_implementation`,
+  cached per type in `dispatch_cache`) and installs a new cell with one pointer store. After four misses the site
+  switches to a four-entry polymorphic cell, then to the per-type cache without further cell updates.
 
 A sealed class, a sealed method, or a receiver whose static class from the abstract stack is exact (just allocated
 with `newobj`) makes the call direct at translation.
 
 ### 7.3 Interface calls
 
-The same inline cache, keyed by the receiver's type; the miss path uses the per-type interface map when the type
-system provides it, today's `find_virtual_implementation` with variance (`variant_interface_method`) and the array
-interface bridge until then. Returns adapted for array interfaces (`adapt_interface_dispatch_return`) are applied on
-the miss path's result kind, recorded in the cell.
+The inline cache of section 7.2, keyed by the receiver's type; the miss path asks the interface map
+(`iron_type_find_implementation`), except for the generic interfaces of vectors, which `iron_type_find_implementation`
+leaves to the VM: the array bridges map them to `Array`'s generic helper methods, instantiated over the element type.
 
 ### 7.4 `constrained.`
 
@@ -935,9 +948,9 @@ first call of an instance or virtual method of a value type, or the first constr
   **rewrites its own opcode** to the unguarded form (a 16-bit store of the opcode field). Every guarded opcode has
   the same length and operand layout as its unguarded form, so the rewrite changes nothing but the opcode.
   Initialization errors surface exactly as today.
-- Today's interpreter triggers initialization only on static field access; the precise triggers are a behavior change
-  aligned with .NET and the type-system engineer's Stage 1 item 4, and land with regression tests (method call,
-  constructor, value-type instance method, `beforefieldinit` not triggered by a method call).
+- Implemented so far: `CALL_INIT`, the guarded static call (step 2), and the precise triggers in the old
+  interpreter's `call_method` (static method, constructor, instance method of a value type, through
+  `iron_type_init_required`); `examples/PreciseInitTest.cs` and `examples/IrCallTest.cs` check them against .NET.
 
 Rewriting code while another thread executes it is safe now because all managed code runs under the execution lock.
 When the lock goes away (Stage 4), rewrites move to a stop-the-world safepoint or the guard becomes an atomic
@@ -1044,12 +1057,13 @@ memory-access change of section 10.3.
 
 ### 12.1 The loop
 
-One function, `iron_ir_run(thread, entry_record)`, keeps `pc`, `fp`, the current method's IR and the thread in local
-variables. Handlers are written once with macros (`IR_CASE(op)`, `IR_NEXT(n)`, `IR_DISPATCH()`); two dispatch modes are
-built from the same handler text:
+Implemented. One function, `run(thread, state, entry_record)` in `ir_run.c`, keeps `pc`, `fp`, the current frame
+record and the poll budget in local variables. Handlers are written once with macros (`IR_CASE(op)`, `IR_NEXT(n)`,
+`IR_DISPATCH()`), most of them generated from the rows of `ir_opcodes.def`; two dispatch modes are built from the same
+handler text:
 
-- `switch` (portable, always built and tested): `for (;;) switch (pc->u.r.op) { ... }`; the default case is unreachable
-  for translated code and reports an internal error.
+- `switch` (portable, always built and tested): `ir_dispatch: switch (pc->u.r.op) { ... }`, every handler ending with
+  `goto ir_dispatch`; the default case is unreachable for translated code and ends the process.
 - **computed goto** (token threading), when the configure-time check `IRON_HAVE_COMPUTED_GOTO` succeeds and the CMake
   option `IRON_ENABLE_COMPUTED_GOTO` (default ON) is set: `goto *ir_labels[pc->u.r.op]`, one table load and an indirect
   jump at the end of every handler, which gives the CPU one branch-prediction slot per handler.
@@ -1061,7 +1075,9 @@ diagnostic under `-Wpedantic` (the `__extension__` keyword marks the extension a
 disabled). `cmake/IronPlatform.cmake` tests exactly those macros with `check_c_source_compiles` under `-Wpedantic
 -Werror`, so a compiler that would warn falls back to the `switch`. The MSVC backend has no such macros and always
 gets the `switch`. To keep the fallback tested, a dedicated preset (`nogoto`, inheriting `default`, with
-`IRON_ENABLE_COMPUTED_GOTO=OFF`) runs the whole suite, `--gc-stress` runs included.
+`IRON_ENABLE_COMPUTED_GOTO=OFF`) runs the whole suite, `--gc-stress` runs included. Measured on the `Arithmetic` and
+`Calls` benchmarks (Release, GCC 16), computed goto executes 13 to 14 percent fewer instructions than the `switch`
+(perf-interpreter.md, section 2.6).
 
 ### 12.2 Hot paths
 
@@ -1147,8 +1163,13 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
    it over every non-generic method body of the corlib and the examples (none is rejected today; generic definitions
    are skipped because they never execute, and instantiations are checked at their call sites once step 2 enforces
    the check), over hand-written bodies for the rules of section 6.4, and over mutated copies of short corlib bodies,
-   which the `asan` preset checks for out-of-bounds reads. Still to do in this step: the call-site enforcement (it
-   needs the `ir` field of `iron_runtime_method_t`, section 13), the IL assembler, and the recorded sizes and times;
+   which the `asan` preset checks for out-of-bounds reads. The front end's memory and time are bounded by the body:
+   block entry states are allocated per block at their actual depth, at most `IR_FRONT_MAX_STATE_ENTRIES` (2^20)
+   entries in all, and reachability visits each block once against each clause (the test checks 1,000 blocks under a
+   `max_stack` of 65,535 and 2,000 nested `finally` clauses). Since step 2 the front end runs at the first call of
+   every method the engine considers, and the translator replays it (`ir_front.h`). Still to do in this step: the
+   call-site enforcement (a method the front end rejects runs on the old interpreter, as before), the IL assembler,
+   and the recorded sizes and times;
    only when that list is clear, or once section 3 chose the lazy `throw.resolution` instruction from that data, do
    invalid IL and unresolvable tokens raise `InvalidProgramException` and the resolution exceptions at the call site
    (the .NET timing of section 2.4). IR bytes per method and per generic instantiation and translation time
@@ -1164,6 +1185,33 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
    an IronIR frame unwinds it to the nearest boundary, where the old interpreter's dispatch takes over; the GC scans
    both kinds of frames. First subset: constants, locals, arguments, arithmetic, conversions, comparisons, branches,
    `switch`, static calls, `ret`. Gate before this step: the suite passes under qemu-user on one big-endian target.
+   **Implemented**, with these choices and limits:
+   - Engines: `iron_exec_config_t::engine` (`IRON_EXEC_ENGINE_IR`, the default, or `IRON_EXEC_ENGINE_OLD`), set by
+     the host's `--engine ir|old`. `iron_exec_method` asks `iron_ir_prepare` for the method's IR (translated at its
+     first call, under the execution lock) and runs it with `iron_ir_execute` when every argument is a plain number;
+     otherwise, and for every method the translator does not support, the old interpreter runs it. `method->ir` holds
+     a marker for "being translated" (a re-entrant request runs the method on the old interpreter) and one for
+     "unsupported", so a method is translated once; `domain->method_ir_release` frees the IR with the method.
+   - Subset: static methods whose arguments, locals, return value and every stack value are numbers (`int32`,
+     `int64`, native int, unmanaged pointers, `float32`, `float64`, small integers and enums of them), without
+     exception clauses, prefixes, `synchronized` or varargs. The checks that need only the signature
+     (`iron_ir_unsupported_signature`) run before the front end, so most methods the step leaves out cost no
+     translation work. Their frames hold no references, so the GC has nothing to
+     find in them: `iron_ir_enumerate_roots`, which `gc.c` calls for every thread, visits nothing yet. Instructions:
+     everything of the first subset except `break`, `ckfinite` and `jmp`; calls are `call` of static methods over
+     numbers. Not translated yet as well: a join that changes a stack kind (section 6.2), a branch displacement beyond
+     16 bits (section 5.1), `switch` on a native int.
+   - Calls out of IronIR (internal calls, runtime-implemented methods, methods the old interpreter runs) push tagged
+     arguments on the thread's evaluation stack and go through `iron_exec_call`, the old interpreter's call path,
+     which also runs the type-initializer triggers; a call from translated code into a type whose initializer is due
+     is `CALL_INIT` (section 10.1). An exception leaving a translated frame leaves every frame of its activation, and
+     `iron_ir_execute` returns `IRON_ERR_EXCEPTION` to the old interpreter, whose dispatch takes over.
+   - Polls: every backward branch and every call decrements a budget of `IRON_EXECUTION_QUANTUM` polls; at zero the
+     execution lock is offered to a waiting thread.
+   - Tests: `examples/IrNumericTest.cs` and `examples/IrCallTest.cs` (IR-only through its deep recursion,
+     `IRON_IR_ONLY_EXAMPLES`), the translation
+     count of `iron.ir-check`, and the `managed.old.*` runs. The big-endian gate is not met: no big-endian target C
+     library is installed (testing.md), so big-endian is not verified.
 3. **Fields, arrays, objects**: `ldfld`/`stfld`/statics with class-init guards, `newobj`, `newarr`, array access,
    `box`/`unbox`, casts, `ldstr`, value types inline, virtual and interface calls with inline caches, delegates.
 4. **Exceptions**: two-pass dispatch, filters, `leave` expansion, `rethrow`; methods with clauses move to IronIR; across

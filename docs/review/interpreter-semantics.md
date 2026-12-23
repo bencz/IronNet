@@ -18,57 +18,29 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
   variable and a single-pass, frame-by-frame unwinder; (4) value types on the stack/locals are individual GC heap
   objects; (5) one C recursion (`iron_exec_method` -> `iron_exec_instructions` -> `call_method`) per managed call, with
   operands popped into C locals before allocating.
-- Top risks: wrong method called for `new`/private/hidden methods, static constructors not run, wrong results for
-  native-int arithmetic.
+- Top risks: wrong method called for `new`/private/hidden methods, wrong results for native-int arithmetic. Type
+  initializers now run at the precise triggers of I.8.9.5 in both engines (`call_method` in `exec.c`, `CALL_INIT` in
+  IronIR; `examples/PreciseInitTest.cs`), float-to-integer conversions saturate as on .NET (the rules of
+  `src/runtime/ir/ir_arith.h`, used by both engines; `examples/ConversionSaturationTest.cs`), and `rem` of the minimum
+  by -1 throws `OverflowException` (`examples/IrNumericTest.cs`).
 - My recommendation is a rewrite of the execution core (frame layout, dispatch, EH, call path), keeping the per-opcode
   arithmetic/conversion code and the helper predicates. Details in section 4.
 
 ## 2. Findings
 
-### [high] Virtual and interface dispatch is a name-and-signature search, not method tables
-- Category: correctness, design. Status: CONFIRMED.
-- `exec.c` (`find_virtual_implementation`), used by `callvirt` and `ldvirtftn`.
-- The search walks from the runtime type towards the base: a MethodImpl first, then a virtual method with the
-  contract's name and parameter types. It follows these slot rules: only virtual methods implement or override
-  (II.10.3.2, II.12.2), so a non-virtual or private method of the same name never takes over a base virtual or a base's
-  explicit interface implementation; explicit implementations are found only through their MethodImpl rows, so one of
-  another interface with the same member name never matches; a newslot method (C# `new virtual`) and every override
-  below it belong to a new slot, so a call through the base class does not reach them
-  (`examples/NonVirtualHidingTest.cs`). For an interface method the search starts at the nearest class that lists the
-  interface itself (II.12.2: it maps the interface), and the method found there is then dispatched as a class virtual
-  on the object, so an override of that slot applies and a newslot method below the mapping class does not
-  (`examples/InterfaceSlotTest.cs`, `examples/MethodTableTest.cs`).
-- A class method called on an object outside that class's hierarchy still binds by name and signature, non-virtual
-  methods included: `System.Type` objects reached through `MemberInfo` (netstandard binaries) rely on it until `Type`
-  derives from `MemberInfo`.
-- Remaining: the loader now builds method tables and interface maps (`iron_type_load_method_table`,
-  `iron_type_find_implementation` in `method_table.c`), but `callvirt` does not use them yet; the name search applies
-  no accessibility checks (II.10.3.3, a `strict` virtual) and no most-specific default interface method resolution,
-  and the first call per (type, method) pays the search.
-- Interface variance (II.9.11) works for calls: when the object's type does not implement the called interface
-  instance itself, `find_virtual_implementation` maps the call to the same method of a variant-compatible instance it
-  implements (`variant_interface_method`), so `IEnumerable<object>` over a `List<string>` and an `IComparer<object>`
-  used as `IComparer<string>` dispatch as in .NET (`examples/VarianceDispatchTest.cs`). Delegate variance works.
-- The search compares strings over the methods of every type in the hierarchy plus `iron_method_load_signature`; it
-  runs once per (type, method) pair, and the result is cached in the type's `dispatch_cache`.
-- Fix: build vtables and interface maps at type load following ECMA-335 II.10.3 and II.12.2 (slot reuse vs `newslot`,
-  MethodImpl, variance-aware interface lookup); `callvirt` becomes an indexed load. Delete
-  `find_virtual_implementation`.
-
-### [critical] Type initializers do not run on static method calls or `newobj`
-- Category: correctness. Status: CONFIRMED.
-- `statics.c` (`iron_type_init_static`); the only triggers in the interpreter are `ldsfld/ldsflda/stsfld` (`exec.c`;
-  `stsfld` keeps the value to store on the evaluation stack, rooted, while the initializer runs, as
-  `examples/StaticInitStoreTest.cs` checks). `call_method` (`exec.c`) never triggers it.
-- Scenarios:
-  - `class A { static A() { Console.WriteLine("A.cctor"); } public static void M() {...} }`: `A.M()` and `new B()` never
-    print the cctor line. .NET runs the cctor first (ECMA-335 I.8.9.5: first access to any static member or first
-    instance constructor, for types without `beforefieldinit`).
-- A thread that reaches a type whose initializer another thread is running waits for it, and a failed initializer is
-  latched as one `TypeInitializationException` rethrown on every later access (threading-platform.md;
-  `examples/TypeInitWaitTest.cs`, `examples/TypeInitFailureTest.cs`).
-- Fix: triggers on `call`/`newobj`/static field access for precise types. Place the check at IL pre-decode time so
-  initialized types pay nothing.
+### [medium] Virtual dispatch is a lookup per (type, method), not a slot load in the instruction
+- Category: performance. Status: CONFIRMED by code reading.
+- `exec.c` (`find_virtual_implementation`), used by `callvirt` and `ldvirtftn`. It takes the implementation from the
+  loader's method table and interface map (`iron_type_find_implementation`, `method_table.c`: II.10.3 slots, newslot,
+  MethodImpl, re-implementation, variance, default interface methods), except for the generic interfaces of vectors,
+  which the array bridges (`find_array_interface_implementation`) map to `Array`'s generic helper methods. The result
+  is cached per (type, method) in the type's `dispatch_cache`, because the loader does not cache it; each `callvirt`
+  therefore costs one cache lookup. `examples/MethodTableTest.cs`, `InterfaceSlotTest.cs`, `NonVirtualHidingTest.cs`
+  and `VarianceDispatchTest.cs` check the dispatch rules against .NET.
+- A class method called on an object outside that class's hierarchy binds by name and parameter types
+  (`bind_outside_hierarchy`): `System.Type` objects reached through `MemberInfo` (netstandard binaries) rely on it
+  until `Type` derives from `MemberInfo`, which needs a managed `RuntimeType`.
+- Fix: the IronIR call sites embed the slot or use inline caches (design/ironir.md, sections 7.2 and 7.3).
 
 ### [medium] One execution lock serializes every thread
 - Category: concurrency (caused by the run loop). Status: CONFIRMED by code reading.
@@ -140,7 +112,10 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
   frames (Release).
 - Running out ends the process with `Stack overflow.`, as .NET does, but .NET reaches more than 200,000 frames.
   `tail_prefix` is set and never read, so F# code that relies on `tail.` for loops overflows.
-- Fix: managed calls must not recurse on the C stack (4.3); then `tail.` becomes a frame replacement.
+- Fix: managed calls must not recurse on the C stack (4.3); then `tail.` becomes a frame replacement. IronIR
+  (design/ironir.md, migration step 2) does this for the methods it runs: calls between them push frame records on a
+  segmented frame stack (64 MB per thread on 64-bit targets) and do not recurse in C, so a one-argument recursive
+  method reaches 100,000 frames (`examples/IrCallTest.cs`). Every other call still recurses as described.
 
 ### [high] Sub-int32 locals and arguments break on big-endian when their address is taken
 - Category: portability/endianness. Status: PLAUSIBLE (code reading; no BE target here).
@@ -161,11 +136,12 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
 - Scenario with `long big = 0x100000001`: `a[big]` returns `a[1]`, `g.Set(big, 5)` writes element 1, `new byte[big]`
   creates a 1-element array. .NET throws `IndexOutOfRangeException` / `OverflowException`.
 
-### [medium] Unboxing ignores enum/underlying-type equivalence
-- Category: correctness. Status: CONFIRMED. `exec.c`, the `unbox` case.
-- `object o = 5; var e = (E4)o;` and `object o2 = E4.X; int i = (int)o2;` both throw `InvalidCastException`; .NET
-  returns 5 for both. Same family: `int[]` to `uint[]` and `E[]` to `int[]` casts fail (`isinst` gives `False`, .NET
-  `True`).
+### [medium] Array casts ignore enum/underlying-type equivalence
+- Category: correctness. Status: CONFIRMED.
+- `int[]` to `uint[]` and `E[]` to `int[]` casts fail (`isinst` gives `False`, .NET `True`). Unboxing has the rule:
+  `unbox` and `unbox.any` accept a box of an enum as its underlying type, a box of an integer as an enum over it and an
+  enum as another enum with the same underlying type, and reject a change of size or signedness, as .NET does
+  (`unbox_compatible`, `examples/EnumUnboxTest.cs`).
 
 ### [medium] Internal failures surface as a generic `InvalidProgramException`
 - Category: correctness. Status: CONFIRMED.
@@ -219,19 +195,6 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
   allocate another. `acc = acc + a` on a
   3-double struct costs about five GC objects per iteration. It is also the reason finding 5 exists.
 
-### [low] Float-to-integer conversions rely on C undefined behaviour
-- Category: portability. Status: CONFIRMED by code reading. `exec.c`, the `conv.*` cases.
-- `(iron_i32)val1.value.f64` etc. are undefined for NaN and out-of-range values. On x86-64 the results match .NET 8 x64
-  (`(int)NaN == int.MinValue`), but ARM64, RISC-V, wasm and an optimizing compiler may differ. `conv.u` from float32
-  goes through `(iron_i32)` first, unlike the float64 path. .NET 10 x64 saturates (measured: NaN gives 0, `(int)1e20`
-  gives `Int32.MaxValue`, `(uint)-5.0` gives 0, and the 8- and 16-bit targets saturate to `int32` before truncating).
-  Fix: explicit range tests with those results; design/ironir.md, section 6.5. `conv.ovf.*` is already written
-  safely.
-
-### [low] `rem` of MinValue by -1 returns 0
-- Status: CONFIRMED. `exec.c`, the `rem` case. .NET 10 on x64 throws `OverflowException` for `int` and `long`
-  (measured); ECMA-335 III.3.55 allows either. IronIR throws, as .NET does (design/ironir.md, section 2.4).
-
 ### [low] Operand bytes are read without bounds checks
 - Category: hostile-input. Status: CONFIRMED by code reading.
 - Only `ldarg/ldloc` long forms, `switch` and `leave` check the remaining code size. `ldc.*`, branches, tokens
@@ -281,8 +244,8 @@ Keep: the arithmetic, comparison, shift, `conv.*` and `conv.ovf.*` bodies (they 
 `checked_convert_integer` and the checked add/sub/mul helpers, the finally-continuation idea for `leave`, the opcode
 table, the explicit little-endian IL readers, the `memcpy`-based field access. Rewrite: frame and stack layout,
 instruction decoding, the call path, virtual dispatch, exception unwinding, type initialization. Delete:
-`find_virtual_implementation` and the array-interface bridge-by-name lookup, the `byref.stack_slot` mechanism, the
-execution lock.
+the per-call dispatch lookup (`find_virtual_implementation`, replaced by slots and inline caches), the
+`byref.stack_slot` mechanism, the execution lock.
 
 ### 4.1 Pre-decode IL once per method
 On first call, translate the body into an internal instruction array (16-bit opcodes plus inline operands) in a single
@@ -344,8 +307,8 @@ poll; blocking icalls mark themselves as in a GC-safe region. `volatile.` then n
 1. Type initialization: triggers on `call`/`newobj`.
 2. Vtables and interface maps; delete name-based dispatch. Make `ldelema` raise `ArrayTypeMismatchException`; drop the
    type check from field stores.
-3. Single native-int representation; `constrained.` boxing rule; enum/underlying unbox equivalence; 64-bit index/length
-   checks; `ldtoken` MemberRef; function-pointer identity.
+3. Single native-int representation; `constrained.` boxing rule; enum/underlying array cast equivalence; 64-bit
+   index/length checks; `ldtoken` MemberRef; function-pointer identity.
 4. Pre-decode pass with validation and token resolution (4.1), then the new frame layout with inline value types (4.2).
 5. Non-recursive calls, `tail.`, stack-overflow detection (4.3), then two-pass exception handling (4.4).
 6. Remove the execution lock; safepoints (4.6). Re-test everything on a 32-bit build and, when a sysroot is available,

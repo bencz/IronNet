@@ -14,24 +14,51 @@ list(TRANSFORM references APPEND "\"")
 list(JOIN references "\n" response)
 file(WRITE "${WORK_DIR}/references.rsp" "${response}\n")
 file(GLOB SOURCES "${SOURCE_DIR}/*.cs")
+file(GLOB LIBRARY_SOURCES "${SOURCE_DIR}/lib/*.cs")
 file(GLOB FATAL_SOURCES "${SOURCE_DIR}/fatal/*.cs")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}/fatal")
 
+# The corlib implements globalization in invariant mode, so the reference runs use it too: without it .NET formats with
+# the machine's culture (en-US prints infinity as "∞" and dates as M/d/yyyy).
 set(runtime_config "${WORK_DIR}/reference.runtimeconfig.json")
 file(WRITE "${runtime_config}" "{\n  \"runtimeOptions\": {\n    \"tfm\": \"net${FRAMEWORK_VERSION}\",\n"
-     "    \"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"${FRAMEWORK_VERSION}.0\" }\n  }\n}\n")
+     "    \"framework\": { \"name\": \"Microsoft.NETCore.App\", \"version\": \"${FRAMEWORK_VERSION}.0\" },\n"
+     "    \"configProperties\": { \"System.Globalization.Invariant\": true }\n  }\n}\n")
 
 set(failures)
+# SOURCE_DIR/lib/*.cs are libraries, built beside the programs; a program lists those it uses in <name>.refs.
+foreach(source IN LISTS LIBRARY_SOURCES)
+    get_filename_component(name "${source}" NAME_WE)
+    execute_process(
+        COMMAND "${DOTNET}" "${CSC}" -nologo -nostdlib -noconfig -langversion:latest -nullable:disable -unsafe+ -target:library
+                "@${WORK_DIR}/references.rsp" "-out:${WORK_DIR}/${name}.dll" "${source}"
+        RESULT_VARIABLE compile_result
+        OUTPUT_VARIABLE compile_output
+        ERROR_VARIABLE compile_output
+    )
+    if(NOT compile_result EQUAL 0)
+        message(WARNING "${name}: library compilation for .NET failed\n${compile_output}")
+        list(APPEND failures "${name}")
+    endif()
+endforeach()
 foreach(source IN LISTS SOURCES FATAL_SOURCES)
     set(fatal FALSE)
     if(source IN_LIST FATAL_SOURCES)
         set(fatal TRUE)
     endif()
     get_filename_component(name "${source}" NAME_WE)
+    get_filename_component(source_dir "${source}" DIRECTORY)
     set(assembly "${WORK_DIR}/${name}.dll")
+    set(library_references)
+    if(EXISTS "${source_dir}/${name}.refs")
+        file(STRINGS "${source_dir}/${name}.refs" libraries)
+        foreach(library IN LISTS libraries)
+            list(APPEND library_references "-reference:${WORK_DIR}/${library}.dll")
+        endforeach()
+    endif()
     execute_process(
         COMMAND "${DOTNET}" "${CSC}" -nologo -nostdlib -noconfig -langversion:latest -nullable:disable -unsafe+ -target:exe
-                "@${WORK_DIR}/references.rsp" "-out:${assembly}" "${source}"
+                "@${WORK_DIR}/references.rsp" ${library_references} "-out:${assembly}" "${source}"
         RESULT_VARIABLE compile_result
         OUTPUT_VARIABLE compile_output
         ERROR_VARIABLE compile_output
@@ -42,7 +69,6 @@ foreach(source IN LISTS SOURCES FATAL_SOURCES)
         continue()
     endif()
 
-    get_filename_component(source_dir "${source}" DIRECTORY)
     set(program_arguments)
     if(EXISTS "${source_dir}/${name}.args")
         file(STRINGS "${source_dir}/${name}.args" program_arguments)

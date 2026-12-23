@@ -92,6 +92,20 @@ iron_result_t iron_thread_join(iron_thread_t *thread, void **result)
     return IRON_SUCCESS;
 }
 
+iron_result_t iron_thread_detach(iron_thread_t *thread)
+{
+    if (!thread || !thread->joinable || !thread->handle) {
+        return IRON_ERROR(IRON_ERR_THREAD_JOIN, "Thread is not joinable");
+    }
+    /* The thread object lives on until the thread ends; the start data goes with the last of the two references. */
+    CloseHandle((HANDLE)thread->handle);
+    release_thread_state((thread_shared_state_t *)thread->state);
+    thread->handle = NULL;
+    thread->state = NULL;
+    thread->joinable = IRON_FALSE;
+    return IRON_SUCCESS;
+}
+
 void iron_thread_sleep(iron_u32 ms)
 {
     Sleep(ms);

@@ -214,3 +214,23 @@ iron_result_t icall_RuntimeHelpers_InitializeArray(iron_exec_context_t *ctx,
     }
     return IRON_SUCCESS;
 }
+
+/* RuntimeHelpers.RunClassConstructorCore(Type type): runs the type initializer of type unless it has run or is running
+ * on this thread (II.10.5.3); a failed initializer throws its TypeInitializationException again. A type with unbound
+ * generic parameters has no initializer to run (CoreCLR returns without running it). */
+iron_result_t icall_RuntimeHelpers_RunClassConstructorCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_type_t *type;
+
+    if (!ctx || !args || arg_count < 1) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "RuntimeHelpers.RunClassConstructorCore requires a type");
+    }
+    type = (iron_runtime_type_t *)iron_corlib_object_argument(&args[0]);
+    if (!type || !iron_domain_is_type_descriptor(ctx->domain, type)) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "RuntimeHelpers.RunClassConstructorCore received no type");
+    }
+    if (result) {
+        result->type = IRON_VAL_VOID;
+    }
+    return iron_type_contains_generic_parameters(type) ? IRON_SUCCESS : iron_type_init_static(type, ctx);
+}

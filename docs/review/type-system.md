@@ -12,12 +12,14 @@ IronNet and real .NET; the ones fixed since are removed, and section 2 maps the 
   (`iron_type_append_name`).
 - **Types load in levels** (`iron_load_level_t`): identity, hierarchy, complete, with failures latched. Self-referential
   constraints (CRTP) and types whose statics contain each other load.
-- **Method tables exist in the loader** (`method_table.c`, II.10.3 and II.12.2), but `callvirt` in `exec.c` still
-  searches implementations by name; the switch to `iron_type_find_implementation` is the next step of the execution
-  core.
-- **Static constructors** run only on static field access. `[ThreadStatic]` is ignored.
-- **No assembly binding.** Only the corlib and the main program are ever loaded; AssemblyRef, ExportedType, ModuleRef
-  and File are never read.
+- **Dispatch uses method tables** (`method_table.c`, II.10.3 and II.12.2): `callvirt` and `ldvirtftn` run the method
+  `iron_type_find_implementation` gives, cached per type.
+- **Static constructors** run at the precise triggers of I.8.9.5 (`iron_type_init_required`) in both engines.
+  `[ThreadStatic]` fields have per-thread storage (`iron_field_get_thread_static_address`).
+- **Assemblies bind by identity.** A TypeRef resolves in the assembly its AssemblyRef binds to (`binding.c`): name,
+  culture and minimum version are checked, as CoreCLR's binder does; the referencing assembly's directory, the
+  application directory, the search paths and the domain's load callback are tried, and type forwarders followed;
+  multi-module assemblies (File, ModuleRef) are not supported.
 - **Thread safety** rests on the global execution lock; the loader has no lock or publication protocol of its own.
 
 ## 2. Code map
@@ -25,21 +27,24 @@ IronNet and real .NET; the ones fixed since are removed, and section 2 maps the 
 | File | Contents |
 | --- | --- |
 | `domain.c` | Domain creation and teardown, the assembly list, `iron_domain_find_type` (by full name, cached in `type_cache`), the descriptor registry (`iron_domain_is_type_descriptor`), the execution context binding |
-| `assembly.c` | Assembly load from a file or memory, release, `iron_assembly_find_type`, entry point |
+| `assembly.c` | Assembly load from a file or memory, release, `iron_assembly_find_type` (a per-assembly index of top-level types by namespace and name), entry point |
+| `binding.c` | AssemblyRef binding (`iron_assembly_bind_reference`) and type lookup through ExportedType forwarders (`iron_assembly_resolve_type`) |
+| `member_lists.c` | The property, event and nested-type lists of TypeDefs (PropertyMap, EventMap, NestedClass), indexed once per assembly |
 | `type_loader.c` | TypeDef loading by level (`load_type_definition`), TypeRef resolution (cached per row), interfaces, nested and enclosing types, properties and events lists, inheritance and nesting cycle checks |
 | `well_known.c` | The corlib types the VM knows by identity (`iron_well_known_type_t`), recognized once when their TypeDef loads from the corlib |
 | `constructed_types.c` | The table of constructed types (structural keys), arrays, pointers and byrefs, release of constructed types |
 | `generics.c` | Generic parameters, constraint checks, instantiation of types (`iron_type_make_generic`) and methods (`iron_method_make_generic`) |
-| `signature.c` | Signature reading, skipping and matching (II.23.2), resolution of signature types and TypeSpecs in a generic context |
+| `signature.c` | Signature reading, skipping and matching (II.23.2), all bounded by `IRON_SIGNATURE_MAX_DEPTH` and sharing one ArrayShape reader; MemberRef matching for methods and fields; resolution of signature types and TypeSpecs in a generic context |
 | `methods.c` | MethodDef and MemberRef resolution, signatures, parameters and their defaults, local signatures, bodies |
 | `fields.c` | Field resolution, signatures, constants, RVA data, `iron_type_find_instance_field` |
 | `properties.c` | Property and event resolution and signatures |
-| `method_table.c` | Method tables, interface maps, `iron_type_find_implementation`, MethodImpl lookup |
+| `method_table.c` | Method tables, interface maps, `iron_type_find_implementation` |
 | `type_relations.c` | Assignability (I.8.7), variance, array-element compatibility, `Nullable<T>` |
 | `type_names.c` | `iron_type_append_name`: names as `Type.ToString` and cast messages write them |
 | `layout.c` | Instance layout (sequential, explicit, packing, `ClassSize`) |
 | `statics.c` | Static field storage, `iron_field_get_address`, type initializers (`iron_type_init_static`) |
 | `exec_method.c` | `iron_exec_method` and its frame setup (execution core) |
+| `src/iron.c` | The host startup shared by the embedding API and `src/main.c`: `iron_host_start` (domain, execution context, internal calls, corlib), `iron_host_run`, `iron_host_stop`, `iron_run_assembly` |
 
 ### Identity
 
@@ -77,7 +82,24 @@ failed.
 
 An instance layout is final when every base and value-type field type it reads had a final layout
 (`layout_is_final`); otherwise `layout_computed` stays false and the layout is computed again at the next allocation
-(`gc.c`) and by every layout that reads it. Static storage is laid out at the first static field access.
+(`gc.c`) and by every layout that reads it.
+
+### Statics
+
+Static storage is laid out once, at the first static field access (`statics.c`, `compute_static_field_layout`), when
+the types of the static fields are complete; a value-type field whose type cannot be laid out yet leaves
+`static_layout_computed` unset and the next access tries again. Literal fields have no storage and a field with an RVA
+lives in the image (`iron_field_has_static_storage`). The other static fields go to one of two blocks:
+
+- `static_data`, shared by every thread, allocated with the layout; `iron_field_get_address` returns its fields.
+- the type's block of thread statics, for the fields marked with the corlib's `System.ThreadStaticAttribute`
+  (`field->thread_static`, read at field load in `fields.c`; only an attribute type of that name is resolved). The
+  layout gives the type a slot (`thread_static_slot`, with `domain->thread_static_types[slot]` naming the type) and
+  the block size `thread_static_size`. Each thread context holds an `iron_thread_statics_t` (`blocks[slot]`), and
+  `iron_field_get_thread_static_address(field, thread)` allocates the thread's block zeroed on its first access, as
+  .NET does: no type initializer runs per thread, so a field initializer sets the value only on the thread that runs
+  the `.cctor`. `iron_thread_statics_release` frees a thread's blocks; the collector marks them as roots of their
+  thread (`gc.c`, `gc_mark_thread_statics`). `iron_field_get_address` returns NULL for a thread-static field.
 
 ### Well-known types
 
@@ -96,61 +118,66 @@ signature, and `iron_type_is_array_generic_interface` tells the generic interfac
   only accessible ones (II.10.3.3); overriding a `final` method fails the table; other virtual methods add a slot. Then
   the MethodImpl rows whose declaration is a base class method put their body in that slot.
 - the interface map (II.12.2): every interface of the type and of its bases, each once, with the implementation of each
-  interface method for this exact type: walking from the type to its bases, the first class with a MethodImpl for the
-  method, or that lists the interface and has a public virtual method of its name and signature, gives a slot, and the
-  type's method in that slot is the implementation, so overrides in derived classes apply. Without one, the most
-  specific default implementation among the type's interfaces is used, or none when two are equally specific.
+  interface method for this exact type. Walking from the type to its bases, the first class with a MethodImpl for the
+  method, or that lists the interface and itself defines a public virtual method of its name and signature, gives a
+  slot; only when no class of the chain implements it does a class that lists the interface take an inherited public
+  virtual method. The type's method in that slot is the implementation, so overrides in derived classes apply. Without
+  one, the most specific default implementation among the type's interfaces is used (the one whose interface extends
+  the interfaces of all the others), or none.
 
 A method's `slot` is its vtable index, or its position in its interface. `iron_type_find_implementation(type, method)`
-returns the method a `callvirt` runs (the contract is in `runtime.h`); a generic method instance is resolved through
-its definition and instantiated again. Arrays get the method table of `System.Array`; the generic interfaces of vectors
-are left to the array bridges of `exec.c`. `tests/test_type_system.c` checks the answers against
-`examples/MethodTableTest.cs`, whose expected output comes from .NET. Default interface methods are implemented but not
-tested: the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInterfaces`, so C# does not compile them.
+returns the method a `callvirt` runs (the contract is in `runtime.h`): for an interface method, walking from the type to
+its bases, a class that lists the interface, or else a variance-compatible instance of it, gives the entry, so a variant
+match in a derived class comes before an exact one in a base class (II.12.2, Case 5). A generic method instance is
+resolved through its definition and instantiated again. Arrays get the method table of `System.Array`; the generic
+interfaces of vectors are left to the array bridges of `exec.c`. `tests/test_type_system.c` checks the answers against
+`examples/MethodTableTest.cs`, whose expected output comes from .NET, and the interpreter runs that program.
+
+`exec.c` (`find_virtual_implementation`) dispatches `callvirt` and `ldvirtftn` through, in order: the per-type
+`dispatch_cache` (keyed by the called method), the vector bridges for the generic interfaces of arrays, the method table
+and interface map, and last a name-and-signature binding for a class method called on an object outside that class's
+hierarchy, which `System.Type` descriptors reached through `MemberInfo` need until a managed `RuntimeType` exists.
+Default interface methods are implemented but not tested: the corlib does not declare
+`RuntimeFeature.DefaultImplementationsOfInterfaces`, so C# does not compile them.
 
 ## 3. Findings
-
-### [critical] Virtual and interface dispatch is still a name search in the interpreter
-- Category: correctness. Status: CONFIRMED (`examples/MethodTableTest.cs`, a known failure until the switch).
-- Where: `exec.c` (`find_virtual_implementation`, `search_implementation`, `variant_interface_method`). It walks from
-  the runtime type up the bases comparing names and parameter types, with rules for newslot, final and explicit
-  implementations. `class TwoBase : IA { string IA.Foo() }`, `class TwoDerived : TwoBase, IB { string IB.Foo() }`:
-  `((IA)d).Foo()` runs `IB.Foo`; .NET runs `IA.Foo`.
-- Fix: `callvirt` and `ldvirtftn` through `iron_type_find_implementation` (slot dispatch for class methods, the
-  interface map for interface methods), keeping the per-type cache; then delete the name search.
 
 ### [low] The `Nullable<T>` shortcut
 - `iron_type_is_assignable_to` accepts `T` for `Nullable<T>` everywhere, not only in `isinst`/`unbox`
   (`type_relations.c`).
 
-### [high] Static constructor semantics
-- Category: correctness. Status: CONFIRMED (P1, P19).
-- Where: `statics.c` (`iron_type_init_static`); the only triggers are the static field accesses in `exec.c` and one
-  reflection path.
-- Scenarios:
-  - A type without `beforefieldinit` (explicit `static A()`): `A.M()` and `new A()` do not run the initializer. .NET
-    prints `A.cctor` first; IronNet never prints it.
-  - `[ThreadStatic]` is ignored and `ThreadStaticAttribute` is missing from corlib. A binary built against the .NET
-    references prints `42 main 7` where .NET prints `0 null 42`.
-- Another thread that reaches the type while its initializer runs waits for it, unless that would close a cycle of
-  waiting threads (`type_init_wait_would_deadlock`, II.10.5.3.3); the wait is a yield loop. A failed initializer is
+### Static constructors and thread statics
+- Where: `statics.c` (`iron_type_init_static`). `iron_type_init_required(type, trigger)` (`runtime.h`) gives the
+  triggers of I.8.9.5: a static field access always; without `beforefieldinit`, a static method call, a constructor
+  call, and an instance method call on a value type. Both engines call it at static field accesses, calls and `newobj`
+  (`exec.c`, `call_method`; IronIR's `CALL_INIT`), as `examples/PreciseInitTest.cs` checks against .NET.
+- Another thread that reaches the type while its initializer runs waits for it on `domain->type_init_done`, unless
+  that would close a cycle of waiting threads (`type_init_wait_would_deadlock`, II.10.5.3.3). A failed initializer is
   latched: every later access rethrows the same `TypeInitializationException` (threading-platform.md).
-- Fix: section 5.4.
+- `ldsfld`, `ldsflda`, `stsfld` and reflection reach a `[ThreadStatic]` field through
+  `iron_field_get_thread_static_address` (section 2, Statics); a block that cannot be allocated raises
+  `OutOfMemoryException`.
 
-### [high] No assembly binding; TypeRef scope is ignored
-- Category: missing-feature, correctness. Status: CONFIRMED (M1).
-- Where: `type_loader.c` (`resolve_type_ref_uncached`) resolves every non-nested TypeRef by namespace and name across
-  all loaded assemblies in load order, through `iron_assembly_find_type` (`assembly.c`). `src/main.c` loads corlib and
-  the exe and nothing else. `IRON_TABLE_ASSEMBLY_REF`, `EXPORTED_TYPE`, `MODULE_REF` and `FILE` are never read in
-  `src/runtime`. `-L`, `assembly_paths` and `load_callback` are stored and never used.
-- Scenario: `M1.exe` referencing `Lib.dll` in the same directory, even with `-L .`, gives "Unresolved method:
-  N.Greeter::Hello". No program with a dependency runs.
-- PLAUSIBLE once more assemblies load: the first assembly in load order with a matching name wins, internal types
-  included. `iron_assembly_find_type` also matches nested types, because a nested type takes its enclosing type's
-  namespace.
-- `iron_assembly_find_type` resolves every TypeDef row before the match, so the first reference to a type late in corlib
-  loads most of corlib. This defeats lazy loading.
-- Fix: section 5.5.
+### [low] Assembly binding covers single-module assemblies
+- Category: missing-feature. Status: by code reading.
+- Where: `binding.c`. An AssemblyRef binds, once per row, through `iron_domain_bind_assembly` to an assembly with the
+  identity it asks for (`iron_assembly_name_t`, read from the row; `iron_assembly_matches_name`): the same name and
+  culture (compared without case; empty and `neutral` are the neutral culture) and a version at least the requested
+  one. Public key tokens are not compared, as in CoreCLR's binder (`src/coreclr/binder`, `TestCandidateRefMatchesDef`
+  compares names with `INCLUDE_DEFAULT`); `iron_public_key_token` (the reversed last 8 bytes of the key's SHA-1,
+  II.6.2.1.3, `src/core/sha1.c`) serves reflection (`AssemblyName.GetPublicKeyToken`). The
+  binder looks at the loaded assemblies by name; for `mscorlib`, `netstandard`, `System.Runtime` and
+  `System.Private.CoreLib` it takes the corlib; else it loads `<name>.dll` from the directory of the referencing
+  assembly, the application directory (`iron_host_config_t.base_path`, the program's directory in `ironnet`) or a
+  search path (`-L`); else it asks the domain's `load_callback`. A reference whose name no assembly has binds to the
+  corlib, which defines the types of every framework contract IronNet supports; one that finds an assembly of that
+  name with another identity does not bind, and the types it names do not load. A TypeRef with an AssemblyRef scope is
+  looked up in the bound assembly and through its ExportedType forwarders (up to 8 hops); a Module, ModuleRef or nil
+  scope looks in the current assembly and its forwarders (II.22.38). `iron_domain_bind_assembly` with no requesting
+  assembly is the binder for `Assembly.Load`. `examples/AssemblyBindingTest.cs` runs a program with a library of its own
+  (`examples/lib`, listed in `AssemblyBindingTest.refs`); `iron.unit` checks tokens and the identity rules.
+- Missing: multi-module assemblies (File, ModuleRef), the `Assembly.Load` internal call in the corlib, and the identity
+  of a bound reference for reflection. A reference to a contract facade gives the corlib, where .NET loads the facade.
 
 ### [high] First resolutions scan metadata and compare names
 - Category: performance. Status: CONFIRMED by code.
@@ -158,30 +185,18 @@ tested: the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInte
   `src/runtime/token_cache.h`), and each type caches the implementation found for each virtual or interface method
   called on its instances (`dispatch_cache`, keyed by the called method's address).
 - The first resolution of each token and the first call per (type, method) still take the slow paths:
-  `iron_assembly_find_type` (a linear `strcmp` scan of the TypeDef table that resolves every TypeDef it passes) and the
-  name search of `exec.c` (first finding).
+  the first build of each type's method table.
 - Costs paid on every execution, found by reading:
   - `bind_runtime_field` scans the field lists of the object's type hierarchy on every `ldfld`, `ldflda` and `stfld`
     (`exec.c`).
   - Every virtual call does a hash lookup in `iron_domain_is_type_descriptor` (`exec.c`).
-- Fix: sections 5.1 and 5.3.
+- Fix: sections 5.1 and 5.2.
 
-### [medium] MemberRef signature matching compares types by simple name
-- Category: correctness. Status: CONFIRMED (P13).
-- Where: `signature.c` (`metadata_type_tokens_equal`, via `iron_metadata_get_type_name` of `metadata.c`). Enclosing
-  type and resolution scope are ignored.
-- Scenario: in `class G<T>` with overloads `M(A.Inner)` and `M(B.Inner)`, `g.M(new B.Inner())` prints `M(A.Inner)`.
-- Fix: compare resolved type pointers; resolve both signatures in the proper generic context instead of comparing blobs
-  textually.
-
-### [medium] RVA-backed static fields read as zero through `ldsflda`
-- Category: correctness. Status: CONFIRMED (P15).
-- Where: `iron_field_get_address` (`statics.c`) always returns `static_data + offset`. `compute_static_field_layout`
-  gives RVA fields zeroed storage and never copies or aliases `field->rva_data`, which only
-  `RuntimeHelpers.InitializeArray` uses.
-- Scenario: `byte* p = stackalloc byte[16] {1,...,16}; p[3]` prints `0`; .NET prints `4`. The same applies to
-  `ReadOnlySpan<byte>` static data and `u8` literals.
-- Fix: for `HasFieldRVA` fields the address is the mapped image data.
+### [low] RVA statics keep the file's byte order
+- A field with an RVA (II.16.3.2) lives in the image: `iron_field_get_address` (`statics.c`) returns its data in the
+  loader's writable copy of the file, and static layout gives it no storage (`examples/RvaStaticTest.cs`). The bytes
+  stay little-endian, so `ldsfld` of a multi-byte RVA field reads them in the host's order on a big-endian CPU; C#
+  reaches such data through pointers to byte blobs and `RuntimeHelpers.InitializeArray`, which converts.
 
 ### [medium] Crashes on malformed or adversarial metadata
 - Category: hostile-input.
@@ -209,29 +224,26 @@ tested: the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInte
   `iron_domain_unbind_context` (`domain.c`) record it; a second context on the same domain must be refused by
   `iron_exec_create`, which does not call them yet.
 
-### [low] `iron_run_assembly` and `iron_run_assembly_memory` never load corlib
-- Category: correctness, duplication. Status: CONFIRMED by code (`src/iron.c`).
-- Both create a domain, load only the user assembly and execute, so every TypeRef fails. `main.c` has a separate,
-  working sequence. The two bodies are copies of each other, and `g_initialized` is an unsynchronized global.
-
-### [low] Dead infrastructure
-- Never read: `IRON_TYPE_BEFORE_FIELD_INIT` (the TypeAttributes flag is defined but type initializers ignore it).
-
-### [low] Linear scans of metadata tables
-- ClassLayout, Constant, CustomAttribute, FieldRVA, GenericParam, GenericParamConstraint, InterfaceImpl, MethodImpl,
-  MethodSemantics and NestedClass (by nested type) are searched through `iron_metadata_key_rows`, a binary search when
-  the image keeps the table sorted (checked at load); method-to-type and field-to-type ownership use
-  `iron_metadata_list_owner`.
-- Still full-table loops: FieldLayout (`load_type_layout_metadata`, sorted by II.22 but not covered by
-  `iron_metadata_key_rows`), NestedClass by enclosing type (`load_type_nested_types`, `resolve_type_ref_uncached`),
-  PropertyMap and EventMap by parent (`load_type_properties`, `load_type_events`, `properties.c`).
+### [low] Metadata lookups
+- Every table II.22 requires sorted (ClassLayout, Constant, CustomAttribute, DeclSecurity, FieldLayout, FieldMarshal,
+  FieldRVA, GenericParam, GenericParamConstraint, ImplMap, InterfaceImpl, MethodImpl, MethodSemantics, NestedClass) is
+  searched through `iron_metadata_key_rows`, a binary search when the image keeps the table sorted (checked at load);
+  method-to-type and field-to-type ownership use `iron_metadata_list_owner`; top-level types are found by name through
+  a per-assembly index (`iron_assembly_find_type`, built on the first lookup).
+- The property, event and nested-type lists of a TypeDef come from per-assembly indexes built once
+  (`member_lists.c`); the owner of a property or event from `iron_metadata_list_owner`. Only the rare Ptr tables
+  (uncompressed `#-` metadata) are still searched linearly for an event or property owner.
 
 ### [low] Duplicated resolvers with different behaviour
 - `exec.c` (`resolve_type_signature`) duplicates `iron_signature_resolve_type` (`signature.c`) but does not skip custom
-  modifiers or `PINNED`, and has no `FNPTR` case; its `resolve_method_token` duplicates much of
-  `iron_resolve_method_token` (`methods.c`).
+  modifiers or `PINNED`, and has no `FNPTR` case; its `resolve_type_spec` duplicates
+  `iron_type_spec_resolve_in_context`, its `resolve_runtime_field_uncached` matches the fields of a TypeSpec parent by
+  name only where `iron_field_resolve_token_in_context` (`fields.c`) matches the signature, and its
+  `resolve_method_token` duplicates much of `iron_resolve_method_token` (`methods.c`).
 - `FNPTR` signatures resolve to `System.IntPtr` (`signature.c`), so function-pointer identity is lost.
-- A field MemberRef is matched by name only, and with a TypeSpec parent the base types are not searched (`fields.c`).
+- MemberRef signatures (`iron_signature_matches_member_ref`, `iron_signature_matches_field_ref`) compare types by
+  name first and then by the types the names resolve to, so nested types and types of other scopes that share a simple
+  name stay apart (`examples/MemberRefSignatureTest.cs`); custom modifiers are ignored in the comparison.
 
 ### [medium] Type objects are runtime descriptors
 - Category: correctness. Status: CONFIRMED (`examples/GenericParameterReflectionTest.cs`).
@@ -244,10 +256,8 @@ tested: the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInte
 ## 4. Missing features in this area
 
 **Assemblies**
-- AssemblyRef binding by name, version, culture and public key token; probing paths; `Assembly.Load`.
-- ExportedType forwarding; facade mapping (`netstandard`, `System.Runtime`, `mscorlib`, `System.Private.CoreLib`) as an
-  explicit table rather than by accident.
-- Multi-module assemblies (File, ModuleRef); duplicate-load detection.
+- The `Assembly.Load` internal call; multi-module assemblies (File, ModuleRef); identity of bound references for
+  reflection.
 
 **Resolution**
 - TypeRef scopes (Module, ModuleRef, AssemblyRef); visibility and accessibility checks.
@@ -255,16 +265,14 @@ tested: the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInte
   identity.
 
 **Dispatch**
-- Slot dispatch in the interpreter (first finding); static virtual members of interfaces; interface maps of arrays
-  bound to generic helper methods.
+- Static virtual members of interfaces; interface maps of arrays bound to generic helper methods; tests for default
+  interface methods (the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInterfaces`).
 
 **Generics**
 - Shared canonical code for reference instantiations; explicit recursion limits.
 
 **Statics**
-- Precise and `beforefieldinit` triggers; a parked wait for an initializer running on another thread instead of the
-  current yield loop.
-- Thread statics; RVA statics.
+- A wait record per type for initializers running on another thread, instead of one domain-wide condition.
 
 **Layout**
 - Explicit-layout validation (object references overlapping non-references must be rejected).
@@ -278,45 +286,27 @@ tested: the corlib does not declare `RuntimeFeature.DefaultImplementationsOfInte
 
 ## 5. Plan for the remaining work
 
-### 5.1 Lookup by name
-- Per assembly, build once a hash of (namespace, name) to TypeDef row for top-level types, and (enclosing row, name) for
-  nested types; `iron_assembly_find_type` and TypeRef resolution use it without loading other types.
-
-### 5.2 Dispatch
+### 5.1 Dispatch
 - `callvirt` on a class method becomes `type->vtable[slot]`; interface calls use a per-call-site monomorphic inline
   cache `(type*, target*)` over `iron_type_find_implementation`. Generic virtual methods get a cache keyed
   `(type*, definition*, instantiation)`.
 
-### 5.3 Resolved IL and caches
+### 5.2 Resolved IL and caches
 - Per module, row-indexed caches for TypeRef, and for MemberRef and TypeSpec when they do not depend on generic context.
 - The execution core's prepared representation resolves call, field and static-access operands once (roadmap Stage 2).
 
-### 5.4 Static initialization and statics storage
-- Per-type init record `{state, owner thread, stored exception handle}`; a domain init mutex and condition variable (or
-  one per type).
-- Same-thread re-entry returns immediately. Another thread waits unless that would close a wait cycle (I.8.9.5), in
-  which case it proceeds.
-- Triggers: precise types at first static method call, static field access or constructor call; `beforefieldinit` types
-  at first static field access.
-- Statics: a reference block and a non-reference block per type, registered with the GC when allocated; thread statics
-  as per-thread blocks indexed by a per-type slot; RVA statics alias the image.
+### 5.3 Statics storage
+- Statics: a reference block and a non-reference block per type, registered with the GC when allocated, so marking
+  does not walk every field of every type. Thread statics already use per-thread blocks indexed by a per-type slot.
 
-### 5.5 Assembly binding
-- Per assembly, a `references[]` array bound lazily from AssemblyRef rows: a facade-name table to corlib, then
-  already-loaded assemblies by simple name, then the application directory and `-L` paths, then `load_callback`.
-- Apply a simple version policy (accept equal or higher) and record identity (name, version, culture, token) for
-  reflection.
-- TypeRef resolution: bind the scope, look up in that assembly's name hash, then follow its ExportedType forwarders with
-  a hop limit.
-
-### 5.6 Generic code sharing
+### 5.4 Generic code sharing
 - Canonicalise reference-type arguments to one shared instantiation for layout and prepared code. Keep exact types as
   thin descriptors that point to the shared method table plus their argument list.
 - This matters for memory under heavy `Task<T>` and async state-machine use: every instantiation clones every method,
   field, property and event descriptor of its definition (`complete_generic_instance`) and re-reads the GenericParam
   table once per method.
 
-### 5.7 Portability
+### 5.5 Portability
 - Field storage is accessed with `memcpy` and metadata constants go through little-endian readers. Nothing in the loader
   was found by reading to depend on byte order or alignment; the 32-bit build (`m32`) runs the suite, no big-endian
   target has been run.

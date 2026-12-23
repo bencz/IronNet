@@ -1,0 +1,18 @@
+4950
+unsafe x True
+ArgumentNullException: Value cannot be null. (Parameter 'callBack')
+True False False
+ticks>=3 True
+True True False False
+once 1
+True
+state is timer True
+ArgumentNullException: Value cannot be null. (Parameter 'callback')
+ArgumentOutOfRangeException: dueTime ('-2') must be greater than or equal to '-1'. (Parameter 'dueTime') Actual value was -2.
+ArgumentOutOfRangeException: period ('4294967295') must be less than or equal to '4294967294'. (Parameter 'period') Actual value was 4294967295.
+ArgumentOutOfRangeException: dueTime ('-2') must be greater than or equal to '-1'. (Parameter 'dueTime') Actual value was -2.
+ArgumentOutOfRangeException: dueTime ('-2') must be greater than or equal to '-1'. (Parameter 'dueTime') Actual value was -2.
+ArgumentNullException: Value cannot be null. (Parameter 'notifyObject')
+culture ''
+-1 -00:00:00.0010000
+all started True

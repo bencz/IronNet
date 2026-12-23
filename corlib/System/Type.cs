@@ -37,7 +37,9 @@ namespace System
         {
             get
             {
-                if (IsGenericParameter || (ContainsGenericParameters && !IsGenericTypeDefinition))
+                // Names that cannot be parsed back are null; a generic type definition and the arrays, pointers and byrefs
+                // over one keep theirs (RuntimeTypeCache.GetFullName).
+                if (IsGenericParameter || (ContainsGenericParameters && !RootElementType().IsGenericTypeDefinition))
                 {
                     return null;
                 }
@@ -96,18 +98,33 @@ namespace System
             }
         }
 
+        private Type RootElementType()
+        {
+            Type type = this;
+            while (type.HasElementType)
+            {
+                type = type.GetElementType();
+            }
+            return type;
+        }
+
         private string ElementSuffix()
         {
             if (IsArray)
             {
-                if (IsSZArrayCore())
-                {
-                    return "[]";
-                }
-                int rank = GetArrayRank();
-                return rank == 1 ? "[*]" : "[" + new string(',', rank - 1) + "]";
+                return ArraySuffix(GetArrayRank(), IsSZArrayCore());
             }
             return IsPointer ? "*" : "&";
+        }
+
+        // The name suffix of an array: [] for a vector, [*] for a rank-1 multi-dimensional array, [,] and so on.
+        private static string ArraySuffix(int rank, bool szArray)
+        {
+            if (szArray)
+            {
+                return "[]";
+            }
+            return rank == 1 ? "[*]" : "[" + new string(',', rank - 1) + "]";
         }
 
         [MethodImpl(MethodImplOptions.InternalCall)]
@@ -273,8 +290,11 @@ namespace System
         [MethodImpl(MethodImplOptions.InternalCall)]
         public extern Type MakeGenericType(params Type[] typeArguments);
 
-        [MethodImpl(MethodImplOptions.InternalCall)]
-        public extern Type MakeArrayType();
+        public Type MakeArrayType()
+        {
+            ThrowIfInvalidArrayElement("[]");
+            return MakeSZArrayTypeCore();
+        }
 
         public Type MakeArrayType(int rank)
         {
@@ -282,17 +302,67 @@ namespace System
             {
                 throw new IndexOutOfRangeException();
             }
+            string suffix = ArraySuffix(rank, false);
+            ThrowIfInvalidArrayElement(suffix);
+            if (rank > MaxArrayRank)
+            {
+                throw new TypeLoadException(SR.Format(SR.ClassLoad_RankTooLarge, ToString() + suffix, Assembly.FullName));
+            }
             return MakeArrayTypeCore(rank);
         }
+
+        public Type MakePointerType()
+        {
+            if (IsByRef)
+            {
+                throw new TypeLoadException(SR.Format(TypeLoad_PointerToByRef, ToString(), Assembly.FullName));
+            }
+            return MakePointerTypeCore();
+        }
+
+        public Type MakeByRefType()
+        {
+            if (IsByRef)
+            {
+                throw new TypeLoadException(SR.Format(TypeLoad_ByRefOfByRef, ToString(), Assembly.FullName));
+            }
+            return MakeByRefTypeCore();
+        }
+
+        // The type loader's limit on the rank of an array (IRON_ARRAY_MAX_RANK; ECMA-335 states none, .NET loads 32).
+        private const int MaxArrayRank = 32;
+
+        // The messages of the CoreCLR type loader (mscorrc.rc), which have no managed resource.
+        private const string TypeLoad_ByRefOfByRef = "Could not create a ByRef of a ByRef. Type: '{0}'. Assembly: '{1}'.";
+        private const string TypeLoad_PointerToByRef = "Could not create a pointer to a ByRef. Type: '{0}'. Assembly: '{1}'.";
+        private const string TypeLoad_ArrayOfByRef = "Could not create array type '{0}' from assembly '{1}' because the element type is ByRef.";
+        private const string TypeLoad_ArrayOfVoid = "Could not create array type '{0}' from assembly '{1}' because the element type is System.Void.";
+
+        // An array element cannot be a byref or System.Void (II.14.1 and the loader's checks); suffix is the array part
+        // of the name the message gives for System.Void.
+        private void ThrowIfInvalidArrayElement(string suffix)
+        {
+            if (IsByRef)
+            {
+                throw new TypeLoadException(SR.Format(TypeLoad_ArrayOfByRef, ToString(), Assembly.FullName));
+            }
+            if (this == typeof(void))
+            {
+                throw new TypeLoadException(SR.Format(TypeLoad_ArrayOfVoid, ToString() + suffix, Assembly.FullName));
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private extern Type MakeSZArrayTypeCore();
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         private extern Type MakeArrayTypeCore(int rank);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public extern Type MakePointerType();
+        private extern Type MakePointerTypeCore();
 
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public extern Type MakeByRefType();
+        private extern Type MakeByRefTypeCore();
 
         public MethodInfo[] GetMethods()
         {
@@ -328,12 +398,16 @@ namespace System
                 {
                     continue;
                 }
-                if (match != null)
+                if (match == null)
                 {
-                    throw new AmbiguousMatchException("More than one method matches the specified name.");
+                    // The methods come most derived first: of several with one signature, the first is returned, as
+                    // .NET's DefaultBinder.FindMostDerivedNewSlotMeth does.
+                    match = methods[index];
                 }
-
-                match = methods[index];
+                else if (!SameParameterTypes(match, methods[index]))
+                {
+                    throw new AmbiguousMatchException(SR.Format(SR.Arg_AmbiguousMatchException_MemberInfo, match.DeclaringType, match));
+                }
             }
 
             return match;
@@ -342,6 +416,24 @@ namespace System
         public MethodInfo GetMethod(string name, Type[] types)
         {
             return GetMethod(name, DefaultLookup, types);
+        }
+
+        internal static bool SameParameterTypes(MethodBase left, MethodBase right)
+        {
+            ParameterInfo[] leftParameters = left.GetParameters();
+            ParameterInfo[] rightParameters = right.GetParameters();
+            if (leftParameters.Length != rightParameters.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < leftParameters.Length; i++)
+            {
+                if (leftParameters[i].ParameterType != rightParameters[i].ParameterType)
+                {
+                    return false;
+                }
+            }
+            return true;
         }
 
         public MethodInfo GetMethod(string name, BindingFlags bindingAttr, Type[] types)
@@ -391,6 +483,15 @@ namespace System
             }
 
             return null;
+        }
+
+        public ConstructorInfo TypeInitializer
+        {
+            get
+            {
+                ConstructorInfo[] constructors = GetConstructors(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                return constructors.Length == 0 ? null : constructors[0];
+            }
         }
 
         public ConstructorInfo[] GetConstructors()
@@ -679,11 +780,38 @@ namespace System
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern Type GetTypeFromHandle(RuntimeTypeHandle handle);
 
+        // A subclass of Type that is not a runtime type has no handle, as on .NET.
+        public virtual RuntimeTypeHandle TypeHandle
+        {
+            get
+            {
+                IntPtr handle = TypeHandleCore();
+                if (handle == IntPtr.Zero)
+                {
+                    throw new NotSupportedException();
+                }
+                return new RuntimeTypeHandle(handle);
+            }
+        }
+
+        public static RuntimeTypeHandle GetTypeHandle(object o)
+        {
+            ArgumentNullException.ThrowIfNull(o);
+            return o.GetType().TypeHandle;
+        }
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private extern IntPtr TypeHandleCore();
+
         /// <summary>
         /// Returns a String representing the name of the current Type
         /// </summary>
         public override string ToString()
         {
+            if (HasElementType)
+            {
+                return GetElementType().ToString() + ElementSuffix();
+            }
             if (!IsGenericTypeDefinition)
             {
                 return ToStringCore();

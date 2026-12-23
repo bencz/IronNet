@@ -3,7 +3,7 @@ using System.Runtime.CompilerServices;
 
 namespace System.Threading.Tasks
 {
-    public class Task : IDisposable
+    public class Task : IDisposable, IThreadPoolWorkItem
     {
         private static readonly Task _completedTask = CreateCompletedTask();
 
@@ -58,6 +58,22 @@ namespace System.Threading.Tasks
         }
 
         public static Task CompletedTask => _completedTask;
+
+        // A task started on the thread pool for state, as Task.Factory.StartNew(action, state, cancellationToken,
+        // TaskCreationOptions.DenyChildAttach, TaskScheduler.Default) does for the async members of the IO classes.
+        internal static Task StartOnPool(Action<object> action, object state, CancellationToken cancellationToken)
+        {
+            Task task = new Task(action, state, cancellationToken);
+            task.Start();
+            return task;
+        }
+
+        internal static Task<TResult> StartOnPool<TResult>(Func<object, TResult> function, object state)
+        {
+            Task<TResult> task = new Task<TResult>(() => function(state));
+            task.Start();
+            return task;
+        }
         public object AsyncState => _asyncState;
         public TaskStatus Status => _status;
         public bool IsCompleted => IsFinalStatus(_status);
@@ -86,9 +102,13 @@ namespace System.Threading.Tasks
                 Monitor.Exit(_gate);
             }
 
-            Thread thread = new Thread(ExecuteEntry);
-            thread.IsBackground = true;
-            thread.Start();
+            ThreadPool.UnsafeQueueUserWorkItemInternal(this);
+        }
+
+        // Run by a thread-pool worker once Start queued the task.
+        void IThreadPoolWorkItem.Execute()
+        {
+            ExecuteEntry();
         }
 
         public void RunSynchronously()
@@ -417,26 +437,51 @@ namespace System.Threading.Tasks
                 return new TaskCompletionSource<object>().Task;
             }
 
-            TaskCompletionSource<object> source = new TaskCompletionSource<object>();
-            Thread timerThread = new Thread(() =>
-            {
-                if (cancellationToken.CanBeCanceled && cancellationToken.WaitHandle.WaitOne(millisecondsDelay))
-                {
-                    source.TrySetCanceled(cancellationToken);
-                }
-                else
-                {
-                    if (millisecondsDelay >= 0 && !cancellationToken.CanBeCanceled)
-                    {
-                        Thread.Sleep(millisecondsDelay);
-                    }
+            return new DelayPromise(millisecondsDelay, cancellationToken).Task;
+        }
 
-                    source.TrySetResult(null);
+        // The task of Task.Delay: completed by a timer of the timer queue, or canceled by the token, whichever comes
+        // first; the other one is then stopped.
+        private sealed class DelayPromise
+        {
+            private readonly TaskCompletionSource<object> _source = new TaskCompletionSource<object>();
+            private readonly CancellationToken _cancellationToken;
+            private readonly TimerQueueTimer _timer;
+            private CancellationTokenRegistration _registration;
+
+            private static readonly TimerCallback s_timerCallback = state => ((DelayPromise)state).Complete();
+
+            internal DelayPromise(int millisecondsDelay, CancellationToken cancellationToken)
+            {
+                _cancellationToken = cancellationToken;
+                if (millisecondsDelay != Timeout.Infinite)
+                {
+                    _timer = new TimerQueueTimer(s_timerCallback, this);
+                    _timer.Change((uint)millisecondsDelay, Timeout.UnsignedInfinite);
                 }
-            });
-            timerThread.IsBackground = true;
-            timerThread.Start();
-            return source.Task;
+                if (cancellationToken.CanBeCanceled)
+                {
+                    _registration = cancellationToken.Register(state => ((DelayPromise)state).Cancel(), this);
+                }
+            }
+
+            internal Task Task => _source.Task;
+
+            private void Complete()
+            {
+                if (_source.TrySetResult(null))
+                {
+                    _registration.Dispose();
+                }
+            }
+
+            private void Cancel()
+            {
+                if (_source.TrySetCanceled(_cancellationToken))
+                {
+                    _timer?.Dispose();
+                }
+            }
         }
 
         public static void WaitAll(params Task[] tasks)

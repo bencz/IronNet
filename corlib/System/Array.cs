@@ -104,119 +104,6 @@ namespace System
             return EmptyArray<T>.Value;
         }
 
-        public static int IndexOf<T>(T[] array, T value)
-        {
-            ArgumentNullException.ThrowIfNull(array);
-            return IndexOf(array, value, 0, array.Length);
-        }
-
-        public static int IndexOf<T>(T[] array, T value, int startIndex)
-        {
-            ArgumentNullException.ThrowIfNull(array);
-            return IndexOf(array, value, startIndex, array.Length - startIndex);
-        }
-
-        public static int IndexOf<T>(T[] array, T value, int startIndex, int count)
-        {
-            ArgumentNullException.ThrowIfNull(array);
-
-            if ((uint)startIndex > (uint)array.Length)
-            {
-                throw new ArgumentOutOfRangeException(nameof(startIndex), SR.ArgumentOutOfRange_IndexMustBeLessOrEqual);
-            }
-
-            if ((uint)count > (uint)(array.Length - startIndex))
-            {
-                throw new ArgumentOutOfRangeException(nameof(count), SR.ArgumentOutOfRange_Count);
-            }
-
-            EqualityComparer<T> comparer = EqualityComparer<T>.Default;
-            int endIndex = startIndex + count;
-            for (int i = startIndex; i < endIndex; i++)
-            {
-                if (comparer.Equals(array[i], value))
-                {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        public static int LastIndexOf<T>(T[] array, T value)
-        {
-            ArgumentNullException.ThrowIfNull(array);
-            return LastIndexOf(array, value, array.Length - 1, array.Length);
-        }
-
-        public static int LastIndexOf<T>(T[] array, T value, int startIndex)
-        {
-            ArgumentNullException.ThrowIfNull(array);
-            return LastIndexOf(array, value, startIndex, (array.Length == 0) ? 0 : (startIndex + 1));
-        }
-
-        public static int LastIndexOf<T>(T[] array, T value, int startIndex, int count)
-        {
-            ArgumentNullException.ThrowIfNull(array);
-
-            if (array.Length == 0)
-            {
-                // An empty array accepts startIndex -1 and 0 with count 0, for compatibility.
-                if (startIndex != -1 && startIndex != 0)
-                {
-                    throw new ArgumentOutOfRangeException(nameof(startIndex), SR.ArgumentOutOfRange_IndexMustBeLess);
-                }
-
-                if (count != 0)
-                {
-                    throw new ArgumentOutOfRangeException(nameof(count), SR.ArgumentOutOfRange_Count);
-                }
-                return -1;
-            }
-
-            if ((uint)startIndex >= (uint)array.Length)
-            {
-                throw new ArgumentOutOfRangeException(nameof(startIndex), SR.ArgumentOutOfRange_IndexMustBeLess);
-            }
-
-            if (count < 0 || startIndex - count + 1 < 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(count), SR.ArgumentOutOfRange_Count);
-            }
-
-            EqualityComparer<T> comparer = EqualityComparer<T>.Default;
-            int endIndex = startIndex - count + 1;
-            for (int i = startIndex; i >= endIndex; i--)
-            {
-                if (comparer.Equals(array[i], value))
-                {
-                    return i;
-                }
-            }
-            return -1;
-        }
-
-        public static void Resize<T>(ref T[] array, int newSize)
-        {
-            if (newSize < 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(newSize), SR.ArgumentOutOfRange_NeedNonNegNum);
-            }
-
-            T[] larray = array;
-            if (larray == null)
-            {
-                array = new T[newSize];
-                return;
-            }
-
-            if (larray.Length != newSize)
-            {
-                T[] newArray = new T[newSize];
-                Copy(larray, 0, newArray, 0, Math.Min(newSize, larray.Length));
-                array = newArray;
-            }
-        }
-
         private static void CheckRange(int arrayLength, int index, int length)
         {
             if (index < 0)
@@ -492,24 +379,88 @@ namespace System
 
         public static Array CreateInstance(Type elementType, int length)
         {
-            return CreateInstance(elementType, new int[] { length });
+            ArgumentNullException.ThrowIfNull(elementType);
+            ArgumentOutOfRangeException.ThrowIfNegative(length);
+            return CreatedOrThrow(CreateInstanceCore(elementType, new int[] { length }, null), elementType);
         }
 
         public static Array CreateInstance(Type elementType, int length1, int length2)
         {
-            return CreateInstance(elementType, new int[] { length1, length2 });
+            ArgumentNullException.ThrowIfNull(elementType);
+            ArgumentOutOfRangeException.ThrowIfNegative(length1);
+            ArgumentOutOfRangeException.ThrowIfNegative(length2);
+            return CreatedOrThrow(CreateInstanceCore(elementType, new int[] { length1, length2 }, null), elementType);
         }
 
         public static Array CreateInstance(Type elementType, int length1, int length2, int length3)
         {
-            return CreateInstance(elementType, new int[] { length1, length2, length3 });
+            ArgumentNullException.ThrowIfNull(elementType);
+            ArgumentOutOfRangeException.ThrowIfNegative(length1);
+            ArgumentOutOfRangeException.ThrowIfNegative(length2);
+            ArgumentOutOfRangeException.ThrowIfNegative(length3);
+            return CreatedOrThrow(CreateInstanceCore(elementType, new int[] { length1, length2, length3 }, null), elementType);
+        }
+
+        public static Array CreateInstance(Type elementType, params int[] lengths)
+        {
+            ArgumentNullException.ThrowIfNull(elementType);
+            ArgumentNullException.ThrowIfNull(lengths);
+            if (lengths.Length == 0)
+            {
+                ThrowHelper.ThrowArgumentException(ExceptionResource.Arg_NeedAtLeast1Rank);
+            }
+            ThrowIfNegativeLength(lengths);
+            return CreatedOrThrow(CreateInstanceCore(elementType, lengths, null), elementType);
+        }
+
+        public static Array CreateInstance(Type elementType, int[] lengths, int[] lowerBounds)
+        {
+            ArgumentNullException.ThrowIfNull(elementType);
+            ArgumentNullException.ThrowIfNull(lengths);
+            ArgumentNullException.ThrowIfNull(lowerBounds);
+            if (lengths.Length != lowerBounds.Length)
+            {
+                throw new ArgumentException(SR.Arg_RanksAndBounds);
+            }
+            if (lengths.Length == 0)
+            {
+                ThrowHelper.ThrowArgumentException(ExceptionResource.Arg_NeedAtLeast1Rank);
+            }
+            ThrowIfNegativeLength(lengths);
+            return CreatedOrThrow(CreateInstanceCore(elementType, lengths, lowerBounds), elementType);
+        }
+
+        private static void ThrowIfNegativeLength(int[] lengths)
+        {
+            for (int i = 0; i < lengths.Length; i++)
+            {
+                if (lengths[i] < 0)
+                {
+                    throw new ArgumentOutOfRangeException("lengths[" + i + "]", SR.ArgumentOutOfRange_NeedNonNegNum);
+                }
+            }
+        }
+
+        // The array, or the exception of .NET's InternalCreate for an element type that cannot have arrays.
+        private static Array CreatedOrThrow(Array array, Type elementType)
+        {
+            if (array != null)
+            {
+                return array;
+            }
+            if (elementType == typeof(void))
+            {
+                throw new NotSupportedException(SR.NotSupported_VoidArray);
+            }
+            if (elementType.IsByRef)
+            {
+                throw new NotSupportedException(SR.NotSupported_Type);
+            }
+            throw new NotSupportedException(SR.NotSupported_OpenType);
         }
 
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public static extern Array CreateInstance(Type elementType, int[] lengths);
-
-        [MethodImpl(MethodImplOptions.InternalCall)]
-        public static extern Array CreateInstance(Type elementType, int[] lengths, int[] lowerBounds);
+        private static extern Array CreateInstanceCore(Type elementType, int[] lengths, int[] lowerBounds);
 
         /// <summary>
         /// Copies a range of elements from an Array starting at the first element

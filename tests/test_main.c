@@ -586,6 +586,63 @@ TEST(thread_lifecycle)
     ASSERT_EQ(iron_atomic_load_i32(&value), 1);
 }
 
+/* A thread that waits until released, then counts itself done. */
+typedef struct detached_gate {
+    iron_mutex_t mutex;
+    iron_cond_t released;
+    iron_bool open;
+    volatile iron_i32 done;
+} detached_gate_t;
+
+static void *wait_at_gate(void *argument)
+{
+    detached_gate_t *gate = (detached_gate_t *)argument;
+
+    iron_mutex_lock(&gate->mutex);
+    while (!gate->open) {
+        iron_cond_wait(&gate->released, &gate->mutex);
+    }
+    iron_mutex_unlock(&gate->mutex);
+    iron_atomic_inc_i32(&gate->done);
+    return NULL;
+}
+
+TEST(thread_detach)
+{
+    static detached_gate_t gate;
+    iron_thread_t running;
+    iron_thread_t ended;
+    volatile iron_i32 value = 0;
+    iron_u32 waited;
+
+    ASSERT(IRON_RESULT_OK(iron_mutex_init(&gate.mutex)));
+    ASSERT(IRON_RESULT_OK(iron_cond_init(&gate.released)));
+    gate.open = IRON_FALSE;
+    iron_atomic_store_i32(&gate.done, 0);
+
+    /* Detached while it runs: it cannot be joined, and it still runs to its end. */
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&running, wait_at_gate, &gate)));
+    ASSERT(IRON_RESULT_OK(iron_thread_detach(&running)));
+    ASSERT(!IRON_RESULT_OK(iron_thread_join(&running, NULL)));
+    ASSERT(!IRON_RESULT_OK(iron_thread_detach(&running)));
+    iron_mutex_lock(&gate.mutex);
+    gate.open = IRON_TRUE;
+    iron_cond_broadcast(&gate.released);
+    iron_mutex_unlock(&gate.mutex);
+    for (waited = 0; waited < 10000 && iron_atomic_load_i32(&gate.done) == 0; waited++) {
+        iron_thread_sleep(1);
+    }
+    ASSERT_EQ(iron_atomic_load_i32(&gate.done), 1);
+
+    /* Detached after it ended. */
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&ended, increment_thread, (void *)&value)));
+    for (waited = 0; waited < 10000 && iron_atomic_load_i32(&value) == 0; waited++) {
+        iron_thread_sleep(1);
+    }
+    ASSERT(IRON_RESULT_OK(iron_thread_detach(&ended)));
+    ASSERT_EQ(iron_atomic_load_i32(&value), 1);
+}
+
 TEST(mutex)
 {
     iron_mutex_t mutex;
@@ -719,6 +776,57 @@ TEST(gc_copy_collects_and_keeps_source)
     iron_domain_destroy(domain);
 }
 
+/* A chain of 1,000,000 one-element object arrays, each holding the previous one, kept by a handle: marking follows the
+ * chain from an explicit mark stack, so its depth does not reach the C stack (marking recursed once per link before,
+ * and a chain this long overflowed an 8 MB stack). Every link survives the collection. */
+TEST(gc_marks_deep_chain)
+{
+    static iron_runtime_type_t element;
+    iron_domain_t *domain;
+    iron_domain_config_t domain_config;
+    iron_exec_context_t *ctx;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_gc_handle_t *head_handle;
+    void *head = NULL;
+    void *link;
+    iron_u32 links = 1000000;
+    iron_u32 count;
+    iron_u32 i;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-deep-chain";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.max_heap_size = 0;
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&element, 0, sizeof(element));
+    element.kind = IRON_KIND_CLASS;
+    element.name = "Link";
+
+    head_handle = iron_gc_handle_alloc(&ctx->gc, NULL, IRON_GC_HANDLE_NORMAL);
+    ASSERT(head_handle != NULL);
+    for (i = 0; i < links; i++) {
+        link = iron_gc_alloc_array_raw(&ctx->gc, &element, sizeof(void *), 1);
+        ASSERT(link != NULL);
+        memcpy(iron_array_get_data(link), &head, sizeof(head));
+        head = link;
+        iron_gc_handle_set_target(head_handle, head);
+    }
+    iron_gc_collect(&ctx->gc);
+
+    count = 0;
+    for (link = iron_gc_handle_get_target(head_handle); link; count++) {
+        memcpy(&link, iron_array_get_data(link), sizeof(link));
+    }
+    ASSERT_EQ(count, links);
+    ASSERT_EQ(ctx->gc.stats.object_count, links);
+
+    iron_gc_handle_free(&ctx->gc, head_handle);
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
+}
+
 TEST(leave_full_width_displacement)
 {
     static iron_u8 code[70006];
@@ -821,6 +929,108 @@ TEST(fault_preserves_suspended_exception)
 }
 
 /* ============================================================================
+ * Assembly Identity Tests
+ * ============================================================================ */
+
+static iron_bool token_of(const iron_u8 *key, iron_u32 key_size, const char *expected_hex)
+{
+    iron_assembly_t assembly;
+    iron_u8 token[IRON_PUBLIC_KEY_TOKEN_SIZE];
+    iron_u8 direct[IRON_PUBLIC_KEY_TOKEN_SIZE];
+    char hex[IRON_PUBLIC_KEY_TOKEN_SIZE * 2 + 1];
+    iron_u32 index;
+
+    memset(&assembly, 0, sizeof(assembly));
+    assembly.public_key = key;
+    assembly.public_key_size = key_size;
+    iron_public_key_token(key, key_size, direct);
+    if (!iron_assembly_get_public_key_token(&assembly, token) || memcmp(token, direct, sizeof(token)) != 0) {
+        return IRON_FALSE;
+    }
+    for (index = 0; index < IRON_PUBLIC_KEY_TOKEN_SIZE; index++) {
+        snprintf(hex + index * 2, 3, "%02x", token[index]);
+    }
+    return strcmp(hex, expected_hex) == 0;
+}
+
+/* The token is the reversed last 8 bytes of the SHA-1 digest; the expected values are the FIPS 180-4 examples ("abc",
+ * the two-block 56-byte message), messages of 55, 63 and 64 bytes around the padding boundaries (digests from Python's
+ * hashlib), and the ECMA standard key (II.6.2.1.3), whose token is b77a5c561934e089. */
+TEST(public_key_tokens)
+{
+    static const iron_u8 ecma_key[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0 };
+    static const char two_blocks[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    iron_u8 counting[64];
+    iron_assembly_t unsigned_assembly;
+    iron_u8 token[IRON_PUBLIC_KEY_TOKEN_SIZE];
+    iron_u32 index;
+
+    for (index = 0; index < sizeof(counting); index++) {
+        counting[index] = (iron_u8)index;
+    }
+    ASSERT(token_of((const iron_u8 *)"abc", 3, "9dd8d09c6cc25078"));
+    ASSERT(token_of((const iron_u8 *)two_blocks, (iron_u32)strlen(two_blocks), "f17046e5e52951f9"));
+    ASSERT(token_of(counting, sizeof(counting), "c77e916956c6fab8"));
+    /* 55 bytes leave room for the length in the last block; 63 bytes push it into a second one. */
+    for (index = 0; index < sizeof(counting); index++) {
+        counting[index] = (iron_u8)(index * 7 + 3);
+    }
+    ASSERT(token_of(counting, 55, "bc78b20e93989035"));
+    ASSERT(token_of(counting, 63, "3221e893e7f47bfc"));
+    ASSERT(token_of(ecma_key, sizeof(ecma_key), "b77a5c561934e089"));
+
+    memset(&unsigned_assembly, 0, sizeof(unsigned_assembly));
+    ASSERT(!iron_assembly_get_public_key_token(&unsigned_assembly, token));
+}
+
+TEST(assembly_name_matching)
+{
+    static const iron_u8 ecma_key[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0 };
+    iron_assembly_t assembly;
+    iron_assembly_name_t wanted;
+
+    memset(&assembly, 0, sizeof(assembly));
+    assembly.name = "Library";
+    assembly.culture = "";
+    assembly.major_version = 1;
+    assembly.minor_version = 2;
+    memset(&wanted, 0, sizeof(wanted));
+    wanted.name = "library";
+    ASSERT(iron_assembly_matches_name(&assembly, &wanted));
+
+    wanted.culture = "neutral";
+    ASSERT(iron_assembly_matches_name(&assembly, &wanted));
+    wanted.culture = "fr-FR";
+    ASSERT(!iron_assembly_matches_name(&assembly, &wanted));
+    assembly.culture = "FR-fr";
+    ASSERT(iron_assembly_matches_name(&assembly, &wanted));
+    wanted.culture = NULL;
+    ASSERT(!iron_assembly_matches_name(&assembly, &wanted));
+    assembly.culture = NULL;
+
+    wanted.has_version = IRON_TRUE;
+    wanted.version[0] = 1;
+    wanted.version[1] = 2;
+    ASSERT(iron_assembly_matches_name(&assembly, &wanted));
+    wanted.version[1] = 1;
+    wanted.version[2] = 9;
+    ASSERT(iron_assembly_matches_name(&assembly, &wanted));
+    wanted.version[1] = 3;
+    wanted.version[2] = 0;
+    ASSERT(!iron_assembly_matches_name(&assembly, &wanted));
+    wanted.has_version = IRON_FALSE;
+
+    /* The binder compares no public key token (CoreCLR's TestCandidateRefMatchesDef): a signed assembly matches by
+     * name, culture and version like an unsigned one. */
+    assembly.public_key = ecma_key;
+    assembly.public_key_size = sizeof(ecma_key);
+    ASSERT(iron_assembly_matches_name(&assembly, &wanted));
+
+    wanted.name = "Other";
+    ASSERT(!iron_assembly_matches_name(&assembly, &wanted));
+}
+
+/* ============================================================================
  * Main
  * ============================================================================ */
 
@@ -868,14 +1078,21 @@ int main(void)
     printf("Stack Tests:\n");
     RUN_TEST(eval_stack);
     RUN_TEST(gc_copy_collects_and_keeps_source);
+    RUN_TEST(gc_marks_deep_chain);
     RUN_TEST(leave_full_width_displacement);
     RUN_TEST(leave_operand_validation);
     RUN_TEST(endfinally_requires_active_handler);
     RUN_TEST(fault_preserves_suspended_exception);
     printf("\n");
     
+    printf("Assembly Identity Tests:\n");
+    RUN_TEST(public_key_tokens);
+    RUN_TEST(assembly_name_matching);
+    printf("\n");
+
     printf("Threading Tests:\n");
     RUN_TEST(thread_lifecycle);
+    RUN_TEST(thread_detach);
     RUN_TEST(mutex);
     RUN_TEST(thread_local_storage);
     RUN_TEST(atomics);

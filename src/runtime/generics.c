@@ -716,6 +716,26 @@ static iron_bool check_instance_constraints(iron_runtime_type_t *instance)
 
 static iron_bool complete_generic_instance(iron_domain_t *domain, iron_runtime_type_t *inst_type);
 
+/* How deeply generic instances nest in type (List<List<int>> is 2). */
+static iron_u32 generic_nesting(const iron_runtime_type_t *type, iron_u32 limit)
+{
+    iron_u32 deepest = 0;
+    iron_u32 index;
+
+    if (!type || limit == 0) {
+        return 0;
+    }
+    if (type->element) {
+        return generic_nesting(type->element, limit);
+    }
+    for (index = 0; index < type->generic_arg_count; index++) {
+        iron_u32 nesting = generic_nesting(type->generic_args[index], limit - 1);
+
+        deepest = nesting > deepest ? nesting : deepest;
+    }
+    return type->is_generic_instance ? deepest + 1 : 0;
+}
+
 /* The instance of definition over args, made once per structure (constructed_types.c). Its identity is published first,
  * so a signature or constraint that names it again while it loads (CRTP, class C<T> { C<C<T>> Next; }) finds it; its
  * members are cloned once the definition has loaded. */
@@ -746,6 +766,15 @@ iron_runtime_type_t *iron_type_make_generic(iron_domain_t *domain,
             return NULL;
         }
         return inst_type;
+    }
+
+    /* II.9.2 requires the closure of a type's instantiations to be finite; a base or interface that names the type over
+     * a larger argument (class Expand<T> : Base<Expand<Expand<T>>>) expands without end. .NET rejects it with
+     * TypeLoadException; IronNet refuses instances nested deeper than any finite program needs. */
+    for (i = 0; i < arg_count; i++) {
+        if (generic_nesting(args[i], IRON_GENERIC_MAX_NESTING) + 1 >= IRON_GENERIC_MAX_NESTING) {
+            return NULL;
+        }
     }
 
     inst_type = (iron_runtime_type_t *)iron_alloc(domain->allocator, sizeof(iron_runtime_type_t));
@@ -877,6 +906,7 @@ static iron_bool complete_generic_instance(iron_domain_t *domain, iron_runtime_t
 
             memcpy(method, definition->methods[i], sizeof(iron_runtime_method_t));
             method->token_cache = NULL;
+            method->ir = NULL;
             method->declaring_type = inst_type;
             method->return_type = NULL;
             method->params = NULL;
@@ -1017,6 +1047,7 @@ iron_runtime_method_t *iron_method_make_generic(iron_domain_t *domain,
 
     memcpy(inst_method, definition, sizeof(iron_runtime_method_t));
     inst_method->token_cache = NULL;
+    inst_method->ir = NULL;
     inst_method->generic_definition = definition;
     inst_method->is_generic_instance = IRON_TRUE;
     inst_method->is_generic_definition = IRON_FALSE;

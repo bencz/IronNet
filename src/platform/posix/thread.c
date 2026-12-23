@@ -68,6 +68,18 @@ iron_result_t iron_thread_join(iron_thread_t *thread, void **result)
     return IRON_SUCCESS;
 }
 
+iron_result_t iron_thread_detach(iron_thread_t *thread)
+{
+    if (!thread || !thread->joinable) {
+        return IRON_ERROR(IRON_ERR_THREAD_JOIN, "Thread is not joinable");
+    }
+    if (pthread_detach(thread->handle) != 0) {
+        return IRON_ERROR(IRON_ERR_THREAD_JOIN, "pthread_detach failed");
+    }
+    thread->joinable = IRON_FALSE;
+    return IRON_SUCCESS;
+}
+
 void iron_thread_sleep(iron_u32 ms)
 {
     struct timespec requested;

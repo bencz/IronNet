@@ -52,6 +52,7 @@ static const iron_well_known_entry_t well_known_entries[IRON_WELL_KNOWN_COUNT] =
     [IRON_WELL_KNOWN_ARRAY_ENUMERATOR] = { "System", "ArrayEnumerator", IRON_WELL_KNOWN_ARRAY, IRON_TYPE_END, 0 },
     [IRON_WELL_KNOWN_TYPE_INITIALIZATION_EXCEPTION] = { "System", "TypeInitializationException", IRON_WELL_KNOWN_NONE, IRON_TYPE_END, 0 },
     [IRON_WELL_KNOWN_FLAGS_ATTRIBUTE] = { "System", "FlagsAttribute", IRON_WELL_KNOWN_NONE, IRON_TYPE_END, 0 },
+    [IRON_WELL_KNOWN_THREAD_STATIC_ATTRIBUTE] = { "System", "ThreadStaticAttribute", IRON_WELL_KNOWN_NONE, IRON_TYPE_END, 0 },
     [IRON_WELL_KNOWN_THREAD] = { "System.Threading", "Thread", IRON_WELL_KNOWN_NONE, IRON_TYPE_END, 0 },
     [IRON_WELL_KNOWN_RUNTIME_ASSEMBLY] = { "System.Reflection", "RuntimeAssembly", IRON_WELL_KNOWN_NONE, IRON_TYPE_END, 0 },
     [IRON_WELL_KNOWN_RUNTIME_METHOD_INFO] = { "System.Reflection", "RuntimeMethodInfo", IRON_WELL_KNOWN_NONE, IRON_TYPE_END, 0 },
@@ -110,6 +111,12 @@ static const iron_u8 element_type_well_known[IRON_TYPE_OBJECT + 1] = {
 static iron_bool names_equal(const char *left, const char *right)
 {
     return strcmp(left ? left : "", right ? right : "") == 0;
+}
+
+iron_bool iron_well_known_type_has_name(iron_well_known_type_t id, const char *namespace_, const char *name)
+{
+    return id > IRON_WELL_KNOWN_NONE && id < IRON_WELL_KNOWN_COUNT && well_known_entries[id].enclosing == IRON_WELL_KNOWN_NONE &&
+           names_equal(name, well_known_entries[id].name) && names_equal(namespace_, well_known_entries[id].namespace_);
 }
 
 void iron_well_known_type_recognize(iron_runtime_type_t *type)
@@ -186,4 +193,60 @@ iron_runtime_type_t *iron_domain_primitive_type(iron_domain_t *domain, iron_elem
         return NULL;
     }
     return iron_domain_well_known_type(domain, (iron_well_known_type_t)element_type_well_known[element_type]);
+}
+
+/* The TypeDef or TypeRef that declares the attribute constructor constructor_token (a MethodDef or MemberRef, the
+ * CustomAttributeType of II.22.10); 0 when it is neither or its parent is another kind of row. */
+static iron_token_t attribute_type_token(iron_assembly_t *assembly, iron_token_t constructor_token)
+{
+    if (IRON_TOKEN_TABLE(constructor_token) == IRON_TABLE_METHOD_DEF) {
+        iron_u32 owner_row = iron_metadata_list_owner(&assembly->metadata, IRON_METADATA_LIST_TYPE_METHODS, IRON_TOKEN_INDEX(constructor_token));
+
+        return owner_row != 0 ? IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, owner_row) : 0;
+    }
+    if (IRON_TOKEN_TABLE(constructor_token) == IRON_TABLE_MEMBER_REF) {
+        iron_member_ref_row_t member_ref;
+        iron_token_t parent;
+
+        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, constructor_token, &member_ref))) {
+            return 0;
+        }
+        parent = iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_MEMBER_REF_PARENT, member_ref.class_);
+        return IRON_TOKEN_TABLE(parent) == IRON_TABLE_TYPE_DEF || IRON_TOKEN_TABLE(parent) == IRON_TABLE_TYPE_REF ? parent : 0;
+    }
+    return 0;
+}
+
+iron_bool iron_has_well_known_attribute(iron_module_t *module, iron_token_t parent, iron_well_known_type_t id)
+{
+    iron_assembly_t *assembly;
+    iron_u32 attribute_index;
+    iron_u32 attribute_end;
+    iron_u32 parent_key;
+
+    if (!module || !module->assembly) {
+        return IRON_FALSE;
+    }
+    assembly = module->assembly;
+    if (!iron_metadata_encode_coded(&assembly->metadata, IRON_CODED_HAS_CUSTOM_ATTRIBUTE, parent, &parent_key)) {
+        return IRON_FALSE;
+    }
+    iron_metadata_key_rows(&assembly->metadata, IRON_TABLE_CUSTOM_ATTRIBUTE, parent_key, &attribute_index, &attribute_end);
+    for (; attribute_index < attribute_end; attribute_index++) {
+        iron_custom_attribute_row_t row;
+        iron_token_t type_token;
+        const char *namespace_;
+        const char *name;
+
+        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_CUSTOM_ATTRIBUTE, attribute_index), &row)) ||
+            iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_HAS_CUSTOM_ATTRIBUTE, row.parent) != parent) {
+            continue;
+        }
+        type_token = attribute_type_token(assembly, iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_CUSTOM_ATTRIBUTE_TYPE, row.type));
+        if (type_token != 0 && IRON_RESULT_OK(iron_metadata_get_type_name(&assembly->metadata, type_token, &namespace_, &name)) &&
+            iron_well_known_type_has_name(id, namespace_, name) && iron_type_is_well_known(iron_type_resolve_token(module, type_token), id)) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
 }

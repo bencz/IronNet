@@ -38,6 +38,8 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Collections/Generic/Comparer.cs`
 - `corlib/System/Collections/Generic/ComparerHelpers.cs`
 - `corlib/System/Collections/Generic/Dictionary.cs`
+- `corlib/System/Collections/Generic/EnumComparer.cs`
+- `corlib/System/Collections/Generic/EnumEqualityComparer.cs`
 - `corlib/System/Collections/Generic/EnumerableHelpers.cs`
 - `corlib/System/Collections/Generic/EqualityComparer.cs`
 - `corlib/System/Collections/Generic/GenericComparer.cs`
@@ -59,6 +61,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Collections/Generic/SortedSet.TreeSubSet.cs`
 - `corlib/System/Collections/Generic/SortedSetEqualityComparer.cs`
 - `corlib/System/Collections/Generic/Stack.cs`
+- `corlib/System/Collections/Generic/StringEqualityComparer.cs`
 - `corlib/System/Collections/HashHelpers.cs`
 - `corlib/System/Collections/Hashtable.cs`
 - `corlib/System/Collections/IHashCodeProvider.cs`
@@ -90,10 +93,14 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/ComponentModel/PropertyChangedEventHandler.cs`
 - `corlib/System/ComponentModel/PropertyChangingEventArgs.cs`
 - `corlib/System/ComponentModel/PropertyChangingEventHandler.cs`
+- `corlib/System/Configuration/Assemblies/AssemblyHashAlgorithm.cs`
+- `corlib/System/Configuration/Assemblies/AssemblyVersionCompatibility.cs`
 - `corlib/System/Console.cs`
 - `corlib/System/Convert.cs`
 - `corlib/System/CultureAwareComparer.cs`
+- `corlib/System/DateTime.cs`
 - `corlib/System/DateTimeFormat.cs`
+- `corlib/System/DateTimeOffset.cs`
 - `corlib/System/DBNull.cs`
 - `corlib/System/Decimal.cs`
 - `corlib/System/Decimal.DecCalc.cs`
@@ -133,6 +140,8 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/InvalidCastException.cs`
 - `corlib/System/InvalidOperationException.cs`
 - `corlib/System/InvalidProgramException.cs`
+- `corlib/System/IO/FileLoadException.cs`
+- `corlib/System/IO/FileNotFoundException.cs`
 - `corlib/System/IO/IOException.cs`
 - `corlib/System/IO/StringReader.cs`
 - `corlib/System/IO/StringWriter.cs`
@@ -238,12 +247,23 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Random.cs`
 - `corlib/System/RankException.cs`
 - `corlib/System/Reflection/AmbiguousMatchException.cs`
+- `corlib/System/Reflection/AssemblyContentType.cs`
+- `corlib/System/Reflection/AssemblyName.cs`
+- `corlib/System/Reflection/AssemblyNameFlags.cs`
+- `corlib/System/Reflection/AssemblyNameFormatter.cs`
+- `corlib/System/Reflection/AssemblyNameHelpers.cs`
+- `corlib/System/Reflection/AssemblyNameParser.cs`
+- `corlib/System/Reflection/InvokeUtils.cs`
+- `corlib/System/Reflection/ProcessorArchitecture.cs`
+- `corlib/System/Reflection/TargetException.cs`
 - `corlib/System/Reflection/TargetInvocationException.cs`
+- `corlib/System/Reflection/TargetParameterCountException.cs`
 - `corlib/System/Runtime/CompilerServices/DecimalConstantAttribute.cs`
 - `corlib/System/Runtime/CompilerServices/ITuple.cs`
 - `corlib/System/Runtime/CompilerServices/TupleElementNamesAttribute.cs`
 - `corlib/System/Runtime/ExceptionServices/ExceptionDispatchInfo.cs`
 - `corlib/System/SByte.cs`
+- `corlib/System/Security/SecurityException.cs`
 - `corlib/System/Single.cs`
 - `corlib/System/SR.cs`
 - `corlib/System/StackOverflowException.cs`
@@ -268,9 +288,14 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Threading/LazyThreadSafetyMode.cs`
 - `corlib/System/Threading/SynchronizationLockException.cs`
 - `corlib/System/Threading/Tasks/TaskCanceledException.cs`
+- `corlib/System/Threading/Thread.cs`
 - `corlib/System/Threading/ThreadStateException.cs`
+- `corlib/System/Threading/Timeout.cs`
+- `corlib/System/Threading/Timer.cs`
+- `corlib/System/ThreadStaticAttribute.cs`
 - `corlib/System/ThrowHelper.cs`
 - `corlib/System/TimeoutException.cs`
+- `corlib/System/TimeSpan.cs`
 - `corlib/System/Tuple.cs`
 - `corlib/System/TupleExtensions.cs`
 - `corlib/System/TypeCode.cs`
@@ -310,4 +335,101 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Code that dotnet/runtime takes from other projects
+
+Some imported dotnet/runtime files contain code or data that dotnet/runtime itself takes from the projects below.
+Their notices are reproduced as dotnet/runtime's `THIRD-PARTY-NOTICES.TXT` (tag `v10.0.0`) gives them.
+
+### xxHash
+
+Used by `corlib/System/HashCode.cs` (xxHash32).
+
+```
+xxHash - Extremely Fast Hash algorithm
+Header File
+Copyright (C) 2012-2021 Yann Collet
+
+BSD 2-Clause License (https://www.opensource.org/licenses/bsd-license.php)
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+   * Redistributions of source code must retain the above copyright
+     notice, this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above
+     copyright notice, this list of conditions and the following disclaimer
+     in the documentation and/or other materials provided with the
+     distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+You can contact the author at:
+  - xxHash homepage: https://www.xxhash.com
+  - xxHash source repository: https://github.com/Cyan4973/xxHash
+```
+
+### Unicode data
+
+Used by `corlib/System/Globalization/CharUnicodeInfoData.cs` (tables generated from the Unicode Character Database).
+
+```
+https://www.unicode.org/license.html
+
+Copyright © 1991-2024 Unicode, Inc. All rights reserved.
+Distributed under the Terms of Use in https://www.unicode.org/copyright.html.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+```
+
+### xoshiro RNGs
+
+Used by `corlib/System/Random.cs` (Xoshiro256**).
+
+```
+Written in 2018 by David Blackman and Sebastiano Vigna (vigna@acm.org)
+
+To the extent possible under law, the author has dedicated all copyright
+and related and neighboring rights to this software to the public domain
+worldwide. This software is distributed without any warranty.
+
+See <http://creativecommons.org/publicdomain/zero/1.0/>.
 ```

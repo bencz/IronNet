@@ -26,9 +26,7 @@ namespace System.Threading
                 throw new ArgumentNullException("callback");
             }
 
-            Thread thread = new Thread(() => callback(state));
-            thread.IsBackground = true;
-            thread.Start();
+            ThreadPool.QueueUserWorkItem(s => callback(s), state);
         }
 
         public virtual SynchronizationContext CreateCopy()

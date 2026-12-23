@@ -24,13 +24,15 @@ ctest --preset default
 
 This builds into `build/default` (Debug): the `iron` static library, the `ironnet` host, the native unit tests, and,
 when `dotnet` is found, `managed/corlib.dll` and one program per file in `examples/`. CTest runs the unit tests and
-every example twice, normally and under `--gc-stress` (see [docs/testing.md](docs/testing.md)). Other presets:
-`release`, `asan` (Address and UndefinedBehavior sanitizers, Clang), `tsan` (ThreadSanitizer, Clang), `m32` (32-bit x86,
-GCC) and `shared` (shared library). A plain `cmake -S . -B <dir>` builds RelWithDebInfo.
+every example three times: normally, under `--gc-stress`, and on the old interpreter alone (`--engine old`; see
+[docs/testing.md](docs/testing.md)). Other presets: `release`, `asan` (Address and UndefinedBehavior sanitizers,
+Clang), `tsan` (ThreadSanitizer, Clang), `m32` (32-bit x86, GCC), `nogoto` (the IronIR loop's `switch` dispatch) and
+`shared` (shared library). A plain `cmake -S . -B <dir>` builds RelWithDebInfo.
 
 Options: `IRON_BUILD_SHARED` (shared library), `IRON_BUILD_CLI` (the host), `IRON_BUILD_TESTS` (unit tests),
 `IRON_BUILD_MANAGED` (corlib, examples and their tests), `IRON_BUILD_BENCHMARKS` (the managed benchmarks of
-`benchmarks/`, see [docs/testing.md](docs/testing.md)), `IRON_ENABLE_IPO` (link-time optimization in optimized
+`benchmarks/`, see [docs/testing.md](docs/testing.md)), `IRON_ENABLE_COMPUTED_GOTO` (computed-goto dispatch of the
+IronIR loop where the compiler supports it, default on), `IRON_ENABLE_IPO` (link-time optimization in optimized
 builds; a static `libiron` built with it holds compiler-specific objects, so link it with the same compiler),
 `IRON_WARNINGS_AS_ERRORS`.
 
@@ -46,7 +48,8 @@ A program of your own is compiled against `corlib.dll` with the same `csc` optio
 
 ## Embedding
 
-The public C API is in `include/iron/` (`iron/iron.h` is the entry point): call `iron_init`, create a domain and an
-execution context, register the internal calls with `iron_register_corlib`, load the corlib and then the program's
-assembly, and execute. `src/main.c` is the reference for the working sequence; the convenience functions
-`iron_run_assembly` and `iron_run_assembly_memory` do not load the corlib yet.
+The public C API is in `include/iron/` (`iron/iron.h` is the entry point). `iron_host_start` takes an
+`iron_host_config_t` (the corlib path, the application directory, assembly search paths, execution settings) and
+creates the domain and its execution context, registers the internal calls and loads the corlib; load the program into
+`host.domain` with `iron_domain_load_assembly`, run it with `iron_host_run`, and end with `iron_host_stop`.
+`iron_run_assembly` and `iron_run_assembly_memory` do all of it for one program; `src/main.c` uses the same sequence.

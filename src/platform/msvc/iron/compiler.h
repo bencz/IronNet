@@ -15,4 +15,6 @@
 /* An address in the current function's native stack frame. */
 #define IRON_FRAME_ADDRESS() ((uintptr_t)_AddressOfReturnAddress())
 
+/* No label addresses: the IronIR loop dispatches with its switch (IRON_HAVE_COMPUTED_GOTO is never set). */
+
 #endif /* IRON_COMPILER_H */

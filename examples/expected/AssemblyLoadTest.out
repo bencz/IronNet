@@ -1,0 +1,51 @@
+mscorlib -> True
+netstandard -> True
+System.Runtime -> True
+missing !! FileNotFoundException: Could not load file or assembly 'NoSuchAssembly, Culture=neutral, PublicKeyToken=null'. The system cannot find the file specified.\n
+   file NoSuchAssembly, Culture=neutral, PublicKeyToken=null 80070002
+missing full !! FileNotFoundException: Could not load file or assembly 'NoSuchAssembly, Version=1.2.3.4, Culture=neutral, PublicKeyToken=0123456789abcdef'. The system cannot find the file specified.\n
+   file NoSuchAssembly, Version=1.2.3.4, Culture=neutral, PublicKeyToken=0123456789abcdef 80070002
+missing name obj !! FileNotFoundException: Could not load file or assembly 'NoSuch, Version=1.0.65535.65535, Culture=neutral, PublicKeyToken=null'. The system cannot find the file specified.\n
+   file NoSuch, Version=1.0.65535.65535, Culture=neutral, PublicKeyToken=null 80070002
+null string !! ArgumentNullException: Value cannot be null. (Parameter 'assemblyName')
+null name !! ArgumentNullException: Value cannot be null. (Parameter 'assemblyRef')
+empty !! ArgumentException: The value cannot be an empty string. (Parameter 'assemblyName')
+empty name obj !! ArgumentException: String cannot have zero length.
+bad !! FileLoadException: The given assembly name was invalid.
+self -> True
+self name -> True
+self name obj -> True
+self any token -> True
+self wrong version !! FileNotFoundException: Could not load file or assembly 'AssemblyLoadTest, Version=9.9.9.9, Culture=neutral, PublicKeyToken=null'. The system cannot find the file specified.\n
+   file AssemblyLoadTest, Version=9.9.9.9, Culture=neutral, PublicKeyToken=null 80070002
+case -> True
+self culture !! CultureNotFoundException: Only the invariant culture is supported in globalization-invariant mode. See https://aka.ms/GlobalizationInvariantMode for more information. (Parameter 'name')\nfr is an invalid culture identifier.
+parse culture !! CultureNotFoundException: Only the invariant culture is supported in globalization-invariant mode. See https://aka.ms/GlobalizationInvariantMode for more information. (Parameter 'name')\nen-US is an invalid culture identifier.
+self full name -> True
+self name parts -> AssemblyLoadTest|0.0.0.0|True|0|0|PublicKey|True
+parse -> Foo|1.2||B7-7A-5C-56-19-34-E0-89|Foo, Version=1.2, Culture=neutral, PublicKeyToken=b77a5c561934e089|Foo, Version=1.2, Culture=neutral, PublicKeyToken=b77a5c561934e089
+parse2 -> Foo|True|True|True
+parse null token -> |Foo, PublicKeyToken=null
+parse quoted -> Foo, Bar|Foo\, Bar, Version=1.0.0.0
+parse escaped -> Foo,Bar|Foo\,Bar
+parse quote in name -> Foo's|"Foo\'s"|"Spaced "
+parse dup !! FileLoadException: The given assembly name was invalid.
+parse bad token !! FileLoadException: The given assembly name was invalid.
+parse bad hex !! FileLoadException: The given assembly name was invalid.
+parse unknown -> Foo
+parse spaces -> Foo, Version=1.2.3.4
+parse ver3 -> 1.2.3
+parse ver1 !! FileLoadException: The given assembly name was invalid.
+parse ver big !! FileLoadException: The given assembly name was invalid.
+parse empty !! ArgumentException: The value cannot be an empty string. (Parameter 'assemblyName')
+parse retargetable -> Foo, Retargetable=Yes|Retargetable
+parse arch -> MSIL|Foo
+parse bad arch !! FileLoadException: The given assembly name was invalid.
+ctor default -> |SameMachine
+version set -> X, Version=1.2.3.4, Culture=neutral, PublicKeyToken=0102030405060708|X, Version=1.2.3.4, Culture=neutral, PublicKeyToken=0102030405060708
+ecma key -> Y, PublicKeyToken=b77a5c561934e089|B7-7A-5C-56-19-34-E0-89|PublicKey
+bad key !! SecurityException: Invalid assembly public key.
+codebase -> file:///a%20b/%C3%A9%25.dll
+reference matches -> True
+file load -> Could not load file or assembly 'x.dll'. Could not find or load a specific file. (0x80131621)|Could not load the specified file.|Unable to find the specified file.
+file not found -> System.IO.FileNotFoundException: m\nFile name: 'file.txt'|Could not load file or assembly 'f.txt'. The system cannot find the file specified.\n

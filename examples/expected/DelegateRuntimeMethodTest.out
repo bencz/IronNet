@@ -1,0 +1,3 @@
+single-cast through reflection: 42
+multicast through reflection: 10
+null receiver, receiver abc

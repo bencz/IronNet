@@ -191,6 +191,26 @@ iron_runtime_field_t *iron_type_find_instance_field(iron_runtime_type_t *type, c
     return NULL;
 }
 
+/* The field a MemberRef of assembly names: declared by type or one of its bases (II.22.25), with its name and signature. */
+static iron_runtime_field_t *find_member_reference_field(iron_assembly_t *assembly, const iron_member_ref_row_t *member_ref, iron_runtime_type_t *type,
+                                                         const char *name)
+{
+    iron_runtime_type_t *current;
+
+    for (current = type; current; current = current->base_type) {
+        iron_u32 field_index;
+
+        for (field_index = 0; field_index < current->field_count; field_index++) {
+            iron_runtime_field_t *candidate = current->fields[field_index];
+
+            if (candidate && candidate->name && strcmp(candidate->name, name) == 0 && iron_signature_matches_field_ref(assembly, member_ref, candidate)) {
+                return candidate;
+            }
+        }
+    }
+    return NULL;
+}
+
 iron_runtime_field_t *iron_field_resolve_token(iron_module_t *module,
                                                iron_token_t token)
 {
@@ -242,6 +262,9 @@ iron_runtime_field_t *iron_field_resolve_token(iron_module_t *module,
         load_field_signature(assembly, field, field_row.signature);
         load_field_constant(assembly, field, row_index);
         load_field_rva_data(assembly, field, row_index);
+        /* ThreadStaticAttribute applies to static fields only; .NET ignores it on instance and literal fields. */
+        field->thread_static = iron_field_has_static_storage(field) &&
+                               iron_has_well_known_attribute(module, token, IRON_WELL_KNOWN_THREAD_STATIC_ATTRIBUTE);
 
         {
             iron_u32 owner_row = iron_metadata_list_owner(&assembly->metadata, IRON_METADATA_LIST_TYPE_FIELDS, row_index);
@@ -272,38 +295,45 @@ iron_runtime_field_t *iron_field_resolve_token(iron_module_t *module,
         class_table = IRON_TOKEN_TABLE(class_token);
 
         if (class_table == IRON_TABLE_TYPE_REF || class_table == IRON_TABLE_TYPE_DEF) {
-            iron_runtime_type_t *type = iron_type_resolve_token(module, class_token);
-            iron_runtime_type_t *current;
-
-            for (current = type; current; current = current->base_type) {
-                iron_u32 field_index;
-
-                for (field_index = 0; field_index < current->field_count; field_index++) {
-                    iron_runtime_field_t *candidate;
-
-                    candidate = current->fields[field_index];
-                    if (candidate && candidate->name && strcmp(candidate->name, field_name) == 0) {
-                        return candidate;
-                    }
-                }
-            }
-        } else if (class_table == IRON_TABLE_TYPE_SPEC) {
-            iron_runtime_type_t *type;
-            iron_u32 field_index;
-
-            type = iron_type_spec_resolve_definition(assembly, class_token);
-            if (type) {
-                for (field_index = 0; field_index < type->field_count; field_index++) {
-                    iron_runtime_field_t *candidate;
-
-                    candidate = type->fields[field_index];
-                    if (candidate && candidate->name && strcmp(candidate->name, field_name) == 0) {
-                        return candidate;
-                    }
-                }
-            }
+            return find_member_reference_field(assembly, &member_ref, iron_type_resolve_token(module, class_token), field_name);
+        }
+        if (class_table == IRON_TABLE_TYPE_SPEC) {
+            return find_member_reference_field(assembly, &member_ref, iron_type_spec_resolve_definition(assembly, class_token), field_name);
         }
     }
     
     return NULL;
+}
+
+iron_runtime_field_t *iron_field_resolve_token_in_context(iron_module_t *module,
+                                                         iron_token_t token,
+                                                         iron_runtime_type_t **type_arguments,
+                                                         iron_u32 type_argument_count,
+                                                         iron_runtime_type_t **method_arguments,
+                                                         iron_u32 method_argument_count)
+{
+    iron_assembly_t *assembly;
+    iron_member_ref_row_t member_ref;
+    iron_token_t parent_token;
+    const char *field_name;
+
+    if (!module || !module->assembly) {
+        return NULL;
+    }
+    assembly = module->assembly;
+    if (IRON_TOKEN_TABLE(token) != IRON_TABLE_MEMBER_REF || !IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, token, &member_ref))) {
+        return iron_field_resolve_token(module, token);
+    }
+    parent_token = iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_MEMBER_REF_PARENT, member_ref.class_);
+    if (IRON_TOKEN_TABLE(parent_token) != IRON_TABLE_TYPE_SPEC) {
+        return iron_field_resolve_token(module, token);
+    }
+    field_name = iron_metadata_get_string(&assembly->metadata, member_ref.name);
+    if (!field_name) {
+        return NULL;
+    }
+    return find_member_reference_field(assembly, &member_ref,
+                                       iron_type_spec_resolve_in_context(assembly, parent_token, type_arguments, type_argument_count, method_arguments,
+                                                                         method_argument_count),
+                                       field_name);
 }

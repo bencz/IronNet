@@ -226,6 +226,7 @@ void iron_assembly_free(iron_assembly_t *assembly)
                 iron_free(assembly->allocator, type->interfaces, type->interface_count * sizeof(iron_runtime_type_t *));
             }
             iron_token_cache_release(&type->dispatch_cache);
+            iron_gc_type_release(assembly->allocator, type);
             iron_type_free_method_table(assembly->allocator, type);
             if (type->static_data) {
                 iron_free(assembly->allocator, type->static_data, type->static_data_size);
@@ -243,20 +244,7 @@ void iron_assembly_free(iron_assembly_t *assembly)
             iron_runtime_method_t *method;
 
             method = &assembly->methods[method_index];
-            iron_token_cache_release(&method->token_cache);
-            if (method->body) {
-                iron_free_method_body(method->body, assembly->allocator);
-                iron_free(assembly->allocator, method->body, sizeof(iron_method_body_t));
-            }
-            if (method->params) {
-                iron_params_free(assembly->allocator, method->params, method->param_count);
-            }
-            if (method->locals) {
-                iron_free(assembly->allocator, method->locals, method->local_count * sizeof(iron_runtime_type_t *));
-            }
-            if (method->generic_params) {
-                iron_generic_parameters_free(assembly->allocator, method->generic_params, method->generic_param_count);
-            }
+            iron_method_release(assembly->domain, method, IRON_TRUE);
         }
 
         iron_free(assembly->allocator, assembly->methods, assembly->method_count * sizeof(iron_runtime_method_t));
@@ -289,43 +277,125 @@ void iron_assembly_free(iron_assembly_t *assembly)
         iron_free(assembly->allocator, assembly->module, sizeof(iron_module_t));
     }
     
+    if (assembly->type_names_built) {
+        iron_hashmap_destroy(&assembly->type_names);
+    }
+    for (type_index = 0; type_index < IRON_MEMBER_LIST_KINDS; type_index++) {
+        if (assembly->member_maps[type_index]) {
+            iron_free(assembly->allocator, assembly->member_maps[type_index],
+                      ((iron_size)iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_TYPE_DEF) + 1) * sizeof(iron_u32));
+        }
+    }
+    if (assembly->nested_starts) {
+        iron_free(assembly->allocator, assembly->nested_starts, ((iron_size)iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_TYPE_DEF) + 2) * sizeof(iron_u32));
+        iron_free(assembly->allocator, assembly->nested_rows, ((iron_size)iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_NESTED_CLASS) + 1) * sizeof(iron_u32));
+    }
+    if (assembly->references) {
+        iron_free(assembly->allocator, assembly->references, (iron_size)assembly->reference_count * (sizeof(iron_assembly_t *) + 1));
+    }
     iron_metadata_free(&assembly->metadata);
     iron_pe_free(&assembly->image);
     iron_free(assembly->allocator, assembly, sizeof(iron_assembly_t));
+}
+
+/* A top-level TypeDef by namespace and name (II.22.37). The namespace is a counted string, so a full name can be split
+ * without copying. */
+typedef struct iron_type_name_key {
+    const char *namespace_;
+    iron_size namespace_length;
+    const char *name;
+} iron_type_name_key_t;
+
+static iron_u32 type_name_key_hash(const void *key, iron_size key_size)
+{
+    const iron_type_name_key_t *type_name = (const iron_type_name_key_t *)key;
+
+    (void)key_size;
+    return iron_hash_bytes(type_name->namespace_, type_name->namespace_length) * 31U ^ iron_hash_bytes(type_name->name, strlen(type_name->name));
+}
+
+static iron_bool type_name_key_equals(const void *left, const void *right, iron_size key_size)
+{
+    const iron_type_name_key_t *a = (const iron_type_name_key_t *)left;
+    const iron_type_name_key_t *b = (const iron_type_name_key_t *)right;
+
+    (void)key_size;
+    return a->namespace_length == b->namespace_length && memcmp(a->namespace_, b->namespace_, a->namespace_length) == 0 &&
+           strcmp(a->name, b->name) == 0;
+}
+
+static iron_bool type_def_is_nested(const iron_metadata_t *metadata, iron_u32 row)
+{
+    iron_u32 first;
+    iron_u32 last;
+
+    iron_metadata_key_rows(metadata, IRON_TABLE_NESTED_CLASS, row, &first, &last);
+    for (; first < last; first++) {
+        iron_nested_class_row_t nested;
+
+        if (IRON_RESULT_OK(iron_metadata_read_row(metadata, IRON_MAKE_TOKEN(IRON_TABLE_NESTED_CLASS, first), &nested)) && nested.nested_class == row) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* Indexes the top-level TypeDef rows by namespace and name, once per assembly. A name defined twice keeps its first
+ * row, which the scan this replaces also returned. */
+static iron_bool build_type_name_index(iron_assembly_t *assembly)
+{
+    iron_u32 row_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_TYPE_DEF);
+    iron_u32 row;
+
+    iron_hashmap_init(&assembly->type_names, assembly->allocator, sizeof(iron_type_name_key_t), sizeof(iron_u32), type_name_key_hash, type_name_key_equals);
+    assembly->type_names_built = IRON_TRUE;
+    for (row = 1; row <= row_count; row++) {
+        iron_type_def_row_t type_def;
+        iron_type_name_key_t key;
+
+        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, row), &type_def)) ||
+            type_def_is_nested(&assembly->metadata, row)) {
+            continue;
+        }
+        key.name = iron_metadata_get_string(&assembly->metadata, type_def.name);
+        key.namespace_ = iron_metadata_get_string(&assembly->metadata, type_def.namespace_);
+        if (!key.name || key.name[0] == '\0') {
+            continue;
+        }
+        key.namespace_ = key.namespace_ ? key.namespace_ : "";
+        key.namespace_length = strlen(key.namespace_);
+        if (!iron_hashmap_get(&assembly->type_names, &key, NULL) && !iron_hashmap_set(&assembly->type_names, &key, &row)) {
+            return IRON_FALSE;
+        }
+    }
+    return IRON_TRUE;
+}
+
+iron_runtime_type_t *iron_assembly_find_type_counted(iron_assembly_t *assembly, const char *namespace_, iron_size namespace_length, const char *name)
+{
+    iron_type_name_key_t key;
+    iron_u32 row;
+
+    if (!assembly || !assembly->module || !name) {
+        return NULL;
+    }
+    if (!assembly->type_names_built && !build_type_name_index(assembly)) {
+        return NULL;
+    }
+    key.namespace_ = namespace_ ? namespace_ : "";
+    key.namespace_length = namespace_ ? namespace_length : 0;
+    key.name = name;
+    if (!iron_hashmap_get(&assembly->type_names, &key, &row)) {
+        return NULL;
+    }
+    return iron_type_resolve_token(assembly->module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, row));
 }
 
 iron_runtime_type_t *iron_assembly_find_type(iron_assembly_t *assembly,
                                              const char *namespace_,
                                              const char *name)
 {
-    iron_u32 i;
-    iron_u32 type_count;
-    
-    if (!assembly || !assembly->module || !name) {
-        return NULL;
-    }
-    
-    type_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_TYPE_DEF);
-    for (i = 0; i < type_count; i++) {
-        iron_runtime_type_t *type;
-
-        type = iron_type_resolve_token(assembly->module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, i + 1));
-        if (!type) {
-            continue;
-        }
-
-        if (type->name && strcmp(type->name, name) == 0) {
-            if ((!namespace_ || namespace_[0] == '\0') && (!type->namespace_ || type->namespace_[0] == '\0')) {
-                return type;
-            }
-
-            if (namespace_ && type->namespace_ && strcmp(type->namespace_, namespace_) == 0) {
-                return type;
-            }
-        }
-    }
-    
-    return NULL;
+    return iron_assembly_resolve_type(assembly, namespace_, name, 0);
 }
 
 iron_runtime_method_t *iron_assembly_get_entry_point(iron_assembly_t *assembly)

@@ -44,5 +44,16 @@ namespace System.Reflection
             }
             removeMethod.Invoke(target, new object[] { handler });
         }
+
+        public override bool Equals(object obj) => base.Equals(obj);
+
+        public override int GetHashCode() => base.GetHashCode();
+
+        public static bool operator ==(EventInfo left, EventInfo right)
+        {
+            return ReferenceEquals(left, right) || (left is not null && right is not null && left.Equals(right));
+        }
+
+        public static bool operator !=(EventInfo left, EventInfo right) => !(left == right);
     }
 }

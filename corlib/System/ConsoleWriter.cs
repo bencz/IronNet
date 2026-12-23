@@ -10,7 +10,8 @@ namespace System
         private readonly int _stream;
 
         // A high surrogate that ended the previous write, held until the next one supplies its low half, as the
-        // encoder of .NET's console StreamWriter does (it is never written when no further write follows).
+        // encoder of .NET's console StreamWriter does: the writes of an AutoFlush writer keep it, Flush flushes the
+        // encoder and writes it as a lone surrogate, and it is lost when no further write or Flush follows.
         private char _pendingHighSurrogate;
 
         internal ConsoleWriter(int stream)
@@ -38,6 +39,12 @@ namespace System
                 }
             }
 
+            WriteEncoded(value);
+        }
+
+        // value in the console's encoding, a lone surrogate as the encoding's replacement.
+        private void WriteEncoded(string value)
+        {
             Encoding encoding = Console.OutputEncoding;
             if (encoding.CodePage == Encoding.CodePageUTF8)
             {
@@ -47,6 +54,16 @@ namespace System
 
             byte[] bytes = encoding.GetBytes(value);
             ConsolePal.WriteBytes(_stream, bytes, 0, bytes.Length);
+        }
+
+        public override void Flush()
+        {
+            if (_pendingHighSurrogate != '\0')
+            {
+                string pending = new string(_pendingHighSurrogate, 1);
+                _pendingHighSurrogate = '\0';
+                WriteEncoded(pending);
+            }
         }
 
         public override void Write(char value)

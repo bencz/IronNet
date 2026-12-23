@@ -56,7 +56,7 @@ namespace System
 
         public override string ToString()
         {
-            string text = GetType().FullName + ": " + Message;
+            string text = GetType().ToString() + ": " + Message;
             if (!string.IsNullOrEmpty(_fileName))
             {
                 text += Environment.NewLine + "File name: '" + _fileName + "'";

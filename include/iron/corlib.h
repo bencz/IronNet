@@ -52,6 +52,13 @@ IRON_API iron_result_t iron_corlib_return_type_array(iron_exec_context_t *ctx,
                                                      iron_u32 type_count,
                                                      iron_stack_value_t *result);
 
+/* Whether type is System.Void (every void in a signature resolves to its well-known descriptor); a method without a
+ * return type returns void too. */
+static inline iron_bool iron_corlib_type_is_void(const iron_runtime_type_t *type)
+{
+    return !type || iron_type_is_well_known(type, IRON_WELL_KNOWN_VOID);
+}
+
 /* Materialize a runtime method descriptor as the appropriate reflection object. */
 IRON_API void *iron_reflection_create_method_info(iron_exec_context_t *ctx, iron_runtime_method_t *method);
 

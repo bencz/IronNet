@@ -229,10 +229,17 @@ struct iron_thread_context {
     iron_bool start_has_parameter;
     iron_bool native_joined;
     iron_bool owns_execution_lock;
+    volatile iron_i32 background;    /* Thread.IsBackground (atomic, seq_cst): the process does not wait for it at exit */
     iron_runtime_type_t *waiting_for_type_init;  /* a type another thread is initializing, while this one waits */
     
     /* Arena for frame allocations */
     iron_arena_t frame_arena;
+
+    /* The IronIR frame stack (src/runtime/ir/ir_run.c); NULL until the thread first runs translated code. */
+    struct iron_ir_thread *ir;
+
+    /* The thread's blocks of [ThreadStatic] fields, owned by the type loader (runtime.h); NULL until first used. */
+    struct iron_thread_statics *thread_statics;
 };
 
 /* Thread API */
@@ -247,6 +254,20 @@ IRON_API iron_result_t iron_thread_create_delegate(iron_thread_context_t **out_t
                                                     void *parameter,
                                                     iron_bool has_parameter);
 IRON_API void iron_thread_destroy(iron_thread_context_t *thread);
+
+/* Thread.IsBackground of the thread started for managed_thread. IRON_ERR_NOT_FOUND when that thread has not been
+ * started: the corlib keeps the flag in the managed Thread until Start, and sets it once the native thread exists. */
+IRON_API iron_result_t iron_exec_thread_set_background(iron_exec_context_t *ctx, void *managed_thread, iron_bool background);
+IRON_API iron_result_t iron_exec_thread_get_background(iron_exec_context_t *ctx, void *managed_thread, iron_bool *background);
+
+/* Waits until every started foreground thread other than the main thread has ended, as .NET does once Main returns
+ * (the calling thread gives up the execution lock while it waits). IRON_TRUE when background threads are still
+ * running then: the host ends the process with iron_exec_abandon instead of destroying the context. */
+IRON_API iron_bool iron_exec_wait_foreground_threads(iron_exec_context_t *ctx);
+
+/* Stops managed execution for good while background threads still run, at process exit: takes the execution lock and
+ * never releases it, so no managed code runs again. The context and its domain must not be destroyed afterwards. */
+IRON_API void iron_exec_abandon(iron_exec_context_t *ctx);
 IRON_API iron_result_t iron_thread_ctx_start(iron_thread_context_t *thread);
 IRON_API iron_result_t iron_thread_ctx_join(iron_thread_context_t *thread,
                                              iron_u32 timeout_ms);
@@ -254,6 +275,17 @@ IRON_API iron_result_t iron_thread_ctx_join(iron_thread_context_t *thread,
 /* ============================================================================
  * Execution Context
  * ============================================================================ */
+
+/* Which interpreter runs IL methods while both exist (docs/design/ironir.md, section 14). IRON_EXEC_ENGINE_IR runs
+ * each method on IronIR when the translator supports it and on the old interpreter otherwise. */
+typedef enum iron_exec_engine {
+    IRON_EXEC_ENGINE_IR,
+    IRON_EXEC_ENGINE_OLD
+} iron_exec_engine_t;
+
+/* The default IronIR frame stack of a thread: 64 MB of slots and frame records on 64-bit targets, 16 MB on 32-bit
+ * ones (docs/design/ironir.md, section 4.3). */
+#define IRON_EXEC_DEFAULT_STACK_LIMIT ((iron_size)(sizeof(void *) == 8 ? 64u : 16u) * 1024u * 1024u)
 
 /* Execution context - global interpreter state */
 struct iron_exec_context {
@@ -283,6 +315,10 @@ struct iron_exec_context {
     /* Internal call table */
     iron_hashmap_t internal_calls;
 
+    /* The engine that runs methods, and the bytes of IronIR frame stack a thread may use (iron_exec_config_t). */
+    iron_exec_engine_t engine;
+    iron_size ir_stack_limit;
+
     /* Interned strings (ldstr literals, String.Intern): string object -> the GC handle that keeps it alive, keyed by
      * content. Accessed under the execution lock. */
     iron_hashmap_t interned_strings;
@@ -305,9 +341,11 @@ struct iron_exec_context {
 /* Settings of an execution context; IRON_EXEC_DEFAULT_CONFIG holds the defaults. */
 typedef struct iron_exec_config {
     iron_gc_config_t gc;
+    iron_exec_engine_t engine;
+    iron_size stack_limit;         /* bytes of IronIR frame stack per thread; past it the process ends ("Stack overflow.") */
 } iron_exec_config_t;
 
-#define IRON_EXEC_DEFAULT_CONFIG { IRON_GC_DEFAULT_CONFIG }
+#define IRON_EXEC_DEFAULT_CONFIG { IRON_GC_DEFAULT_CONFIG, IRON_EXEC_ENGINE_IR, IRON_EXEC_DEFAULT_STACK_LIMIT }
 
 /* Execution context API; a NULL config selects IRON_EXEC_DEFAULT_CONFIG. */
 IRON_API iron_result_t iron_exec_create(iron_exec_context_t **out_ctx,
@@ -357,6 +395,10 @@ typedef struct iron_ir_check_result {
 /* Decodes, validates and type-checks the IL body of method as the IronIR translator will, resolving its tokens in
  * the method's generic context; runs under the execution lock of the calling thread. Generates no code. */
 IRON_API iron_ir_check_result_t iron_ir_check_method(iron_thread_context_t *thread, iron_runtime_method_t *method);
+
+/* Translates method to IronIR as its first call would, then frees the code (a test of the translator); IRON_FALSE, with
+ * reason set to a static text, when IronIR does not run the method yet. Runs under the execution lock. */
+IRON_API iron_bool iron_ir_try_translate(iron_thread_context_t *thread, iron_runtime_method_t *method, const char **reason);
 
 /* Execute a method */
 IRON_API iron_result_t iron_exec_method(iron_exec_context_t *ctx,
@@ -422,7 +464,18 @@ IRON_API iron_bool iron_stack_value_box(iron_exec_context_t *ctx, iron_runtime_t
 IRON_API iron_bool iron_box_storage_value(iron_exec_context_t *ctx, iron_runtime_type_t *type, const void *storage, void **result);
 IRON_API iron_result_t iron_nullable_unbox(iron_exec_context_t *ctx, iron_runtime_type_t *type, void *object, iron_stack_value_t *result);
 
-/* Call method (creates new frame) */
+/* Creates a delegate of delegate_type bound to method and target, as Delegate.CreateDelegate does (II.14.6): an open
+ * static method (target NULL), an instance method closed over target (target may be NULL), an open instance method
+ * whose this is Invoke's first argument (target NULL), or, when allow_closed_static, a static method closed over its
+ * first argument (target, which may be NULL for a reference-type parameter). Parameters may be contravariant and the
+ * return covariant for reference types; a closed virtual method is resolved on target. IRON_ERR_INVALID_SIGNATURE
+ * when the method does not bind to the delegate type (Delegate.CreateDelegate throws ArgumentException or returns
+ * null), IRON_ERR_INVALID_ARGUMENT when delegate_type is not a delegate type. */
+IRON_API iron_result_t iron_delegate_bind(iron_exec_context_t *ctx, iron_runtime_type_t *delegate_type, void *target, iron_runtime_method_t *method,
+                                          iron_bool allow_closed_static, void **result);
+
+/* Calls method as a call instruction does: its arg_count arguments ("this" first) are on top of thread's evaluation
+ * stack; they are popped and the result, if any, is pushed. IRON_ERR_EXCEPTION when the call threw. */
 IRON_API iron_result_t iron_exec_call(iron_thread_context_t *thread,
                                        iron_runtime_method_t *method,
                                        iron_u32 arg_count);
@@ -430,11 +483,6 @@ IRON_API iron_result_t iron_exec_call(iron_thread_context_t *thread,
 /* Virtual call dispatch */
 IRON_API iron_runtime_method_t *iron_exec_resolve_virtual(iron_runtime_type_t *obj_type,
                                                            iron_runtime_method_t *method);
-
-/* Interface call dispatch */
-IRON_API iron_runtime_method_t *iron_exec_resolve_interface(iron_runtime_type_t *obj_type,
-                                                             iron_runtime_type_t *interface_type,
-                                                             iron_runtime_method_t *method);
 
 /* ============================================================================
  * Object Allocation

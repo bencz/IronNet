@@ -34,7 +34,7 @@ void iron_disasm_memberref(iron_assembly_t *assembly, iron_u32 row_index)
     class_token = iron_metadata_decode_coded(&assembly->metadata, 
                                                IRON_CODED_MEMBER_REF_PARENT,
                                                member_ref.class_);
-    class_table = (class_token >> 24) & 0xFF;
+    class_table = IRON_TOKEN_TABLE(class_token);
     
     if (class_table == IRON_TABLE_TYPE_REF) {
         iron_type_ref_row_t type_ref;
@@ -157,8 +157,8 @@ void iron_disasm_il_code(iron_assembly_t *assembly, const iron_u8 *code, iron_u3
             case IRON_OP_STRING:
                 if (ip + 4 <= code_size) {
                     iron_u32 token = code[ip] | (code[ip+1] << 8) | (code[ip+2] << 16) | (code[ip+3] << 24);
-                    iron_u32 table = (token >> 24) & 0xFF;
-                    iron_u32 row = token & 0x00FFFFFF;
+                    iron_u32 table = IRON_TOKEN_TABLE(token);
+                    iron_u32 row = IRON_TOKEN_INDEX(token);
                     printf("%s 0x%08X", name, token);
                     if (table == IRON_TABLE_MEMBER_REF) {
                         iron_member_ref_row_t mr;
@@ -172,7 +172,7 @@ void iron_disasm_il_code(iron_assembly_t *assembly, const iron_u8 *code, iron_u3
                             const char *mname = iron_metadata_get_string(&assembly->metadata, md.name);
                             printf(" [MethodDef:%u -> %s]", row, mname ? mname : "?");
                         }
-                    } else if (table == 0x70) {
+                    } else if (table == IRON_TABLE_USER_STRING) {
                         printf(" [UserString:%u]", row);
                     }
                     printf("\n");
@@ -262,7 +262,7 @@ void iron_disasm_assembly(iron_assembly_t *assembly)
             printf("]\n");
             
             /* Disassemble IL code if method has body */
-            if (row.rva != 0 && (row.impl_flags & 0x1000) == 0) {
+            if (row.rva != 0 && (row.impl_flags & IRON_IMPL_INTERNAL_CALL) == 0) {
                 iron_method_body_t body;
                 iron_result_t res = iron_parse_method_body(&assembly->image, row.rva, &body, assembly->domain->allocator);
                 if (IRON_RESULT_OK(res) && body.code && body.code_size > 0) {

@@ -13,3 +13,5 @@ IntBox.Show
 ValueImpl.M
 3,2,1
 Shape:Square
+VariantDerived.IOut<string>.Get
+ExplicitAndPublic.I.M ExplicitAndPublic.M

@@ -28,6 +28,33 @@ void iron_params_free(iron_allocator_t *allocator, iron_runtime_param_t **parame
     iron_free(allocator, parameters, (iron_size)parameter_count * sizeof(iron_runtime_param_t *));
 }
 
+void iron_method_release(iron_domain_t *domain, iron_runtime_method_t *method, iron_bool owns_body)
+{
+    iron_allocator_t *allocator = domain->allocator;
+
+    iron_token_cache_release(&method->token_cache);
+    if (method->ir && domain->method_ir_release) {
+        domain->method_ir_release(method);
+    }
+    method->ir = NULL;
+    if (owns_body && method->body) {
+        iron_free_method_body(method->body, allocator);
+        iron_free(allocator, method->body, sizeof(iron_method_body_t));
+    }
+    if (method->params) {
+        iron_params_free(allocator, method->params, method->param_count);
+    }
+    if (method->locals) {
+        iron_free(allocator, method->locals, (iron_size)method->local_count * sizeof(iron_runtime_type_t *));
+    }
+    if (method->generic_params) {
+        iron_generic_parameters_free(allocator, method->generic_params, method->generic_param_count);
+    }
+    if (method->is_generic_instance && method->generic_args) {
+        iron_free(allocator, method->generic_args, (iron_size)method->generic_arg_count * sizeof(iron_runtime_type_t *));
+    }
+}
+
 static iron_runtime_method_t *find_member_reference_method(iron_assembly_t *assembly,
                                                           const iron_member_ref_row_t *member_ref,
                                                           iron_runtime_type_t *type,

@@ -33,6 +33,7 @@ extern iron_result_t icall_SpanHelpers_ComputeHash(iron_exec_context_t*, iron_st
 
 /* reflection.c: delegates */
 extern iron_result_t icall_Delegate_GetMethodCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Delegate_BindCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* environment.c: Stopwatch */
 extern iron_result_t icall_Stopwatch_GetTimestamp(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -87,7 +88,12 @@ extern iron_result_t icall_Assembly_GetExecutingAssembly(iron_exec_context_t*, i
 extern iron_result_t icall_Assembly_GetCallingAssembly(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Assembly_GetEntryAssembly(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Assembly_GetAssembly(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
-extern iron_result_t icall_RuntimeAssembly_get_FullName(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeAssembly_GetSimpleName(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeAssembly_GetCultureName(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeAssembly_GetVersionCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeAssembly_GetPublicKeyCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeAssembly_LoadCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_AssemblyNameHelpers_ComputePublicKeyTokenCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_RuntimeAssembly_get_Location(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_RuntimeAssembly_GetTypes(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_RuntimeAssembly_GetTypeCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -158,7 +164,7 @@ extern iron_result_t icall_Array_CanPrimitiveWiden(iron_exec_context_t*, iron_st
 extern iron_result_t icall_Array_Copy(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Array_GetValue(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Array_SetValue(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
-extern iron_result_t icall_Array_CreateInstance(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Array_CreateInstanceCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* gc.c */
 extern iron_result_t icall_GC_Collect(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -168,6 +174,7 @@ extern iron_result_t icall_GC_ReRegisterForFinalize(iron_exec_context_t*, iron_s
 
 /* type.c */
 extern iron_result_t icall_Type_GetTypeFromHandle(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Type_TypeHandleCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_NameCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_NamespaceCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_ToStringCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -202,16 +209,17 @@ extern iron_result_t icall_Type_GetGenericParameterConstraints(iron_exec_context
 extern iron_result_t icall_Type_GetGenericTypeDefinitionCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_GetInterfaces(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_MakeGenericType(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
-extern iron_result_t icall_Type_MakeArrayType(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Type_MakeSZArrayTypeCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_MakeArrayTypeCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Type_IsSZArrayCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
-extern iron_result_t icall_Type_MakePointerType(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
-extern iron_result_t icall_Type_MakeByRefType(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Type_MakePointerTypeCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Type_MakeByRefTypeCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* enum.c */
 
 /* runtime_helpers.c */
 extern iron_result_t icall_RuntimeHelpers_InitializeArray(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeHelpers_RunClassConstructorCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* threading.c */
 extern iron_result_t icall_Interlocked_Increment_Int32(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -230,6 +238,8 @@ extern iron_result_t icall_Interlocked_MemoryBarrier(iron_exec_context_t*, iron_
 extern iron_result_t icall_Thread_Sleep(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Thread_StartInternal(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Thread_GetIsAliveInternal(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Thread_GetIsBackgroundCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Thread_SetIsBackgroundCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Thread_JoinInternal(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Thread_GetCurrentThreadInternal(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Monitor_Enter(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -277,6 +287,7 @@ static const icall_entry_t g_icall_table[] = {
     { "System.Object", "MemberwiseClone", "", icall_Object_MemberwiseClone },
     { "System.Runtime.CompilerServices.RuntimeHelpers", "GetHashCode", "System.Object", icall_Object_GetHashCode },
     { "System.Delegate", "GetMethodCore", "", icall_Delegate_GetMethodCore },
+    { "System.Delegate", "BindCore", "System.Type,System.Object,System.Reflection.MethodInfo", icall_Delegate_BindCore },
 
     /* System.ValueType */
     { "System.ValueType", "EqualsInternal", "System.Object", icall_ValueType_EqualsInternal },
@@ -320,7 +331,12 @@ static const icall_entry_t g_icall_table[] = {
     { "System.Reflection.Assembly", "GetCallingAssembly", "", icall_Assembly_GetCallingAssembly },
     { "System.Reflection.Assembly", "GetEntryAssembly", "", icall_Assembly_GetEntryAssembly },
     { "System.Reflection.Assembly", "GetAssemblyCore", "System.Type", icall_Assembly_GetAssembly },
-    { "System.Reflection.RuntimeAssembly", "get_FullName", "", icall_RuntimeAssembly_get_FullName },
+    { "System.Reflection.RuntimeAssembly", "GetSimpleName", "", icall_RuntimeAssembly_GetSimpleName },
+    { "System.Reflection.RuntimeAssembly", "GetCultureName", "", icall_RuntimeAssembly_GetCultureName },
+    { "System.Reflection.RuntimeAssembly", "GetVersionCore", "", icall_RuntimeAssembly_GetVersionCore },
+    { "System.Reflection.RuntimeAssembly", "GetPublicKeyCore", "", icall_RuntimeAssembly_GetPublicKeyCore },
+    { "System.Reflection.RuntimeAssembly", "LoadCore", "System.String,System.String,System.Int32,System.Int32,System.Int32,System.Int32", icall_RuntimeAssembly_LoadCore },
+    { "System.Reflection.AssemblyNameHelpers", "ComputePublicKeyTokenCore", "System.Byte[],System.Byte[]", icall_AssemblyNameHelpers_ComputePublicKeyTokenCore },
     { "System.Reflection.RuntimeAssembly", "get_Location", "", icall_RuntimeAssembly_get_Location },
     { "System.Reflection.RuntimeAssembly", "GetTypes", "", icall_RuntimeAssembly_GetTypes },
     { "System.Reflection.RuntimeAssembly", "GetTypeCore", "System.String,System.Boolean", icall_RuntimeAssembly_GetTypeCore },
@@ -343,13 +359,13 @@ static const icall_entry_t g_icall_table[] = {
     { "System.Reflection.RuntimeMethodInfo", "GetGenericMethodDefinition", "", icall_RuntimeMethodInfo_GetGenericMethodDefinition },
     { "System.Reflection.RuntimeMethodInfo", "MakeGenericMethod", "System.Type[]", icall_RuntimeMethodInfo_MakeGenericMethod },
     { "System.Reflection.RuntimeMethodInfo", "GetParameters", "", icall_RuntimeMethodInfo_GetParameters },
-    { "System.Reflection.RuntimeMethodInfo", "Invoke", "System.Object,System.Object[]", icall_RuntimeMethodInfo_Invoke },
+    { "System.Reflection.RuntimeMethodInfo", "InvokeCore", "System.Object,System.Object[]", icall_RuntimeMethodInfo_Invoke },
     { "System.Reflection.RuntimeConstructorInfo", "get_Name", "", icall_RuntimeMethodInfo_get_Name },
     { "System.Reflection.RuntimeConstructorInfo", "get_DeclaringType", "", icall_RuntimeMethodInfo_get_DeclaringType },
     { "System.Reflection.RuntimeConstructorInfo", "get_Attributes", "", icall_RuntimeMethodInfo_get_Attributes },
     { "System.Reflection.RuntimeConstructorInfo", "get_ContainsGenericParameters", "", icall_RuntimeMethodInfo_get_ContainsGenericParameters },
     { "System.Reflection.RuntimeConstructorInfo", "GetParameters", "", icall_RuntimeMethodInfo_GetParameters },
-    { "System.Reflection.RuntimeConstructorInfo", "Invoke", "System.Object,System.Object[]", icall_RuntimeMethodInfo_Invoke },
+    { "System.Reflection.RuntimeConstructorInfo", "InvokeCore", "System.Object,System.Object[]", icall_RuntimeMethodInfo_Invoke },
     { "System.Reflection.RuntimeFieldInfo", "get_Name", "", icall_RuntimeFieldInfo_get_Name },
     { "System.Reflection.RuntimeFieldInfo", "get_DeclaringType", "", icall_RuntimeFieldInfo_get_DeclaringType },
     { "System.Reflection.RuntimeFieldInfo", "get_FieldType", "", icall_RuntimeFieldInfo_get_FieldType },
@@ -432,8 +448,7 @@ static const icall_entry_t g_icall_table[] = {
     { "System.Array", "SetValue", "System.Object,System.Int32,System.Int32", icall_Array_SetValue },
     { "System.Array", "SetValue", "System.Object,System.Int32,System.Int32,System.Int32", icall_Array_SetValue },
     { "System.Array", "SetValue", "System.Object,System.Int32[]", icall_Array_SetValue },
-    { "System.Array", "CreateInstance", "System.Type,System.Int32[]", icall_Array_CreateInstance },
-    { "System.Array", "CreateInstance", "System.Type,System.Int32[],System.Int32[]", icall_Array_CreateInstance },
+    { "System.Array", "CreateInstanceCore", "System.Type,System.Int32[],System.Int32[]", icall_Array_CreateInstanceCore },
 
     /* System.GC */
     { "System.GC", "Collect", "", icall_GC_Collect },
@@ -443,6 +458,7 @@ static const icall_entry_t g_icall_table[] = {
 
     /* System.Type */
     { "System.Type", "GetTypeFromHandle", "System.RuntimeTypeHandle", icall_Type_GetTypeFromHandle },
+    { "System.Type", "TypeHandleCore", "", icall_Type_TypeHandleCore },
     { "System.Type", "NameCore", "", icall_Type_NameCore },
     { "System.Type", "NamespaceCore", "", icall_Type_NamespaceCore },
     { "System.Type", "ToStringCore", "", icall_Type_ToStringCore },
@@ -472,11 +488,11 @@ static const icall_entry_t g_icall_table[] = {
     { "System.Type", "GetGenericTypeDefinitionCore", "", icall_Type_GetGenericTypeDefinitionCore },
     { "System.Type", "GetInterfaces", "", icall_Type_GetInterfaces },
     { "System.Type", "MakeGenericType", "System.Type[]", icall_Type_MakeGenericType },
-    { "System.Type", "MakeArrayType", "", icall_Type_MakeArrayType },
+    { "System.Type", "MakeSZArrayTypeCore", "", icall_Type_MakeSZArrayTypeCore },
     { "System.Type", "MakeArrayTypeCore", "System.Int32", icall_Type_MakeArrayTypeCore },
     { "System.Type", "IsSZArrayCore", "", icall_Type_IsSZArrayCore },
-    { "System.Type", "MakePointerType", "", icall_Type_MakePointerType },
-    { "System.Type", "MakeByRefType", "", icall_Type_MakeByRefType },
+    { "System.Type", "MakePointerTypeCore", "", icall_Type_MakePointerTypeCore },
+    { "System.Type", "MakeByRefTypeCore", "", icall_Type_MakeByRefTypeCore },
 
     /* System.Enum */
     { "System.Enum", "GetEnumRawValues", "System.Type", icall_Enum_GetEnumRawValues },
@@ -487,6 +503,7 @@ static const icall_entry_t g_icall_table[] = {
 
     /* System.Runtime.CompilerServices.RuntimeHelpers */
     { "System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", "System.Array,System.RuntimeFieldHandle", icall_RuntimeHelpers_InitializeArray },
+    { "System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructorCore", "System.Type", icall_RuntimeHelpers_RunClassConstructorCore },
 
     /* System.Threading.Interlocked */
     { "System.Threading.Interlocked", "Increment", "System.Int32&", icall_Interlocked_Increment_Int32 },
@@ -507,7 +524,9 @@ static const icall_entry_t g_icall_table[] = {
 
     /* System.Threading.Thread */
     { "System.Threading.Thread", "Sleep", "System.Int32", icall_Thread_Sleep },
-    { "System.Threading.Thread", "StartInternal", "System.Delegate,System.Object,System.Boolean", icall_Thread_StartInternal },
+    { "System.Threading.Thread", "StartInternal", "System.Delegate,System.Object,System.Boolean,System.Boolean", icall_Thread_StartInternal },
+    { "System.Threading.Thread", "GetIsBackgroundCore", "", icall_Thread_GetIsBackgroundCore },
+    { "System.Threading.Thread", "SetIsBackgroundCore", "System.Boolean", icall_Thread_SetIsBackgroundCore },
     { "System.Threading.Thread", "GetIsAliveInternal", "", icall_Thread_GetIsAliveInternal },
     { "System.Threading.Thread", "JoinInternal", "System.Int32", icall_Thread_JoinInternal },
     { "System.Threading.Thread", "GetCurrentThreadInternal", "", icall_Thread_GetCurrentThreadInternal },

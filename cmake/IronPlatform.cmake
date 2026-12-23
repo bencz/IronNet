@@ -4,6 +4,7 @@
 #   src/platform/<compiler>/  gnu (GCC, Clang, MinGW) or msvc: iron/compiler.h, iron/atomic.h
 # The export macro IRON_API comes from a header generated into the build tree (iron/export.h).
 
+include(CheckCSourceCompiles)
 include(CheckStructHasMember)
 include(CheckSymbolExists)
 include(CMakePushCheckState)
@@ -98,6 +99,36 @@ function(iron_platform_sources out_variable)
             COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00")
     endif()
     set(${out_variable} ${sources} PARENT_SCOPE)
+endfunction()
+
+option(IRON_ENABLE_COMPUTED_GOTO "Dispatch the IronIR loop with computed goto where the compiler backend supports it" ON)
+
+# Defines IRON_HAVE_COMPUTED_GOTO on target when the option is on and the compiler backend's IRON_LABEL_ADDRESS and
+# IRON_GOTO_ADDRESS compile without any diagnostic under -Wpedantic -Werror; the IronIR loop uses its switch otherwise.
+function(iron_configure_dispatch target)
+    if(NOT IRON_ENABLE_COMPUTED_GOTO OR NOT IRON_PLATFORM_COMPILER STREQUAL "gnu")
+        return()
+    endif()
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_INCLUDES "${IRON_PLATFORM_DIR}/${IRON_PLATFORM_COMPILER}")
+    set(CMAKE_REQUIRED_FLAGS "-std=c11 -Wall -Wextra -Wpedantic -Werror")
+    check_c_source_compiles("
+#include \"iron/compiler.h\"
+int main(int argc, char **argv)
+{
+    static void *const labels[] = { IRON_LABEL_ADDRESS(first), IRON_LABEL_ADDRESS(second) };
+
+    (void)argv;
+    IRON_GOTO_ADDRESS(labels[argc & 1]);
+first:
+    return 1;
+second:
+    return 0;
+}" IRON_HAVE_COMPUTED_GOTO)
+    cmake_pop_check_state()
+    if(IRON_HAVE_COMPUTED_GOTO)
+        target_compile_definitions(${target} PRIVATE IRON_HAVE_COMPUTED_GOTO=1)
+    endif()
 endfunction()
 
 # Adds the selected backend headers and the generated export header to target, and installs them.

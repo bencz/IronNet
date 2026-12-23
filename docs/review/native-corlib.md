@@ -19,8 +19,8 @@ It is not safe or compatible yet. Top risks:
   `ArgumentException`, `NotSupportedException` or `IndexOutOfRangeException`).
 - **Type objects.** `System.Type` instances are raw native descriptors cast without validation; a user subclass of
   `Type` or a default handle is read as one.
-- **Coverage.** Reflection has no custom attributes, binder conversions or `TargetInvocationException`. Marshal and
-  Environment are a fraction of the .NET Standard 2.0 contract.
+- **Coverage.** Reflection has no custom attributes and no `Binder`. Marshal and Environment are a fraction of the .NET
+  Standard 2.0 contract.
 
 ## 2. Findings
 
@@ -40,10 +40,9 @@ It is not safe or compatible yet. Top risks:
 - Category: correctness. Status: CONFIRMED.
 - Where: `exec.c` (`g_error_exceptions`, `convert_managed_call_error`). Icalls return generic `IRON_ERR_*` codes; the
   table turns each code into one exception type, and unmapped codes become `InvalidProgramException`.
-- Repro (each is catchable, but as `TypeLoadException`):
-  - `typeof(int).MakeArrayType(0)` (.NET: `IndexOutOfRangeException`)
-  - `typeof(Nullable<>).MakeGenericType(typeof(string))` (.NET: `ArgumentException`)
-  - `Array.CreateInstance(typeof(List<>), 1)` (.NET: `NotSupportedException`)
+- Repro: `typeof(Nullable<>).MakeGenericType(typeof(string))` throws `TypeLoadException` (.NET: `ArgumentException`).
+  The checks of `MakeArrayType`, `MakePointerType`, `MakeByRefType` and `Array.CreateInstance` are managed and throw
+  .NET's exceptions (`examples/TypeConstructionTest.cs`).
 - Fix: icalls raise exact exception types (section 4). The string constructors already do it through `iron_throw_new`
   (`src/corlib/string.c`), but exceptions built from a message alone leave `ParamName` and `ActualValue` null; the
   managed validation of .NET (the VM running a static `String.Ctor` helper in place of the constructor) would remove
@@ -51,43 +50,38 @@ It is not safe or compatible yet. Top risks:
 
 ### [high] `System.Type` and handle arguments are cast to native descriptors without validation
 - Category: memory-safety, hostile-input. Status: CONFIRMED.
-- Where: `src/corlib/type.c:10-17` (`get_runtime_type_argument`) and every user of it;
-  `reflection.c:717/733/766/890/990/1090/1136`; `marshal.c:82`; `type.c:43-70` (`GetTypeFromHandle`);
-  `runtime_helpers.c:179`.
+- Where: `src/corlib/type.c` (`get_runtime_type_argument`) and every user of it; the Type arguments read in
+  `reflection.c`, `marshal.c` (`SizeOf`) and `runtime_helpers.c` (`InitializeArray`).
 - Cause: a `Type` object is the `iron_runtime_type_t*` itself, and `System.Type` is abstract and subclassable. Only
-  `Array.CreateInstance`, `MakeGenericType` and `MakeGenericMethod` call `iron_domain_is_type_descriptor`.
+  `Array.CreateInstance`, `MakeGenericType`, `MakeGenericMethod`, `Type.TypeHandle`, `GetTypeFromHandle` (for a
+  handle built in managed code), `Delegate.CreateDelegate` and `RuntimeHelpers.RunClassConstructor` call
+  `iron_domain_is_type_descriptor`.
 - Repro with `class MyType : Type {}` (it compiles against this corlib, whose `Type` declares no abstract members):
   `Marshal.SizeOf((Type)new MyType())` returns 8 and `new MyType().Name` returns `""`, read from an object that is not a
   descriptor; `IsAssignableFrom` and `GetMethods` return False and an empty array.
-- Repro with handles: `Type.GetTypeFromHandle(default(RuntimeTypeHandle))` returns a non-null `Type` (.NET: null).
+- `Type.GetTypeFromHandle` reads a handle passed bare (`ldtoken`) or as its struct (`Type.TypeHandle`), and returns null
+  for the default handle or a value that is not a descriptor (`examples/ReflectionHidingTest.cs`).
 - Related: the reflection objects' private `_handle` field is a raw pointer that `FieldInfo.SetValue` can overwrite.
 - Fix: one accessor `iron_corlib_type_argument()` that validates and throws `ArgumentException`/`NotSupportedException`.
-  Decode handle structs properly (the value may be a struct holding the pointer). Target design: a managed `RuntimeType
-  : Type` object holding the descriptor, so user subclasses never reach native code.
+  Target design: a managed `RuntimeType : Type` object holding the descriptor, so user subclasses never reach native
+  code.
 
-### [high] `Invoke` and `FieldInfo` semantics differ from .NET
+### [high] `FieldInfo` semantics differ from .NET
 - Category: correctness. Status: CONFIRMED against .NET 8.
-- Where: `src/corlib/reflection.c:1424-1466` (argument conversion), `:1657-1661` (error return), `:1873` (init-only
-  check).
+- Where: `src/corlib/reflection.c` (`FieldInfo.SetValue`, init-only check), `ParameterInfo.DefaultValue`.
 
 | Case | IronNet | .NET |
 |---|---|---|
-| Target method throws | original exception | `TargetInvocationException` with inner |
-| `int` passed for `long` or `double` parameter | `InvalidCastException` | widened |
-| `int` passed for enum parameter | `InvalidCastException` | accepted |
-| `null` for value-type parameter | `InvalidCastException` | `default(T)` |
-| Wrong argument count | `ArgumentException` | `TargetParameterCountException` |
-| Wrong argument type | `InvalidCastException` | `ArgumentException` |
-| Null or wrong target | `NullReference` / `InvalidCast` | `TargetException` |
-| Constructor of abstract class | creates instance | `MemberAccessException` |
 | `SetValue` on `readonly` instance field | `InvalidOperationException` | allowed |
 | `SetValue` on const | `InvalidOperationException` | `FieldAccessException` |
 | `SetValue` of `short` into `int` field | `InvalidCastException` | widened |
-| `GetMethod("Bar") == GetMethod("Bar")` | false (`Equals` is true) | true |
 | `ParameterInfo.DefaultValue`, no default | null | `DBNull.Value` |
 
-- Fix: binder in managed code (`CheckArguments` with widening table, enum underlying, `Type.Missing`); wrap the callee
-  in `TargetInvocationException`; cache member wrappers per type so identity holds.
+- `MethodBase.Invoke` follows .NET: the target, count and argument checks and conversions are managed
+  (`corlib/System/Reflection/InvokeUtils.cs`), the native `InvokeCore` only calls, and exceptions of the callee arrive
+  wrapped in `TargetInvocationException` (`examples/MethodInvokeTest.cs`). Reflection objects are not cached, but their
+  `Equals` and the equality operators compare the member, so `GetMethod("Bar") == GetMethod("Bar")` is True.
+- Fix: run `FieldInfo.SetValue` through the same `InvokeUtils` checks.
 
 ### [high] `ValueType.Equals` / `GetHashCode` ignore field `Equals` overrides
 - Category: correctness. Status: CONFIRMED.
@@ -104,11 +98,10 @@ It is not safe or compatible yet. Top risks:
   tightly packed) and `memcmp` on that path; otherwise call each field's virtual `Equals`/`GetHashCode` from managed
   code. Hash is the first non-null field's hash, as in .NET.
 
-### [medium] `Array.CreateInstance` with lower bounds or `void`
-- Category: correctness. Status: CONFIRMED. Where: `src/corlib/array.c` (`CreateInstance`).
+### [medium] `Array.CreateInstance` with lower bounds
+- Category: correctness. Status: CONFIRMED. Where: `src/corlib/array.c` (`CreateInstanceCore`).
 - `Array.CreateInstance(typeof(int), new[]{3}, new[]{0})` returns `Int32[*]` and `is int[]` is false; .NET returns
   `int[]` (rank 1 with a zero lower bound is an SZ array).
-- `Array.CreateInstance(typeof(void), 1)` succeeds; .NET throws `NotSupportedException`.
 - (`Array.Copy` widening, boxing, unboxing and same-size reinterpretation, `ArrayTypeMismatchException` and
   `SetValue` widening follow .NET: `examples/ArrayConversionTest.cs`.)
 
@@ -121,13 +114,11 @@ It is not safe or compatible yet. Top risks:
 | generic parameter `.Namespace` | null | declaring type's namespace |
 | `IsClass` for `int[]`, `int*`, `int&`, `T` | False | True |
 | `typeof(int[]).GetInterfaces().Length` | 6 | 11 |
-| `typeof(int).MakeArrayType(1) == typeof(int[])` | True | False |
 | `typeof(int[]).IsAssignableFrom(typeof(uint[]))` | False | True |
 | generic parameter `.BaseType` | null | `Object` |
 | `GenericParameterPosition` on non-parameter | `ArgumentException` | `InvalidOperationException` |
 
-- `Type` does not derive from `MemberInfo`, and `TypeHandle`, `Assembly`, `Module`, `AssemblyQualifiedName`,
-  `IsAbstract/IsSealed/IsPublic` and `GetTypeCode` are absent.
+- `Type` does not derive from `MemberInfo`, and `Module` and `GetTypeCode` are absent.
 - Names follow .NET (`examples/TypeNameTest.cs`). Fix: `IsClass = !IsInterface && !IsValueType`; the array interface
   list and the array variance rules of ECMA-335 I.8.7.
 
@@ -199,16 +190,16 @@ It is not safe or compatible yet. Top risks:
   - No custom attributes at all (`GetCustomAttributes`, `IsDefined`, `CustomAttributeData`, blob decoding). Only
     `FlagsAttribute` is detected, by constructor type name.
   - No `Activator`, `Module`, `MemberInfo.MetadataToken`, `ReflectedType`, `GetInterfaceMap`, `Type.GetType(string)`,
-    assembly-qualified names, `Assembly.Load*`, `GetManifestResource*`, `GetReferencedAssemblies`.
-  - No `MethodBase.GetCurrentMethod`, `GetMethodBody`, `MethodImplAttributes`, `Delegate.CreateDelegate`,
-    `DynamicInvoke`.
+    assembly-qualified names, `Assembly.Load(byte[])`, `LoadFrom`, `LoadFile`, `GetManifestResource*`,
+    `GetReferencedAssemblies`.
+  - No `MethodBase.GetCurrentMethod`, `GetMethodBody`, `MethodImplAttributes`.
   - No `PropertyInfo.GetValue/SetValue` in native; `Binder` and `BindingFlags.InvokeMethod` paths absent.
 - **Marshal / interop**
   - No P/Invoke loader (no `dlopen`/`LoadLibrary` in `src/`).
   - `StructureToPtr`, `PtrToStructure`, `OffsetOf`, `Read*/Write*`, `Copy` for non-byte arrays.
   - `AllocCoTaskMem`, `ReAllocHGlobal`, `GetFunctionPointerForDelegate`, `GetDelegateForFunctionPointer`, `GCHandle`,
     `PtrToStringUTF8`, length-taking `PtrToString*`.
-- **RuntimeHelpers**: `Equals`, `RunClassConstructor`, `GetObjectValue`, `EnsureSufficientExecutionStack`,
+- **RuntimeHelpers**: `Equals`, `GetObjectValue`, `EnsureSufficientExecutionStack`,
   `GetUninitializedObject`.
 - **Array**: `long` index overloads, `ConstrainedCopy`, a native `IndexOf` fast path, `Buffer.BlockCopy`/`MemoryCopy`.
 
@@ -232,8 +223,7 @@ style; overflow guards; the LE decoding in `InitializeArray` and `create_metadat
 **Rewrite: error reporting.**
 - `iron_throw_new(ctx, IRON_WK_ARGUMENT_OUT_OF_RANGE, "count", msg)` using a domain table of well-known exception types
   resolved once.
-- Add `ArrayTypeMismatch`, `Format`, `NotSupported`, `TargetInvocation`, `TargetParameterCount`, `Target`,
-  `FieldAccess`, `MemberAccess`, `MissingMethod`.
+- Add `ArrayTypeMismatch`, `Format`, `NotSupported`, `FieldAccess`, `MemberAccess`, `MissingMethod`.
 - The default case of `convert_managed_call_error` never returns a raw error to the interpreter loop.
 
 **Rewrite: `Type` and reflection objects.**
@@ -242,8 +232,8 @@ style; overflow guards; the LE decoding in `InitializeArray` and `create_metadat
 - Native returns raw descriptor arrays; managed code builds and caches the `MemberInfo` wrappers per `RuntimeType`. This
   removes the four copy-pasted collector loops (about 450 lines), the GC hazards and the identity bug, and makes name
   strings cacheable.
-- `Invoke`: managed binder and `TargetInvocationException` wrapping, with one native primitive `InvokeRaw(method,
-  target, object[])` that roots through the array.
+- `Invoke` already has this shape: managed checks and `TargetInvocationException` wrapping over the native
+  `InvokeCore(target, object[])`, which roots through the array; a `Binder` would sit in the managed part.
 
 **Move to managed C#:** the `ValueType.Equals` slow path, reflection filtering and binding, `Environment` (over
 `getenv`/`getcwd` primitives), Marshal logic.

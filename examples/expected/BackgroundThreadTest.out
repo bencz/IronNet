@@ -1,0 +1,4 @@
+default background: False
+background after start: True
+main done
+foreground done

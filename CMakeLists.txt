@@ -43,12 +43,14 @@ set(IRON_SOURCES
     src/core/memory.c
     src/core/types.c
     src/core/debug.c
+    src/core/sha1.c
     src/pe/pe.c
     src/metadata/metadata.c
     src/runtime/opcode_table.c
     src/runtime/exec.c
     src/runtime/domain.c
     src/runtime/assembly.c
+    src/runtime/binding.c
     src/runtime/type_loader.c
     src/runtime/well_known.c
     src/runtime/constructed_types.c
@@ -57,6 +59,7 @@ set(IRON_SOURCES
     src/runtime/methods.c
     src/runtime/fields.c
     src/runtime/properties.c
+    src/runtime/member_lists.c
     src/runtime/method_table.c
     src/runtime/type_relations.c
     src/runtime/type_names.c
@@ -66,6 +69,9 @@ set(IRON_SOURCES
     src/runtime/monitor.c
     src/runtime/token_cache.c
     src/runtime/ir/ir_check.c
+    src/runtime/ir/ir_emit.c
+    src/runtime/ir/ir_gcmap.c
+    src/runtime/ir/ir_run.c
     src/gc/gc.c
     src/corlib/value.c
     src/corlib/string.c
@@ -117,6 +123,7 @@ target_include_directories(iron
 
 iron_enable_strict_warnings(iron)
 iron_configure_platform(iron)
+iron_configure_dispatch(iron)
 
 # Each managed call recurses through the interpreter's C functions. At -O3, GCC inlines so much into the opcode switch
 # that one managed call needs about 10 KB of native stack instead of 2 KB, which divides the reachable recursion depth

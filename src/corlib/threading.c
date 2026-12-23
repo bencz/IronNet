@@ -6,6 +6,7 @@
 #include "iron/corlib.h"
 #include "iron/runtime.h"
 #include "iron/thread.h"
+#include "iron/atomic.h"
 #include <string.h>
 
 /* The location of a ref argument: a managed reference, or an unmanaged pointer converted to one (ref *(long*)p),
@@ -281,8 +282,8 @@ iron_result_t icall_Thread_StartInternal(iron_exec_context_t *ctx, iron_stack_va
     iron_result_t create_result;
     iron_result_t start_result;
 
-    if (!ctx || !args || arg_count < 4) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.StartInternal requires a thread, delegate, parameter, and parameter flag");
+    if (!ctx || !args || arg_count < 5) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.StartInternal requires a thread, delegate, parameter, parameter flag and background flag");
     }
 
     managed_thread = iron_corlib_object_argument(&args[0]);
@@ -305,6 +306,9 @@ iron_result_t icall_Thread_StartInternal(iron_exec_context_t *ctx, iron_stack_va
         memcpy(&thread->thread_id, (const iron_u8 *)managed_thread + managed_id_field->offset, sizeof(thread->thread_id));
     }
 
+    /* Thread.IsBackground set before Start: the process does not wait for this thread at exit. */
+    iron_atomic_store_i32(&thread->background, args[4].value.i32 != 0 ? 1 : 0);
+
     start_result = iron_thread_ctx_start(thread);
     if (!IRON_RESULT_OK(start_result)) {
         iron_thread_destroy(thread);
@@ -314,6 +318,41 @@ iron_result_t icall_Thread_StartInternal(iron_exec_context_t *ctx, iron_stack_va
     if (result) {
         result->type = IRON_VAL_VOID;
     }
+    return IRON_SUCCESS;
+}
+
+/* Thread.GetIsBackgroundCore(): the runtime thread's background flag as 1 or 0, or -1 when the thread is not started. */
+iron_result_t icall_Thread_GetIsBackgroundCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_bool background;
+    void *managed_thread;
+
+    if (!ctx || !args || arg_count < 1 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.GetIsBackgroundCore requires a thread and result slot");
+    }
+    managed_thread = iron_corlib_object_argument(&args[0]);
+    if (!managed_thread) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Thread.GetIsBackgroundCore requires a thread");
+    }
+    result->type = IRON_VAL_I32;
+    result->value.i32 = IRON_RESULT_OK(iron_exec_thread_get_background(ctx, managed_thread, &background)) ? (background ? 1 : 0) : -1;
+    return IRON_SUCCESS;
+}
+
+/* Thread.SetIsBackgroundCore(bool): sets the runtime thread's background flag; false when the thread is not started. */
+iron_result_t icall_Thread_SetIsBackgroundCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    void *managed_thread;
+
+    if (!ctx || !args || arg_count < 2 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.SetIsBackgroundCore requires a thread, a flag and a result slot");
+    }
+    managed_thread = iron_corlib_object_argument(&args[0]);
+    if (!managed_thread) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Thread.SetIsBackgroundCore requires a thread");
+    }
+    result->type = IRON_VAL_I32;
+    result->value.i32 = IRON_RESULT_OK(iron_exec_thread_set_background(ctx, managed_thread, args[1].value.i32 != 0)) ? 1 : 0;
     return IRON_SUCCESS;
 }
 

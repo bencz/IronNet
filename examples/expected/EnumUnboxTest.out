@@ -1,0 +1,19 @@
+(byte)E.A: 3
+(int)F.B: -2
+(F)-2: B
+(E)(byte)3: A
+(long)G.C: 5
+(H)7u: D
+(F2)F.B: X
+(uint)F.B: InvalidCastException: Unable to cast object of type 'F' to type 'System.UInt32'.
+(sbyte)E.A: InvalidCastException: Unable to cast object of type 'E' to type 'System.SByte'.
+(int)G.C: InvalidCastException: Unable to cast object of type 'G' to type 'System.Int32'.
+(int)H.D: InvalidCastException: Unable to cast object of type 'H' to type 'System.Int32'.
+(H)1: InvalidCastException: Unable to cast object of type 'System.Int32' to type 'H'.
+(E)F.B: InvalidCastException: Unable to cast object of type 'F' to type 'E'.
+(E?)(byte)3: InvalidCastException: Unable to cast object of type 'System.Byte' to type 'System.Nullable`1[E]'.
+(int?)F.B: InvalidCastException: Unable to cast object of type 'F' to type 'System.Nullable`1[System.Int32]'.
+(F?)F.B: B
+E.A is byte: False
+(byte)3 is E: False
+F.B is int: False

@@ -1,0 +1,8 @@
+Green,Blue,Red
+Green,Blue,Red 1
+Green,Red Red Green,Blue,Red Blue
+1 199 -7
+EnumComparer`1 EnumEqualityComparer`1 StringEqualityComparer NullableEqualityComparer`1
+True -3 -3 200
+True True True 1
+-3 -128 2 -2147483648 0 65000 -1 -3 -3 -128

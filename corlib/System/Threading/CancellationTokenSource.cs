@@ -18,7 +18,9 @@ namespace System.Threading
         private ManualResetEvent _event;
         private volatile bool _cancellationRequested;
         private bool _disposed;
-        private int _cancelAfterVersion;
+        private TimerQueueTimer _timer;
+
+        private static readonly TimerCallback s_timerCallback = state => ((CancellationTokenSource)state).CancelFromTimer();
 
         internal static readonly ManualResetEvent NeverCanceledEvent = new ManualResetEvent(false);
         internal static readonly CancellationTokenSource CanceledSource = CreateCanceledSource();
@@ -115,7 +117,6 @@ namespace System.Threading
             }
 
             _cancellationRequested = true;
-            _cancelAfterVersion++;
             if (_event != null)
             {
                 _event.Set();
@@ -215,6 +216,30 @@ namespace System.Threading
             }
         }
 
+        // The CancelAfter timer fell due: cancel unless disposed or already canceled; callbacks' exceptions are not
+        // thrown to the timer, as in .NET.
+        private void CancelFromTimer()
+        {
+            CallbackRegistration[] callbacks = null;
+            Monitor.Enter(_gate);
+            try
+            {
+                if (!_disposed)
+                {
+                    callbacks = BeginCancellation();
+                }
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+
+            if (callbacks != null)
+            {
+                ExecuteCallbacks(callbacks, false);
+            }
+        }
+
         public void CancelAfter(int millisecondsDelay)
         {
             if (millisecondsDelay < -1)
@@ -222,7 +247,7 @@ namespace System.Threading
                 throw new ArgumentOutOfRangeException("millisecondsDelay");
             }
 
-            int version;
+            TimerQueueTimer timer;
             Monitor.Enter(_gate);
             try
             {
@@ -232,46 +257,15 @@ namespace System.Threading
                     return;
                 }
 
-                version = ++_cancelAfterVersion;
+                // One timer per source, as in .NET: CancelAfter moves it, -1 stops it, Dispose ends it.
+                timer = _timer ??= new TimerQueueTimer(s_timerCallback, this);
             }
             finally
             {
                 Monitor.Exit(_gate);
             }
 
-            if (millisecondsDelay == -1)
-            {
-                return;
-            }
-
-            Thread timerThread = new Thread(() =>
-            {
-                if (millisecondsDelay > 0)
-                {
-                    Thread.Sleep(millisecondsDelay);
-                }
-
-                CallbackRegistration[] callbacks = null;
-                Monitor.Enter(_gate);
-                try
-                {
-                    if (!_disposed && !_cancellationRequested && version == _cancelAfterVersion)
-                    {
-                        callbacks = BeginCancellation();
-                    }
-                }
-                finally
-                {
-                    Monitor.Exit(_gate);
-                }
-
-                if (callbacks != null)
-                {
-                    ExecuteCallbacks(callbacks, false);
-                }
-            });
-            timerThread.IsBackground = true;
-            timerThread.Start();
+            timer.Change((uint)millisecondsDelay, Timeout.UnsignedInfinite);
         }
 
         public void CancelAfter(TimeSpan delay)
@@ -398,7 +392,7 @@ namespace System.Threading
                 }
 
                 _disposed = true;
-                _cancelAfterVersion++;
+                _timer?.Dispose();
                 for (int i = 0; i < _callbacks.Count; i++)
                 {
                     _callbacks[i].Active = false;

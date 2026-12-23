@@ -1,0 +1,62 @@
+open static: IntFn Twice target=null -> 20
+open static v2: IntFn Twice target=null -> 20
+open static v2 target: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+open static v2 target nothrow: null
+closed instance: IntFn Add target=C -> 14
+closed instance null: IntFn Add target=null -> TIE:NullReferenceException
+closed instance v1: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+closed instance v1 nothrow: null
+closed virtual: IntFn Virt target=D -> 30
+open instance: OpenInst Add target=null -> 11
+open instance v2: OpenInst Add target=null -> 11
+open virtual: OpenInst Virt target=null -> 20
+open struct: OpenStruct Get target=null -> 13
+closed static: IntFn Sum target=C -> 19
+closed static null: IntFn Sum target=null -> -90
+closed static v1: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+closed static wrong target: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+closed static string null: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+closed string: Func`1 IsNull target=String -> abc
+closed string null: Func`1 IsNull target=null -> null
+contravariant: ObjFn Echo target=null -> echo:s
+covariant: StrFn Echo target=null -> echo:o
+value mismatch: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+value mismatch nothrow: null
+count mismatch: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+not delegate: ArgumentException: Type must derive from Delegate. (Parameter 'type')
+delegate base: ArgumentException: Type must derive from Delegate. (Parameter 'type')
+open generic delegate: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+generic method def: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+generic method inst: IntFn G target=null -> 17
+null type: ArgumentNullException: Value cannot be null. (Parameter 'type')
+null method: ArgumentNullException: Value cannot be null. (Parameter 'method')
+null method v2: ArgumentNullException: Value cannot be null. (Parameter 'method')
+mi.CreateDelegate: IntFn Twice target=null -> 20
+mi.CreateDelegate target: IntFn Add target=C -> 12
+mi.CreateDelegate closed v1: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+name instance: IntFn Add target=C -> 13
+name instance case: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+name instance ignorecase: IntFn Add target=C -> 13
+name private: IntFn Hidden target=C -> -10
+name inherited: IntFn Add target=D -> 15
+name virtual: IntFn Virt target=D -> 30
+name static on instance: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+name missing: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+name missing nothrow: null
+name relaxed: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+name exact: Func`2 Name target=C -> name3o
+name null target: ArgumentNullException: Value cannot be null. (Parameter 'target')
+name null name: ArgumentNullException: Value cannot be null. (Parameter 'method')
+type static: IntFn Twice target=null -> 20
+type static case: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+type static ignorecase: IntFn Twice target=null -> 20
+type static exact lower: IntFn add target=null -> 1010
+type instance: ArgumentException: Cannot bind to the target method because its signature is not compatible with that of the delegate type.
+type static inherited: IntFn Twice target=null -> 20
+type relaxed: StrFn Echo target=null -> echo:o
+type open generic: ArgumentException: Late bound operations cannot be performed on types or methods for which ContainsGenericParameters is true. (Parameter 'target')
+type missing nothrow: null
+type null: ArgumentNullException: Value cannot be null. (Parameter 'target')
+func generic: Func`2 Twice target=null -> 20
+action closed: Func`1 NoArgs target=C -> 8
+True True 42 2

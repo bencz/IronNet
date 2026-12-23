@@ -38,9 +38,7 @@ namespace System.Runtime.CompilerServices
             }
             else
             {
-                Thread thread = new Thread(Invoke);
-                thread.IsBackground = true;
-                thread.Start();
+                ThreadPool.UnsafeQueueUserWorkItem(state => ((AsyncContinuation)state).Invoke(), this);
             }
         }
 
@@ -75,10 +73,8 @@ namespace System.Runtime.CompilerServices
                 }
             }
 
-            Exception failure = exception;
-            Thread thread = new Thread(() => { throw failure; });
-            thread.IsBackground = true;
-            thread.Start();
+            // An exception thrown on a pool thread ends the process, as .NET's ThrowAsync does.
+            ThreadPool.UnsafeQueueUserWorkItem(state => throw (Exception)state, exception);
         }
 
         internal static void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine

@@ -111,20 +111,6 @@ iron_result_t iron_property_load_signature(iron_runtime_property_t *property)
     return IRON_SUCCESS;
 }
 
-static iron_u32 property_list_metadata_index(iron_assembly_t *assembly, iron_u32 list_index)
-{
-    if (iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY_PTR) != 0) {
-        iron_property_ptr_row_t pointer_row;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY_PTR, list_index), &pointer_row))) {
-            return 0;
-        }
-        return pointer_row.property;
-    }
-
-    return list_index;
-}
-
 iron_runtime_property_t *iron_property_resolve_token(iron_module_t *module, iron_token_t token)
 {
     iron_assembly_t *assembly;
@@ -132,8 +118,6 @@ iron_runtime_property_t *iron_property_resolve_token(iron_module_t *module, iron
     iron_property_row_t row;
     iron_u32 row_index;
     iron_u32 row_count;
-    iron_u32 map_count;
-    iron_u32 map_index;
     iron_result_t result;
 
     if (!module || !module->assembly || IRON_TOKEN_TABLE(token) != IRON_TABLE_PROPERTY || IRON_TOKEN_INDEX(token) == 0) {
@@ -169,39 +153,11 @@ iron_runtime_property_t *iron_property_resolve_token(iron_module_t *module, iron
     property->name = iron_metadata_get_string(&assembly->metadata, row.name);
     property->attrs = row.flags;
 
-    map_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY_MAP);
-    for (map_index = 1; map_index <= map_count; map_index++) {
-        iron_property_map_row_t map;
-        iron_u32 list_start;
-        iron_u32 list_end;
-        iron_u32 list_index;
+    {
+        iron_u32 owner_row = iron_member_owner(assembly, IRON_MEMBER_PROPERTIES, row_index);
 
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY_MAP, map_index), &map))) {
-            continue;
-        }
-        list_start = map.property_list;
-        if (map_index < map_count) {
-            iron_property_map_row_t next_map;
-
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY_MAP, map_index + 1), &next_map))) {
-                continue;
-            }
-            list_end = next_map.property_list;
-        } else {
-            iron_u32 pointer_count;
-
-            pointer_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY_PTR);
-            list_end = (pointer_count != 0 ? pointer_count : row_count) + 1;
-        }
-
-        for (list_index = list_start; list_index < list_end; list_index++) {
-            if (property_list_metadata_index(assembly, list_index) == row_index) {
-                property->declaring_type = iron_type_resolve_token(module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, map.parent));
-                break;
-            }
-        }
-        if (property->declaring_type) {
-            break;
+        if (owner_row != 0) {
+            property->declaring_type = iron_type_resolve_token(module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, owner_row));
         }
     }
     if (!property->declaring_type) {
@@ -251,20 +207,6 @@ iron_runtime_property_t *iron_property_resolve_token(iron_module_t *module, iron
     return property;
 }
 
-static iron_u32 event_list_metadata_index(iron_assembly_t *assembly, iron_u32 list_index)
-{
-    if (iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT_PTR) != 0) {
-        iron_event_ptr_row_t pointer_row;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_EVENT_PTR, list_index), &pointer_row))) {
-            return 0;
-        }
-        return pointer_row.event;
-    }
-
-    return list_index;
-}
-
 iron_runtime_type_t *iron_event_resolve_type(iron_assembly_t *assembly,
                                                iron_runtime_type_t *declaring_type,
                                                iron_token_t type_token)
@@ -288,8 +230,6 @@ iron_runtime_event_t *iron_event_resolve_token(iron_module_t *module, iron_token
     iron_event_row_t row;
     iron_u32 row_index;
     iron_u32 row_count;
-    iron_u32 map_count;
-    iron_u32 map_index;
     iron_result_t result;
 
     if (!module || !module->assembly || IRON_TOKEN_TABLE(token) != IRON_TABLE_EVENT || IRON_TOKEN_INDEX(token) == 0) {
@@ -325,39 +265,11 @@ iron_runtime_event_t *iron_event_resolve_token(iron_module_t *module, iron_token
     event->name = iron_metadata_get_string(&assembly->metadata, row.name);
     event->attrs = row.event_flags;
 
-    map_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT_MAP);
-    for (map_index = 1; map_index <= map_count; map_index++) {
-        iron_event_map_row_t map;
-        iron_u32 list_start;
-        iron_u32 list_end;
-        iron_u32 list_index;
+    {
+        iron_u32 owner_row = iron_member_owner(assembly, IRON_MEMBER_EVENTS, row_index);
 
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_EVENT_MAP, map_index), &map))) {
-            continue;
-        }
-        list_start = map.event_list;
-        if (map_index < map_count) {
-            iron_event_map_row_t next_map;
-
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_EVENT_MAP, map_index + 1), &next_map))) {
-                continue;
-            }
-            list_end = next_map.event_list;
-        } else {
-            iron_u32 pointer_count;
-
-            pointer_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT_PTR);
-            list_end = (pointer_count != 0 ? pointer_count : row_count) + 1;
-        }
-
-        for (list_index = list_start; list_index < list_end; list_index++) {
-            if (event_list_metadata_index(assembly, list_index) == row_index) {
-                event->declaring_type = iron_type_resolve_token(module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, map.parent));
-                break;
-            }
-        }
-        if (event->declaring_type) {
-            break;
+        if (owner_row != 0) {
+            event->declaring_type = iron_type_resolve_token(module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, owner_row));
         }
     }
     if (!event->declaring_type) {

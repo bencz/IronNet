@@ -1,11 +1,12 @@
 /*
  * IronNet CLR Interpreter
- * ir_check.c - The front end of the IronIR translator run as a check (docs/design/ironir.md, sections 3 and 6)
+ * ir_check.c - The front end of the IronIR translator (docs/design/ironir.md, sections 3 and 6)
  *
  * Decodes a method body once, validates its structure (III.1.7, the exception clauses of I.12.4.2.7 and I.12.4.2.8,
  * the prefixes of III.2), resolves every token in the method's generic context and simulates the evaluation stack over
  * the reachable blocks in IL order (III.1.7.5), merging block entry states (III.1.8.1.3 and section 6.2 of the design)
- * and checking the operand kinds of each instruction against the tables of III.1.5. It produces no code yet.
+ * and checking the operand kinds of each instruction against the tables of III.1.5. The emitter (ir_emit.c) replays
+ * the simulation over the final states to specialize each instruction (ir_front.h).
  */
 
 #include "iron/exec.h"
@@ -17,92 +18,7 @@
 #include "../loader.h"
 #include <string.h>
 
-/* Kinds of evaluation-stack entries: the CLI's stack types (III.1.5) with float32 kept apart from float64, the null
- * type of ldnull, and value types. K_ANY stands for a type the check cannot classify (a generic parameter left open),
- * which every rule accepts. */
-typedef enum ir_kind {
-    K_I4 = 1,
-    K_I8,
-    K_I,
-    K_R4,
-    K_R8,
-    K_O,
-    K_NULL,
-    K_BYREF,
-    K_VT,
-    K_ANY
-} ir_kind_t;
-
-typedef struct ir_entry {
-    iron_u8 kind;
-    iron_u8 readonly_pointer;      /* a controlled-mutability managed pointer (III.1.8.1.2.2) */
-    iron_runtime_type_t *type;     /* the class of K_O, the element of K_BYREF, the value type of K_VT; NULL when unknown */
-} ir_entry_t;
-
-/* Prefix bits of a decoded instruction. */
-enum {
-    PREFIX_UNALIGNED = 0x01,
-    PREFIX_VOLATILE = 0x02,
-    PREFIX_TAIL = 0x04,
-    PREFIX_CONSTRAINED = 0x08,
-    PREFIX_READONLY = 0x10,
-    PREFIX_NO = 0x20
-};
-
-typedef struct ir_insn {
-    iron_u32 offset;               /* first byte, prefixes included: the only valid branch target of the instruction */
-    iron_u32 next;                 /* the byte after the instruction */
-    iron_opcode_t opcode;
-    iron_u8 prefixes;
-    iron_u8 no_flags;
-    iron_u32 operand;              /* token, local or argument index, branch target offset, switch case count */
-    iron_u32 switch_table;         /* offset of the first switch displacement */
-    iron_token_t constrained_token;
-} ir_insn_t;
-
-typedef struct ir_block {
-    iron_u32 first;                /* index of the first instruction */
-    iron_u32 last;                 /* index of the last instruction */
-    iron_u32 depth;                /* entry stack depth, once has_state */
-    iron_u32 state;                /* index of the entry state in the entry pool */
-    iron_bool has_state;
-    iron_bool reachable;
-    iron_bool simulated;
-    iron_bool queued;
-} ir_block_t;
-
-/* Offset classes kept per IL byte. */
-enum {
-    OFFSET_START = 0x01,           /* an instruction (with its prefixes) starts here */
-    OFFSET_LEADER = 0x02,          /* a basic block starts here */
-    OFFSET_INSIDE_PREFIXED = 0x04  /* the opcode of a prefixed instruction: not a valid target (III.2) */
-};
-
-typedef struct ir_checker {
-    iron_thread_context_t *thread;
-    iron_allocator_t *allocator;
-    iron_runtime_method_t *method;
-    const iron_method_body_t *body;
-    const iron_u8 *code;
-    iron_u32 code_size;
-    iron_u8 *offset_flags;         /* code_size + 1 entries */
-    iron_u32 *offset_insn;         /* instruction index starting at each offset, UINT32_MAX elsewhere */
-    ir_insn_t *insns;
-    iron_u32 insn_count;
-    ir_block_t *blocks;
-    iron_u32 block_count;
-    iron_u32 *offset_block;        /* block index of each block start offset */
-    ir_entry_t *pool;              /* block entry states, max_stack entries each */
-    ir_entry_t *stack;             /* the simulated stack */
-    iron_u32 depth;
-    iron_u32 max_stack;
-    iron_u32 *worklist;
-    iron_u32 worklist_count;
-    iron_u32 arg_count;
-    iron_runtime_type_t **arg_types;
-    iron_bool this_is_byref;
-    iron_ir_check_result_t result;
-} ir_checker_t;
+#include "ir_front.h"
 
 static iron_bool fail(ir_checker_t *checker, iron_u32 offset, const char *reason)
 {
@@ -885,6 +801,9 @@ static iron_bool structure_valid(ir_checker_t *checker)
             for (previous = ends[s] - 1; previous > 0 && (checker->offset_flags[previous] & OFFSET_START) == 0; previous--) {
             }
             if (s == end_count - 1 && clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+                if (checker->insns[checker->offset_insn[previous]].opcode != IRON_CEE_ENDFILTER) {
+                    return fail(checker, previous, "filter whose last instruction is not endfilter");
+                }
                 continue;
             }
             if (falls_through(checker->insns[checker->offset_insn[previous]].opcode)) {
@@ -943,9 +862,8 @@ static iron_bool build_blocks(ir_checker_t *checker)
     checker->blocks = (ir_block_t *)allocate_zeroed(checker, checker->block_count, sizeof(ir_block_t));
     checker->offset_block = (iron_u32 *)allocate_zeroed(checker, (iron_size)checker->code_size + 1, sizeof(iron_u32));
     checker->worklist = (iron_u32 *)allocate_zeroed(checker, checker->block_count, sizeof(iron_u32));
-    checker->pool = (ir_entry_t *)allocate_zeroed(checker, (iron_size)checker->block_count * (checker->max_stack + 1u), sizeof(ir_entry_t));
     checker->stack = (ir_entry_t *)allocate_zeroed(checker, (iron_size)checker->max_stack + 1u, sizeof(ir_entry_t));
-    if (!checker->blocks || !checker->offset_block || !checker->worklist || !checker->pool || !checker->stack) {
+    if (!checker->blocks || !checker->offset_block || !checker->worklist || !checker->stack) {
         return out_of_memory(checker);
     }
     for (i = 0; i < checker->insn_count; i++) {
@@ -956,7 +874,6 @@ static iron_bool build_blocks(ir_checker_t *checker)
                 }
             }
             checker->blocks[block].first = i;
-            checker->blocks[block].state = block * (checker->max_stack + 1u);
             checker->offset_block[checker->insns[i].offset] = block;
             block++;
         }
@@ -1001,7 +918,7 @@ static iron_bool merge_entries(ir_entry_t *stored, const ir_entry_t *incoming, i
     } else {
         return IRON_FALSE;
     }
-    if (memcmp(&merged, stored, sizeof(merged)) != 0) {
+    if (merged.kind != stored->kind || merged.type != stored->type || merged.readonly_pointer != stored->readonly_pointer) {
         *stored = merged;
         *changed = IRON_TRUE;
     }
@@ -1016,18 +933,42 @@ static void enqueue(ir_checker_t *checker, ir_block_t *block)
     }
 }
 
+static iron_bool is_try_start(const ir_checker_t *checker, iron_u32 offset)
+{
+    iron_u32 index;
+
+    for (index = 0; index < checker->body->exception_count; index++) {
+        if (checker->body->exceptions[index].try_offset == offset) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
 /* Merges the current stack into the entry state of the block at target (III.1.8.1.3). */
 static iron_bool propagate(ir_checker_t *checker, iron_u32 source, iron_u32 target)
 {
     ir_block_t *block = block_at(checker, target);
-    ir_entry_t *state = &checker->pool[block->state];
     iron_bool changed = IRON_FALSE;
     iron_u32 i;
 
+    if (checker->depth != 0 && !checker->seeding && is_try_start(checker, target)) {
+        return fail(checker, source, "non-empty evaluation stack entering a protected block");
+    }
     if (!block->has_state) {
+        if (checker->depth > IR_FRONT_MAX_STATE_ENTRIES - checker->state_entries) {
+            return fail(checker, source, "stack states of the method exceed the translator's limit");
+        }
+        if (checker->depth != 0) {
+            block->state = (ir_entry_t *)allocate_zeroed(checker, checker->depth, sizeof(ir_entry_t));
+            if (!block->state) {
+                return out_of_memory(checker);
+            }
+            memcpy(block->state, checker->stack, (iron_size)checker->depth * sizeof(ir_entry_t));
+        }
+        checker->state_entries += checker->depth;
         block->has_state = IRON_TRUE;
         block->depth = checker->depth;
-        memcpy(state, checker->stack, (iron_size)checker->depth * sizeof(ir_entry_t));
         block->reachable = IRON_TRUE;
         enqueue(checker, block);
         return IRON_TRUE;
@@ -1037,7 +978,7 @@ static iron_bool propagate(ir_checker_t *checker, iron_u32 source, iron_u32 targ
     }
     block->reachable = IRON_TRUE;
     for (i = 0; i < checker->depth; i++) {
-        if (!merge_entries(&state[i], &checker->stack[i], &changed)) {
+        if (!merge_entries(&block->state[i], &checker->stack[i], &changed)) {
             return fail(checker, source, "stack entries of different kinds where control flow joins");
         }
     }
@@ -1311,7 +1252,7 @@ static iron_bool pop_call_arguments(ir_checker_t *checker, const ir_insn_t *insn
 
 static iron_bool push_return(ir_checker_t *checker, const ir_insn_t *insn, iron_runtime_type_t *return_type)
 {
-    if (!return_type || return_type->element_type == IRON_TYPE_VOID || iron_type_is_well_known(return_type, IRON_WELL_KNOWN_VOID)) {
+    if (iron_ir_type_is_void(return_type)) {
         return IRON_TRUE;
     }
     return push(checker, insn, entry_of_type(return_type));
@@ -1538,8 +1479,14 @@ static iron_bool simulate_insn(ir_checker_t *checker, iron_u32 index)
                 if ((insn->prefixes & PREFIX_CONSTRAINED) != 0 && !resolve_type(checker, insn, insn->constrained_token)) {
                     return IRON_FALSE;
                 }
-                if (newobj && (target->attrs & IRON_METHOD_STATIC) != 0) {
-                    return fail(checker, insn->offset, "newobj of a static method");
+                if (op != IRON_CEE_CALL && (target->attrs & IRON_METHOD_STATIC) != 0) {
+                    return fail(checker, insn->offset, newobj ? "newobj of a static method" : "callvirt of a static method");
+                }
+                /* III.2.3: readonly. applies to ldelema and to calls of an array's Address method only. */
+                if ((insn->prefixes & PREFIX_READONLY) != 0 &&
+                    (!target->declaring_type || target->declaring_type->kind != IRON_KIND_ARRAY || !target->name ||
+                     strcmp(target->name, "Address") != 0)) {
+                    return fail(checker, insn->offset, "readonly. on a call of a method other than an array's Address");
                 }
                 if (target->declaring_type && target->declaring_type->kind == IRON_KIND_ARRAY && target->is_internal_call &&
                     !target->signature_loaded) {
@@ -1575,8 +1522,7 @@ static iron_bool simulate_insn(ir_checker_t *checker, iron_u32 index)
         case IRON_CEE_RET:
             {
                 iron_runtime_type_t *return_type = checker->method->return_type;
-                iron_bool returns = return_type && return_type->element_type != IRON_TYPE_VOID &&
-                                    !iron_type_is_well_known(return_type, IRON_WELL_KNOWN_VOID);
+                iron_bool returns = !iron_ir_type_is_void(return_type);
 
                 if (checker->depth != (returns ? 1u : 0u)) {
                     return fail(checker, insn->offset, "ret with the wrong number of values on the stack");
@@ -1745,8 +1691,8 @@ static iron_bool simulate_insn(ir_checker_t *checker, iron_u32 index)
                 iron_u32 length;
                 ir_entry_t string;
 
-                if (IRON_TOKEN_TABLE(insn->operand) != 0x70 ||
-                    !IRON_RESULT_OK(iron_metadata_get_user_string(&assembly->metadata, insn->operand & 0x00FFFFFFu, &chars, &length))) {
+                if (IRON_TOKEN_TABLE(insn->operand) != IRON_TABLE_USER_STRING ||
+                    !IRON_RESULT_OK(iron_metadata_get_user_string(&assembly->metadata, (iron_u32)IRON_TOKEN_INDEX(insn->operand), &chars, &length))) {
                     return unresolved(checker, insn->offset, insn->operand, "user string token does not resolve");
                 }
                 string = entry_of_kind(K_O);
@@ -1915,7 +1861,9 @@ static iron_bool simulate_block(ir_checker_t *checker, ir_block_t *block)
     iron_u32 i;
 
     checker->depth = block->depth;
-    memcpy(checker->stack, &checker->pool[block->state], (iron_size)block->depth * sizeof(ir_entry_t));
+    if (block->depth != 0) {
+        memcpy(checker->stack, block->state, (iron_size)block->depth * sizeof(ir_entry_t));
+    }
     block->simulated = IRON_TRUE;
     for (i = block->first; i <= block->last; i++) {
         const ir_insn_t *insn = &checker->insns[i];
@@ -1945,61 +1893,51 @@ static iron_bool simulate_block(ir_checker_t *checker, ir_block_t *block)
     return IRON_TRUE;
 }
 
+static void reach(ir_checker_t *checker, ir_block_t *block)
+{
+    if (!block->reachable) {
+        block->reachable = IRON_TRUE;
+        enqueue(checker, block);
+    }
+}
+
 /* Marks the blocks control can reach: from the entry, along branches and fall-through, and into the handlers and
- * filters of clauses whose try block holds a reachable block. Uses the worklist; leaves it empty. */
+ * filters of clauses whose try block holds a reachable block. Each block is visited once and tests every clause, so
+ * the cost is blocks times clauses whatever the nesting. Uses the worklist; leaves it empty. */
 static iron_bool mark_reachable(ir_checker_t *checker)
 {
-    iron_bool grew;
-
-    checker->blocks[0].reachable = IRON_TRUE;
-    enqueue(checker, &checker->blocks[0]);
-    do {
+    reach(checker, &checker->blocks[0]);
+    while (checker->worklist_count != 0) {
+        ir_block_t *block = &checker->blocks[checker->worklist[--checker->worklist_count]];
+        const ir_insn_t *last = &checker->insns[block->last];
+        iron_u32 first_offset = checker->insns[block->first].offset;
+        iron_u32 count = target_count(last);
+        iron_u32 t;
         iron_u32 index;
 
-        while (checker->worklist_count != 0) {
-            ir_block_t *block = &checker->blocks[checker->worklist[--checker->worklist_count]];
-            const ir_insn_t *last = &checker->insns[block->last];
-            iron_u32 count = target_count(last);
-            iron_u32 t;
+        block->queued = IRON_FALSE;
+        for (t = 0; t < count; t++) {
+            iron_u32 target;
 
-            block->queued = IRON_FALSE;
-            for (t = 0; t < count; t++) {
-                iron_u32 target;
-
-                if (!instruction_targets(checker, last, t, &target)) {
-                    return IRON_FALSE;
-                }
-                if (!block_at(checker, target)->reachable) {
-                    block_at(checker, target)->reachable = IRON_TRUE;
-                    enqueue(checker, block_at(checker, target));
-                }
+            if (!instruction_targets(checker, last, t, &target)) {
+                return IRON_FALSE;
             }
-            if (falls_through(last->opcode) && last->next < checker->code_size && !block_at(checker, last->next)->reachable) {
-                block_at(checker, last->next)->reachable = IRON_TRUE;
-                enqueue(checker, block_at(checker, last->next));
-            }
+            reach(checker, block_at(checker, target));
         }
-        grew = IRON_FALSE;
+        if (falls_through(last->opcode) && last->next < checker->code_size) {
+            reach(checker, block_at(checker, last->next));
+        }
         for (index = 0; index < checker->body->exception_count; index++) {
             const iron_exception_clause_t *clause = &checker->body->exceptions[index];
-            iron_u32 b;
-            iron_bool try_reachable = IRON_FALSE;
 
-            for (b = 0; b < checker->block_count && !try_reachable; b++) {
-                try_reachable = checker->blocks[b].reachable && in_try(clause, checker->insns[checker->blocks[b].first].offset);
-            }
-            if (try_reachable && !block_at(checker, clause->handler_offset)->reachable) {
-                block_at(checker, clause->handler_offset)->reachable = IRON_TRUE;
-                enqueue(checker, block_at(checker, clause->handler_offset));
-                grew = IRON_TRUE;
-            }
-            if (try_reachable && clause_kind(clause) == IRON_EX_CLAUSE_FILTER && !block_at(checker, clause->u.filter_offset)->reachable) {
-                block_at(checker, clause->u.filter_offset)->reachable = IRON_TRUE;
-                enqueue(checker, block_at(checker, clause->u.filter_offset));
-                grew = IRON_TRUE;
+            if (in_try(clause, first_offset)) {
+                reach(checker, block_at(checker, clause->handler_offset));
+                if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+                    reach(checker, block_at(checker, clause->u.filter_offset));
+                }
             }
         }
-    } while (grew);
+    }
     return IRON_TRUE;
 }
 
@@ -2038,9 +1976,11 @@ static iron_bool seed_handlers(ir_checker_t *checker)
                 }
                 checker->stack[checker->depth++] = exception;
             }
+            checker->seeding = IRON_TRUE;
             if (!propagate(checker, starts[s], starts[s])) {
                 return IRON_FALSE;
             }
+            checker->seeding = IRON_FALSE;
         }
     }
     return IRON_TRUE;
@@ -2139,6 +2079,13 @@ static void release(ir_checker_t *checker)
         iron_free(checker->allocator, checker->insns, (checker->code_size ? checker->code_size : 1u) * sizeof(ir_insn_t));
     }
     if (checker->blocks) {
+        iron_u32 b;
+
+        for (b = 0; b < checker->block_count; b++) {
+            if (checker->blocks[b].state) {
+                iron_free(checker->allocator, checker->blocks[b].state, (iron_size)checker->blocks[b].depth * sizeof(ir_entry_t));
+            }
+        }
         iron_free(checker->allocator, checker->blocks, (checker->block_count ? checker->block_count : 1u) * sizeof(ir_block_t));
     }
     if (checker->offset_block) {
@@ -2146,11 +2093,6 @@ static void release(ir_checker_t *checker)
     }
     if (checker->worklist) {
         iron_free(checker->allocator, checker->worklist, (checker->block_count ? checker->block_count : 1u) * sizeof(iron_u32));
-    }
-    if (checker->pool) {
-        iron_size entries = (iron_size)(checker->block_count ? checker->block_count : 1u) * (checker->max_stack + 1u);
-
-        iron_free(checker->allocator, checker->pool, entries * sizeof(ir_entry_t));
     }
     if (checker->stack) {
         iron_free(checker->allocator, checker->stack, ((iron_size)checker->max_stack + 1u) * sizeof(ir_entry_t));
@@ -2160,46 +2102,94 @@ static void release(ir_checker_t *checker)
     }
 }
 
+void iron_ir_front_run(ir_checker_t *checker, iron_thread_context_t *thread, iron_runtime_method_t *method, iron_stack_frame_t *frame)
+{
+    memset(checker, 0, sizeof(*checker));
+    memset(frame, 0, sizeof(*frame));
+    checker->result.status = IRON_IR_CHECK_OK;
+    if (!thread || !method || !method->body || !method->body->code || !method->declaring_type || !method->declaring_type->module ||
+        !method->declaring_type->module->assembly) {
+        checker->result.status = IRON_IR_CHECK_INVALID;
+        checker->result.reason = "method without an IL body";
+        return;
+    }
+    checker->thread = thread;
+    checker->allocator = thread->exec_ctx->allocator;
+    checker->method = method;
+    checker->body = method->body;
+    checker->code = method->body->code;
+    checker->code_size = method->body->code_size;
+    checker->max_stack = method->body->max_stack;
+    if (checker->code_size == 0) {
+        checker->result.status = IRON_IR_CHECK_INVALID;
+        checker->result.reason = "empty method body";
+        return;
+    }
+
+    /* The resolvers work in the current frame's method (exec_internal.h). */
+    frame->method = method;
+    frame->code = checker->code;
+    frame->code_size = checker->code_size;
+    frame->prev = thread->current_frame;
+    thread->current_frame = frame;
+
+    if (decode(checker) && clauses_valid(checker) && structure_valid(checker) && load_locals(checker) &&
+        prepare_arguments(checker) && build_blocks(checker)) {
+        (void)simulate(checker);
+    }
+}
+
+void iron_ir_front_finish(ir_checker_t *checker, iron_stack_frame_t *frame)
+{
+    if (checker->thread && checker->thread->current_frame == frame) {
+        checker->thread->current_frame = frame->prev;
+    }
+    if (checker->allocator) {
+        release(checker);
+    }
+}
+
+void iron_ir_front_enter_block(ir_checker_t *checker, const ir_block_t *block)
+{
+    checker->depth = block->depth;
+    if (block->depth != 0) {
+        memcpy(checker->stack, block->state, (iron_size)block->depth * sizeof(ir_entry_t));
+    }
+}
+
+iron_bool iron_ir_front_step(ir_checker_t *checker, iron_u32 index)
+{
+    return simulate_insn(checker, index);
+}
+
+ir_block_t *iron_ir_front_block_at(ir_checker_t *checker, iron_u32 offset)
+{
+    return block_at(checker, offset);
+}
+
+iron_u32 iron_ir_front_target_count(const ir_insn_t *insn)
+{
+    return target_count(insn);
+}
+
+iron_bool iron_ir_front_target(ir_checker_t *checker, const ir_insn_t *insn, iron_u32 index, iron_u32 *target)
+{
+    return instruction_targets(checker, insn, index, target);
+}
+
+iron_bool iron_ir_front_falls_through(iron_opcode_t opcode)
+{
+    return falls_through(opcode);
+}
+
 iron_ir_check_result_t iron_ir_check_method(iron_thread_context_t *thread, iron_runtime_method_t *method)
 {
     ir_checker_t checker;
     iron_stack_frame_t frame;
+    iron_ir_check_result_t result;
 
-    memset(&checker, 0, sizeof(checker));
-    checker.result.status = IRON_IR_CHECK_OK;
-    if (!thread || !method || !method->body || !method->body->code || !method->declaring_type || !method->declaring_type->module ||
-        !method->declaring_type->module->assembly) {
-        checker.result.status = IRON_IR_CHECK_INVALID;
-        checker.result.reason = "method without an IL body";
-        return checker.result;
-    }
-    checker.thread = thread;
-    checker.allocator = thread->exec_ctx->allocator;
-    checker.method = method;
-    checker.body = method->body;
-    checker.code = method->body->code;
-    checker.code_size = method->body->code_size;
-    checker.max_stack = method->body->max_stack;
-    if (checker.code_size == 0) {
-        checker.result.status = IRON_IR_CHECK_INVALID;
-        checker.result.reason = "empty method body";
-        return checker.result;
-    }
-
-    /* The resolvers work in the current frame's method (exec_internal.h). */
-    memset(&frame, 0, sizeof(frame));
-    frame.method = method;
-    frame.code = checker.code;
-    frame.code_size = checker.code_size;
-    frame.prev = thread->current_frame;
-    thread->current_frame = &frame;
-
-    if (decode(&checker) && clauses_valid(&checker) && structure_valid(&checker) && load_locals(&checker) &&
-        prepare_arguments(&checker) && build_blocks(&checker)) {
-        (void)simulate(&checker);
-    }
-
-    thread->current_frame = frame.prev;
-    release(&checker);
-    return checker.result;
+    iron_ir_front_run(&checker, thread, method, &frame);
+    result = checker.result;
+    iron_ir_front_finish(&checker, &frame);
+    return result;
 }

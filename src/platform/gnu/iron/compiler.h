@@ -15,4 +15,10 @@
  * a heap-allocated fake stack. */
 #define IRON_FRAME_ADDRESS() ((uintptr_t)__builtin_frame_address(0))
 
+/* Label addresses and the jump to one: the token-threaded dispatch of the IronIR loop (docs/design/ironir.md, 12.1).
+ * __extension__ marks the GNU extensions as intended under -Wpedantic. Used only when the configure check
+ * IRON_HAVE_COMPUTED_GOTO (cmake/IronPlatform.cmake) compiled these macros without a diagnostic. */
+#define IRON_LABEL_ADDRESS(label) (__extension__ &&label)
+#define IRON_GOTO_ADDRESS(address) __extension__ ({ goto *(address); })
+
 #endif /* IRON_COMPILER_H */

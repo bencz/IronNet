@@ -133,16 +133,9 @@ namespace System
                 throw new MissingMemberException(SR.Lazy_CreateValue_NoParameterlessCtorForT);
             }
 
-            object instance;
-            try
-            {
-                instance = constructor.Invoke(null);
-            }
-            catch (Exception e)
-            {
-                throw new TargetInvocationException(e);
-            }
-            return (T)instance;
+            // ConstructorInfo.Invoke wraps an exception of the constructor in TargetInvocationException, as .NET's
+            // Activator.CreateInstance does.
+            return (T)constructor.Invoke(null);
         }
 
         internal static LazyThreadSafetyMode GetModeFromIsThreadSafe(bool isThreadSafe)

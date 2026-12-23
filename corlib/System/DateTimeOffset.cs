@@ -1,3 +1,8 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/DateTimeOffset.cs
+// (adapted for IronNet: the constructors and argument checks; the value is kept as UTC ticks and an offset in minutes).
+
 namespace System
 {
     /// <summary>
@@ -34,59 +39,63 @@ namespace System
         private readonly long _utcTicks;
         private readonly short _offsetMinutes;
 
-        public DateTimeOffset(long ticks, TimeSpan offset)
+        private DateTimeOffset(int validOffsetMinutes, long validUtcTicks)
         {
-            int offsetMinutes = ValidateOffset(offset);
-            long utcTicks = ticks - offset.Ticks;
-            ValidateUtcTicks(utcTicks);
-
-            _utcTicks = utcTicks;
-            _offsetMinutes = (short)offsetMinutes;
+            _utcTicks = validUtcTicks;
+            _offsetMinutes = (short)validOffsetMinutes;
         }
 
+        // The checks of .NET's constructors, in their order: the offset, the clock time, then the UTC time.
+        public DateTimeOffset(long ticks, TimeSpan offset) : this(ValidateOffset(offset), ValidateUtcTicks(new DateTime(ticks).Ticks, offset))
+        {
+        }
+
+        // A Local or Unspecified time takes the local offset; a UTC time the zero offset.
         public DateTimeOffset(DateTime dateTime)
         {
-            long offsetTicks;
-            if (dateTime.Kind == DateTimeKind.Utc)
+            if (dateTime.Kind != DateTimeKind.Utc)
             {
-                offsetTicks = 0;
+                TimeSpan offset = DateTime.LocalUtcOffset(dateTime);
+                _offsetMinutes = (short)ValidateOffset(offset);
+                _utcTicks = ValidateUtcTicks(dateTime.Ticks, offset);
             }
             else
             {
-                offsetTicks = DateTime.LocalUtcOffset(dateTime).Ticks;
+                _offsetMinutes = 0;
+                _utcTicks = dateTime.Ticks;
             }
-
-            int offsetMinutes = ValidateOffset(new TimeSpan(offsetTicks));
-            long utcTicks = dateTime.Ticks - offsetTicks;
-            ValidateUtcTicks(utcTicks);
-
-            _utcTicks = utcTicks;
-            _offsetMinutes = (short)offsetMinutes;
         }
 
         public DateTimeOffset(DateTime dateTime, TimeSpan offset)
         {
-            if (dateTime.Kind == DateTimeKind.Utc && offset != TimeSpan.Zero)
+            if (dateTime.Kind == DateTimeKind.Local)
             {
-                throw new ArgumentException("A UTC DateTime must have a zero offset.");
+                if (offset != DateTime.LocalUtcOffset(dateTime))
+                {
+                    throw new ArgumentException(SR.Argument_OffsetLocalMismatch, nameof(offset));
+                }
             }
-
-            int offsetMinutes = ValidateOffset(offset);
-            long utcTicks = dateTime.Ticks - offset.Ticks;
-            ValidateUtcTicks(utcTicks);
-
-            _utcTicks = utcTicks;
-            _offsetMinutes = (short)offsetMinutes;
+            else if (dateTime.Kind == DateTimeKind.Utc)
+            {
+                if (offset.Ticks != 0)
+                {
+                    throw new ArgumentException(SR.Argument_OffsetUtcMismatch, nameof(offset));
+                }
+            }
+            _offsetMinutes = (short)ValidateOffset(offset);
+            _utcTicks = ValidateUtcTicks(dateTime.Ticks, offset);
         }
 
-        public DateTimeOffset(int year, int month, int day, int hour, int minute, int second, TimeSpan offset) :
-            this(new DateTime(year, month, day, hour, minute, second), offset)
+        public DateTimeOffset(int year, int month, int day, int hour, int minute, int second, TimeSpan offset)
         {
+            _offsetMinutes = (short)ValidateOffset(offset);
+            _utcTicks = ValidateUtcTicks(new DateTime(year, month, day, hour, minute, second).Ticks, offset);
         }
 
-        public DateTimeOffset(int year, int month, int day, int hour, int minute, int second, int millisecond, TimeSpan offset) :
-            this(new DateTime(year, month, day, hour, minute, second, millisecond), offset)
+        public DateTimeOffset(int year, int month, int day, int hour, int minute, int second, int millisecond, TimeSpan offset)
         {
+            _offsetMinutes = (short)ValidateOffset(offset);
+            _utcTicks = ValidateUtcTicks(new DateTime(year, month, day, hour, minute, second, millisecond).Ticks, offset);
         }
 
         public static DateTimeOffset Now => new DateTimeOffset(DateTime.Now);
@@ -167,19 +176,20 @@ namespace System
 
         public DateTimeOffset ToOffset(TimeSpan offset)
         {
-            ValidateOffset(offset);
-            long localTicks = _utcTicks + offset.Ticks;
-            if (localTicks < DateTime.MinTicks || localTicks > DateTime.MaxTicks)
-            {
-                throw new ArgumentException("The resulting clock time is outside the supported range.");
-            }
-
-            return new DateTimeOffset(localTicks, offset);
+            DateTime clock = new DateTime(_utcTicks) + offset;
+            return new DateTimeOffset(ValidateOffset(offset), ValidateUtcTicks(clock.Ticks, offset));
         }
 
+        // A local time beyond the DateTime range is clamped to it, as .NET does.
         public DateTimeOffset ToLocalTime()
         {
-            return ToOffset(DateTime.LocalUtcOffset(UtcDateTime));
+            TimeSpan offset = DateTime.LocalUtcOffset(UtcDateTime);
+            long localTicks = _utcTicks + offset.Ticks;
+            if ((ulong)localTicks > DateTime.MaxTicks)
+            {
+                localTicks = localTicks < DateTime.MinTicks ? DateTime.MinTicks : DateTime.MaxTicks;
+            }
+            return new DateTimeOffset(ValidateOffset(offset), ValidateUtcTicks(localTicks, offset));
         }
 
         public DateTimeOffset ToUniversalTime()
@@ -203,7 +213,7 @@ namespace System
             const long maximum = 253402300799999;
             if (milliseconds < minimum || milliseconds > maximum)
             {
-                throw new ArgumentOutOfRangeException("milliseconds");
+                throw new ArgumentOutOfRangeException(nameof(milliseconds), milliseconds, SR.Format(SR.ArgumentOutOfRange_Range, minimum, maximum));
             }
 
             return new DateTimeOffset(UnixEpochTicks + milliseconds * TimeSpan.TicksPerMillisecond, TimeSpan.Zero);
@@ -215,7 +225,7 @@ namespace System
             const long maximum = 253402300799;
             if (seconds < minimum || seconds > maximum)
             {
-                throw new ArgumentOutOfRangeException("seconds");
+                throw new ArgumentOutOfRangeException(nameof(seconds), seconds, SR.Format(SR.ArgumentOutOfRange_Range, minimum, maximum));
             }
 
             return new DateTimeOffset(UnixEpochTicks + seconds * TimeSpan.TicksPerSecond, TimeSpan.Zero);
@@ -264,6 +274,8 @@ namespace System
 
         public string ToString(string format, IFormatProvider formatProvider) => DateTimeFormat.Format(DateTime, format, formatProvider, Offset);
 
+        public static implicit operator DateTimeOffset(DateTime dateTime) => new DateTimeOffset(dateTime);
+
         public static DateTimeOffset operator +(DateTimeOffset value, TimeSpan duration)
         {
             return value.Add(duration);
@@ -311,26 +323,27 @@ namespace System
 
         private static int ValidateOffset(TimeSpan offset)
         {
-            if (offset.Ticks % TimeSpan.TicksPerMinute != 0)
-            {
-                throw new ArgumentException("The offset must be specified in whole minutes.");
-            }
-
             long minutes = offset.Ticks / TimeSpan.TicksPerMinute;
+            if (offset.Ticks != minutes * TimeSpan.TicksPerMinute)
+            {
+                throw new ArgumentException(SR.Argument_OffsetPrecision, nameof(offset));
+            }
             if (minutes < -MaxOffsetMinutes || minutes > MaxOffsetMinutes)
             {
-                throw new ArgumentOutOfRangeException("offset");
+                throw new ArgumentOutOfRangeException(nameof(offset), SR.Argument_OffsetOutOfRange);
             }
-
             return (int)minutes;
         }
 
-        private static void ValidateUtcTicks(long utcTicks)
+        // The UTC ticks of the clock time clockTicks at a validated offset, which must lie in the DateTime range.
+        private static long ValidateUtcTicks(long clockTicks, TimeSpan offset)
         {
-            if (utcTicks < DateTime.MinTicks || utcTicks > DateTime.MaxTicks)
+            long utcTicks = clockTicks - offset.Ticks;
+            if ((ulong)utcTicks > DateTime.MaxTicks)
             {
-                throw new ArgumentOutOfRangeException("offset");
+                throw new ArgumentOutOfRangeException(nameof(offset), SR.Argument_UTCOutOfRange);
             }
+            return utcTicks;
         }
     }
 }

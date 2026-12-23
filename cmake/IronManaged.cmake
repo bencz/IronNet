@@ -59,14 +59,40 @@ file(GLOB iron_fatal_example_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/ex
 set(iron_example_outputs)
 set(iron_example_names)
 set(iron_fatal_example_names)
-foreach(source IN LISTS iron_example_sources iron_fatal_example_sources)
+# examples/lib/*.cs are libraries. An example that lists library names, one per line, in <name>.refs beside it is
+# compiled against them and finds them beside it at run time, where assembly binding probes.
+file(GLOB iron_example_library_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/examples/lib/*.cs")
+foreach(source IN LISTS iron_example_library_sources)
     get_filename_component(name "${source}" NAME_WE)
-    set(output "${IRON_MANAGED_DIR}/${name}.exe")
+    set(output "${IRON_MANAGED_DIR}/${name}.dll")
     add_custom_command(
         OUTPUT "${output}"
-        COMMAND "${IRON_DOTNET}" "${iron_csc}" ${iron_csc_common} -target:exe "-reference:${IRON_CORLIB}" "-out:${output}"
+        COMMAND "${IRON_DOTNET}" "${iron_csc}" ${iron_csc_common} -target:library "-reference:${IRON_CORLIB}" "-out:${output}"
                 "${source}"
         DEPENDS "${source}" "${IRON_CORLIB}"
+        COMMENT "Compiling ${name}.dll"
+        VERBATIM
+    )
+    list(APPEND iron_example_outputs "${output}")
+endforeach()
+foreach(source IN LISTS iron_example_sources iron_fatal_example_sources)
+    get_filename_component(name "${source}" NAME_WE)
+    get_filename_component(source_dir "${source}" DIRECTORY)
+    set(output "${IRON_MANAGED_DIR}/${name}.exe")
+    set(library_references)
+    set(library_outputs)
+    if(EXISTS "${source_dir}/${name}.refs")
+        file(STRINGS "${source_dir}/${name}.refs" libraries)
+        foreach(library IN LISTS libraries)
+            list(APPEND library_references "-reference:${IRON_MANAGED_DIR}/${library}.dll")
+            list(APPEND library_outputs "${IRON_MANAGED_DIR}/${library}.dll")
+        endforeach()
+    endif()
+    add_custom_command(
+        OUTPUT "${output}"
+        COMMAND "${IRON_DOTNET}" "${iron_csc}" ${iron_csc_common} -target:exe "-reference:${IRON_CORLIB}" ${library_references}
+                "-out:${output}" "${source}"
+        DEPENDS "${source}" "${IRON_CORLIB}" ${library_outputs}
         COMMENT "Compiling ${name}.exe"
         VERBATIM
     )
@@ -81,7 +107,13 @@ add_custom_target(iron_managed ALL DEPENDS "${IRON_CORLIB}" ${iron_example_outpu
 
 # Examples that do not pass yet, each with the review finding that explains it (examples/expected/known-failures.cmake).
 # They run with WILL_FAIL, so fixing one makes its test fail until it is removed from the list. Every example also runs
-# a second time under --gc-stress, which collects before each allocation and so exposes unrooted references.
+# a second time under --gc-stress, which collects before each allocation and so exposes unrooted references, and a
+# third time on the old interpreter (--engine old) while both engines exist (docs/design/ironir.md, section 14),
+# except the examples of behavior only IronIR has.
+set(IRON_IR_ONLY_EXAMPLES
+    # Deep recursion (100,000 frames): the old interpreter recurses in C and overflows the native stack first.
+    IrCallTest
+)
 set(IRON_KNOWN_FAILING_EXAMPLES)
 set(IRON_KNOWN_FAILING_STRESS_EXAMPLES)
 set(IRON_UNSTABLE_STRESS_EXAMPLES)
@@ -89,10 +121,17 @@ include("${PROJECT_SOURCE_DIR}/examples/expected/known-failures.cmake")
 
 if(TARGET ironnet)
     foreach(name IN LISTS iron_example_names)
-        foreach(mode IN ITEMS normal stress)
+        foreach(mode IN ITEMS normal stress old)
+            if(mode STREQUAL "old" AND name IN_LIST IRON_IR_ONLY_EXAMPLES)
+                continue()
+            endif()
             if(mode STREQUAL "normal")
                 set(test_name managed.${name})
                 set(host_options "")
+                set(timeout 120)
+            elseif(mode STREQUAL "old")
+                set(test_name managed.old.${name})
+                set(host_options --engine old)
                 set(timeout 120)
             else()
                 set(test_name managed.stress.${name})
@@ -132,8 +171,21 @@ if(TARGET ironnet)
         set_tests_properties(iron.images PROPERTIES TIMEOUT 300 LABELS native)
     endif()
     if(TARGET iron_type_system_tests)
-        # The loader's method tables answer the dispatch questions MethodTableTest answers on .NET.
-        add_test(NAME iron.type-system COMMAND iron_type_system_tests "${IRON_CORLIB}" "${IRON_MANAGED_DIR}/MethodTableTest.exe")
+        # The loader's method tables answer the dispatch questions MethodTableTest answers on .NET. A System.Runtime.dll
+        # of the installed .NET runtime, a facade whose types are forwarded to System.Private.CoreLib, checks the
+        # forwarders.
+        file(GLOB iron_shared_frameworks LIST_DIRECTORIES true
+             "${iron_dotnet_root}/shared/Microsoft.NETCore.App/${IRON_REFERENCE_DOTNET_VERSION}.*")
+        set(iron_forwarding_facade)
+        if(iron_shared_frameworks)
+            list(SORT iron_shared_frameworks COMPARE NATURAL)
+            list(GET iron_shared_frameworks -1 iron_shared_framework)
+            if(EXISTS "${iron_shared_framework}/System.Runtime.dll")
+                set(iron_forwarding_facade "${iron_shared_framework}/System.Runtime.dll")
+            endif()
+        endif()
+        add_test(NAME iron.type-system COMMAND iron_type_system_tests "${IRON_CORLIB}" "${IRON_MANAGED_DIR}/MethodTableTest.exe"
+                                               ${iron_forwarding_facade})
         set_tests_properties(iron.type-system PROPERTIES TIMEOUT 120 LABELS native)
     endif()
 

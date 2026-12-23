@@ -1,0 +1,33 @@
+wrap -2147483648 9223372036854775805 -2147483648
+div -3 -1 -4611686018427387904 -1 1333333333 5
+div0 Attempted to divide by zero.
+divmin Arithmetic operation resulted in an overflow.
+remmin Arithmetic operation resulted in an overflow.
+remlmin Arithmetic operation resulted in an overflow.
+remul0 Attempted to divide by zero.
+rem-1 0 0 -7
+shift 2 -4 -1 1 2 -1 -2147483648
+add.ovf
+checked -2 2 -9223372030926249001 18446744069414584320
+sub.ovf.un
+mul.ovf
+mul.ovf.un
+toint 0 2147483647 -2147483648 -2 2147483647
+touint 0 4294967295 4294967295
+tolong 0 9223372036854775807 -9223372036854775808 0 18446744073709551615 10000000000000000000
+small -24 255 65535 255 -1 0
+conv.ovf NaN
+conv.ovf 2^31
+convovf -2147483648 255 4294967295 5
+conv.ovf.u1
+conv.ovf.u4
+conv.ovf.i4.un
+toreal 1.8446744073709552E+19 4.2949673E+09 -9.223372E+18
+trunc -56 65535 65
+float 0.33333334 0.30000000149011613 -1.5 1.5 NaN
+cmp 165 106 92 224 224
+cmpu 5 10 True False
+switch 10 12 -1 15 -1 -1
+smallargs 44 938 388 -65789
+native -2500 14 -5
+loops 500500 111

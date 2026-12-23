@@ -1,0 +1,16 @@
+start
+StaticMethodOwner.cctor
+StaticMethodOwner.M
+StaticMethodOwner.M
+ConstructedOwner.cctor
+ConstructedOwner.ctor
+ValueOwner.cctor
+ValueOwner.Touch
+0
+FieldOwner.cctor
+3
+Generic.cctor Int32
+Int32
+Generic.cctor String
+String
+end

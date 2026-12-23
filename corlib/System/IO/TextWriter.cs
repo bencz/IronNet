@@ -5,6 +5,8 @@
 
 using System.Globalization;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace System.IO
 {
@@ -312,6 +314,78 @@ namespace System.IO
             return writer is SyncTextWriter ? writer : new SyncTextWriter(writer);
         }
 
+        public virtual Task WriteAsync(char value) =>
+            Task.StartOnPool(static state =>
+            {
+                var t = (Tuple<TextWriter, char>)state;
+                t.Item1.Write(t.Item2);
+            }, new Tuple<TextWriter, char>(this, value), CancellationToken.None);
+
+        public virtual Task WriteAsync(string value) =>
+            Task.StartOnPool(static state =>
+            {
+                var t = (Tuple<TextWriter, string>)state;
+                t.Item1.Write(t.Item2);
+            }, new Tuple<TextWriter, string>(this, value), CancellationToken.None);
+
+        public Task WriteAsync(char[] buffer)
+        {
+            if (buffer == null)
+            {
+                return Task.CompletedTask;
+            }
+
+            return WriteAsync(buffer, 0, buffer.Length);
+        }
+
+        public virtual Task WriteAsync(char[] buffer, int index, int count) =>
+            Task.StartOnPool(static state =>
+            {
+                var t = (Tuple<TextWriter, char[], int, int>)state;
+                t.Item1.Write(t.Item2, t.Item3, t.Item4);
+            }, new Tuple<TextWriter, char[], int, int>(this, buffer, index, count), CancellationToken.None);
+
+        public virtual Task WriteLineAsync(char value) =>
+            Task.StartOnPool(static state =>
+            {
+                var t = (Tuple<TextWriter, char>)state;
+                t.Item1.WriteLine(t.Item2);
+            }, new Tuple<TextWriter, char>(this, value), CancellationToken.None);
+
+        public virtual Task WriteLineAsync(string value) =>
+            Task.StartOnPool(static state =>
+            {
+                var t = (Tuple<TextWriter, string>)state;
+                t.Item1.WriteLine(t.Item2);
+            }, new Tuple<TextWriter, string>(this, value), CancellationToken.None);
+
+        public Task WriteLineAsync(char[] buffer)
+        {
+            if (buffer == null)
+            {
+                return WriteLineAsync();
+            }
+
+            return WriteLineAsync(buffer, 0, buffer.Length);
+        }
+
+        public virtual Task WriteLineAsync(char[] buffer, int index, int count) =>
+            Task.StartOnPool(static state =>
+            {
+                var t = (Tuple<TextWriter, char[], int, int>)state;
+                t.Item1.WriteLine(t.Item2, t.Item3, t.Item4);
+            }, new Tuple<TextWriter, char[], int, int>(this, buffer, index, count), CancellationToken.None);
+
+        public virtual Task WriteLineAsync()
+        {
+            return WriteAsync(CoreNewLine);
+        }
+
+        public virtual Task FlushAsync()
+        {
+            return Task.StartOnPool(static state => ((TextWriter)state).Flush(), this, CancellationToken.None);
+        }
+
         private sealed class NullTextWriter : TextWriter
         {
             internal NullTextWriter()
@@ -353,6 +427,21 @@ namespace System.IO
             public override void WriteLine(object value)
             {
             }
+            public override Task WriteAsync(char value) => Task.CompletedTask;
+
+            public override Task WriteAsync(string value) => Task.CompletedTask;
+
+            public override Task WriteAsync(char[] buffer, int index, int count) => Task.CompletedTask;
+
+            public override Task WriteLineAsync(char value) => Task.CompletedTask;
+
+            public override Task WriteLineAsync(string value) => Task.CompletedTask;
+
+            public override Task WriteLineAsync(char[] buffer, int index, int count) => Task.CompletedTask;
+
+            public override Task WriteLineAsync() => Task.CompletedTask;
+
+            public override Task FlushAsync() => Task.CompletedTask;
         }
 
         // Every member runs under a lock on the wrapper, as .NET's SyncTextWriter does with synchronized methods.
@@ -708,6 +797,55 @@ namespace System.IO
                 {
                     _out.WriteLine(format, arg);
                 }
+            }
+
+            // The async members run at once under the lock, as .NET's SyncTextWriter does.
+            public override Task WriteAsync(char value)
+            {
+                Write(value);
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteAsync(string value)
+            {
+                Write(value);
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteAsync(char[] buffer, int index, int count)
+            {
+                Write(buffer, index, count);
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteLineAsync(char value)
+            {
+                WriteLine(value);
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteLineAsync()
+            {
+                WriteLine();
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteLineAsync(string value)
+            {
+                WriteLine(value);
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteLineAsync(char[] buffer, int index, int count)
+            {
+                WriteLine(buffer, index, count);
+                return Task.CompletedTask;
+            }
+
+            public override Task FlushAsync()
+            {
+                Flush();
+                return Task.CompletedTask;
             }
         }
     }

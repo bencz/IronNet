@@ -14,6 +14,10 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
   its standard output equals `examples/expected/<Example>.out`.
 - `managed.stress.<Example>`: the same program and expected output under `--gc-stress`, which runs a collection before
   every allocation, so a managed reference that native code holds without a root shows up as a crash or wrong output.
+- `managed.old.<Example>`: the same program on the old interpreter alone (`--engine old`), while it coexists with
+  IronIR ([design/ironir.md](design/ironir.md), section 14). `IRON_IR_ONLY_EXAMPLES` in `cmake/IronManaged.cmake` lists
+  the examples of behavior only IronIR has (deep recursion), which have no old run. The
+  `managed.` and `managed.stress.` runs use the default engine, IronIR wherever its translator supports a method.
 - `managed.fatal.<Example>`: each program in `examples/fatal/`, which must end the process the way .NET does (stack
   overflow, an unhandled exception on the main or a worker thread). It passes when the program exits with a non-zero
   code, prints the expected standard output, and writes the first line .NET wrote to stderr
@@ -28,6 +32,14 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
   `ValueTypeTest.exe` with each type's `FieldList` moved one field back (still non-decreasing, so the image loads):
   field accesses through objects, byrefs and pointers must stay inside the storage they reach, which `asan` checks. It
   takes a few seconds on the `default` preset and about 20 seconds under `asan`.
+- `iron.ir-check`: `tests/test_ir_check.c` runs the IronIR front end over every method body of the corlib and of the
+  examples (none may be rejected but the methods its table of expected findings lists, such as those of
+  `ExpandingGenericTest`, whose tokens name a type the loader refuses), translates every accepted body and counts the
+  methods left to the old interpreter by reason; every method of an `Ir*` example except `Main`, constructors and
+  methods named `Old*` must translate. It also checks hand-written bodies against the validation rules, two large
+  bodies whose check once took memory or time out of proportion (blocks entered with a deep `max_stack`, 2,000 nested
+  `finally` clauses), and mutated copies of short corlib bodies, which the `asan` preset checks for out-of-bounds
+  reads.
 - `iron.type-system`: `tests/test_type_system.c` loads `MethodTableTest.exe` beside the corlib and asks the loader's
   method tables and interface maps (`iron_type_find_implementation`) which method a virtual or interface call runs on
   each of the program's types: the same questions the program answers on .NET in
@@ -37,8 +49,10 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
   has a method, binding by the exact signature as the runtime does.
 
 An example runs with the command-line arguments listed in `examples/<Example>.args`, one per line, when that file
-exists; empty lines are skipped. It reads `examples/<Example>.stdin` as standard input when that file exists, and the
-null device otherwise; the reference outputs from .NET are produced with the same input.
+exists; empty lines are skipped. `examples/lib/*.cs` are libraries, each compiled to `<Name>.dll` beside the programs;
+an example that lists library names, one per line, in `examples/<Example>.refs` is compiled against them and loads them
+at run time through assembly binding. It reads `examples/<Example>.stdin` as standard input when that file exists, and
+the null device otherwise; the reference outputs from .NET are produced with the same input.
 
 `cmake/IronManaged.cmake` compiles `corlib.dll` and the examples with the `csc.dll` of the newest installed .NET SDK
 (`-warnaserror+`) and registers the tests; `cmake/IronRunExample.cmake` runs one example and reports the first line
@@ -82,7 +96,9 @@ any failure, a crash included, so a known failure that starts crashing goes unno
 
 `ironnet --help` lists the host options. Unhandled exceptions and load errors are printed on stderr; `--debug-level
 error` adds the runtime's own diagnostics, such as the token an instruction could not resolve. `--gc-stress` and
-`--gc-threshold <bytes>` control collections.
+`--gc-threshold <bytes>` control collections. `--engine old` runs every method on the old interpreter; the default,
+`--engine ir`, runs each method on IronIR when its translator supports it (`--debug-level trace --debug-components exec`
+names the methods it leaves to the old interpreter and why).
 
 ## Comparison with .NET for a single program
 
@@ -120,6 +136,7 @@ come from a `release` build; the measured baseline is in [review/perf-interprete
 | `asan` | Clang, AddressSanitizer and UndefinedBehaviorSanitizer | same as `default` |
 | `tsan` | Clang, ThreadSanitizer | same as `default`, with no race reported |
 | `m32` | GCC `-m32 -msse2 -mfpmath=sse` | same as `default` |
+| `nogoto` | Debug, `IRON_ENABLE_COMPUTED_GOTO=OFF`: the IronIR loop dispatches with its `switch` | same as `default` |
 | `cross-ppc64le`, `cross-ppc64`, `cross-s390x`, `cross-m68k`, `cross-aarch64` | GCC cross compiler for Linux on that CPU, tests under QEMU user emulation | not built yet: no target C library installed |
 
 AddressSanitizer cannot run under an address-space limit (`ulimit -v`); bound it with

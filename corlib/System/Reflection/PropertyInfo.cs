@@ -28,5 +28,16 @@ namespace System.Reflection
         public abstract MethodInfo GetGetMethod();
         public abstract MethodInfo GetSetMethod();
         public abstract ParameterInfo[] GetIndexParameters();
+
+        public override bool Equals(object obj) => base.Equals(obj);
+
+        public override int GetHashCode() => base.GetHashCode();
+
+        public static bool operator ==(PropertyInfo left, PropertyInfo right)
+        {
+            return ReferenceEquals(left, right) || (left is not null && right is not null && left.Equals(right));
+        }
+
+        public static bool operator !=(PropertyInfo left, PropertyInfo right) => !(left == right);
     }
 }

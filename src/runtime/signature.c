@@ -42,6 +42,58 @@ iron_result_t iron_signature_read_element_type(iron_sig_reader_t *reader, iron_e
     return IRON_SUCCESS;
 }
 
+/* Reads one count of an ArrayShape from reader and, when other is not NULL, the same count from other, which must be
+ * equal; signed reads lower bounds. */
+static iron_bool read_shape_value(iron_sig_reader_t *reader, iron_sig_reader_t *other, iron_bool is_signed, iron_u32 *value)
+{
+    iron_u32 other_value;
+
+    if (is_signed) {
+        iron_i32 bound;
+        iron_i32 other_bound;
+
+        if (!IRON_RESULT_OK(iron_sig_read_compressed_i32(reader, &bound)) ||
+            (other && (!IRON_RESULT_OK(iron_sig_read_compressed_i32(other, &other_bound)) || other_bound != bound))) {
+            return IRON_FALSE;
+        }
+        *value = (iron_u32)bound;
+        return IRON_TRUE;
+    }
+    return IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, value)) &&
+           (!other || (IRON_RESULT_OK(iron_sig_read_compressed_u32(other, &other_value)) && other_value == *value));
+}
+
+/* Reads the ArrayShape of reader, and when other is not NULL that of other in step, requiring the two equal. Read as a
+ * stream (no arrays of sizes and bounds), so the recursive walks that call it keep small frames. */
+static iron_bool read_array_shapes(iron_sig_reader_t *reader, iron_sig_reader_t *other, iron_u32 *rank)
+{
+    iron_u32 count;
+    iron_u32 value;
+    iron_u32 index;
+    iron_u32 part;
+
+    if (!read_shape_value(reader, other, IRON_FALSE, rank) || *rank == 0 || *rank > IRON_ARRAY_MAX_RANK) {
+        return IRON_FALSE;
+    }
+    /* NumSizes sizes, then NumLoBounds lower bounds, each count at most the rank. */
+    for (part = 0; part < 2; part++) {
+        if (!read_shape_value(reader, other, IRON_FALSE, &count) || count > *rank) {
+            return IRON_FALSE;
+        }
+        for (index = 0; index < count; index++) {
+            if (!read_shape_value(reader, other, part == 1, &value)) {
+                return IRON_FALSE;
+            }
+        }
+    }
+    return IRON_TRUE;
+}
+
+iron_bool iron_signature_read_array_shape(iron_sig_reader_t *reader, iron_u32 *rank)
+{
+    return read_array_shapes(reader, NULL, rank);
+}
+
 static iron_bool signature_type_skip_at_depth(iron_sig_reader_t *reader, iron_u32 depth)
 {
     iron_element_type_t element_type;
@@ -98,29 +150,8 @@ static iron_bool signature_type_skip_at_depth(iron_sig_reader_t *reader, iron_u3
         }
         case IRON_TYPE_ARRAY: {
             iron_u32 rank;
-            iron_u32 count;
-            iron_u32 index;
 
-            if (!signature_type_skip_at_depth(reader, depth + 1) || !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &rank)) ||
-                !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &count))) {
-                return IRON_FALSE;
-            }
-            for (index = 0; index < count; index++) {
-                iron_u32 size;
-                if (!IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &size))) {
-                    return IRON_FALSE;
-                }
-            }
-            if (!IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &count))) {
-                return IRON_FALSE;
-            }
-            for (index = 0; index < count; index++) {
-                iron_i32 lower_bound;
-                if (!IRON_RESULT_OK(iron_sig_read_compressed_i32(reader, &lower_bound))) {
-                    return IRON_FALSE;
-                }
-            }
-            return IRON_TRUE;
+            return signature_type_skip_at_depth(reader, depth + 1) && iron_signature_read_array_shape(reader, &rank);
         }
         case IRON_TYPE_FNPTR: {
             iron_call_conv_t calling_convention;
@@ -148,37 +179,34 @@ iron_bool iron_signature_skip_type(iron_sig_reader_t *reader)
     return signature_type_skip_at_depth(reader, 0);
 }
 
-static iron_bool metadata_type_name(const iron_metadata_t *metadata, iron_token_t token, const char **out_namespace, const char **out_name)
-{
-    return IRON_RESULT_OK(iron_metadata_get_type_name(metadata, token, out_namespace, out_name));
-}
-
-static iron_bool metadata_type_tokens_equal(const iron_metadata_t *left_metadata,
-                                            iron_token_t left_token,
-                                            const iron_metadata_t *right_metadata,
-                                            iron_token_t right_token)
+/* Whether the TypeDef or TypeRef left_token of left and right_token of right name the same type. The names are
+ * compared first, so most mismatches load nothing; equal names are resolved, since nested types and types of other
+ * scopes share simple names (A.Inner and B.Inner). */
+static iron_bool type_tokens_equal(iron_assembly_t *left, iron_token_t left_token, iron_assembly_t *right, iron_token_t right_token)
 {
     const char *left_namespace;
     const char *left_name;
     const char *right_namespace;
     const char *right_name;
+    iron_runtime_type_t *left_type;
 
-    if (!metadata_type_name(left_metadata, left_token, &left_namespace, &left_name) ||
-        !metadata_type_name(right_metadata, right_token, &right_namespace, &right_name)) {
+    if (!IRON_RESULT_OK(iron_metadata_get_type_name(&left->metadata, left_token, &left_namespace, &left_name)) ||
+        !IRON_RESULT_OK(iron_metadata_get_type_name(&right->metadata, right_token, &right_namespace, &right_name)) ||
+        !left_name || !right_name || strcmp(left_name, right_name) != 0 ||
+        strcmp(left_namespace ? left_namespace : "", right_namespace ? right_namespace : "") != 0) {
         return IRON_FALSE;
     }
-
-    if (!left_name || !right_name || strcmp(left_name, right_name) != 0) {
-        return IRON_FALSE;
+    if (left == right && left_token == right_token) {
+        return IRON_TRUE;
     }
-
-    left_namespace = left_namespace ? left_namespace : "";
-    right_namespace = right_namespace ? right_namespace : "";
-    return strcmp(left_namespace, right_namespace) == 0;
+    left_type = iron_type_resolve_token(left->module, left_token);
+    return left_type && left_type == iron_type_resolve_token(right->module, right_token);
 }
 
+/* The generic instance a MemberRef's TypeSpec parent names, in the referencing assembly, which gives the arguments
+ * that VAR in the definition's signature stands for. */
 typedef struct iron_signature_type_context {
-    const iron_metadata_t *metadata;
+    iron_assembly_t *assembly;
     const iron_u8 *signature;
     iron_u32 signature_size;
 } iron_signature_type_context_t;
@@ -221,10 +249,10 @@ static iron_bool signature_get_type_argument(const iron_signature_type_context_t
     return IRON_TRUE;
 }
 
-static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definition_metadata,
+static iron_bool signature_type_matches_at_depth(iron_assembly_t *definition_assembly,
                                                  iron_sig_reader_t *definition_reader,
                                                  const iron_signature_type_context_t *definition_type_context,
-                                                 const iron_metadata_t *reference_metadata,
+                                                 iron_assembly_t *reference_assembly,
                                                  iron_sig_reader_t *reference_reader, iron_u32 depth)
 {
     iron_element_type_t definition_type;
@@ -257,7 +285,7 @@ static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definiti
 
         if (signature_get_type_argument(definition_type_context, definition_index, &type_argument_reader)) {
             reference_reader->pos = reference_type_start;
-            return signature_type_matches_at_depth(definition_type_context->metadata, &type_argument_reader, NULL, reference_metadata, reference_reader, depth + 1);
+            return signature_type_matches_at_depth(definition_type_context->assembly, &type_argument_reader, NULL, reference_assembly, reference_reader, depth + 1);
         }
 
         return IRON_FALSE;
@@ -284,7 +312,7 @@ static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definiti
 
             return IRON_RESULT_OK(iron_sig_read_type_def_or_ref(definition_reader, &definition_token)) &&
                    IRON_RESULT_OK(iron_sig_read_type_def_or_ref(reference_reader, &reference_token)) &&
-                   metadata_type_tokens_equal(definition_metadata, definition_token, reference_metadata, reference_token);
+                   type_tokens_equal(definition_assembly, definition_token, reference_assembly, reference_token);
         }
         case IRON_TYPE_VAR:
         case IRON_TYPE_MVAR: {
@@ -297,7 +325,7 @@ static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definiti
         case IRON_TYPE_PTR:
         case IRON_TYPE_BYREF:
         case IRON_TYPE_SZARRAY:
-            return signature_type_matches_at_depth(definition_metadata, definition_reader, definition_type_context, reference_metadata, reference_reader, depth + 1);
+            return signature_type_matches_at_depth(definition_assembly, definition_reader, definition_type_context, reference_assembly, reference_reader, depth + 1);
         case IRON_TYPE_GENERICINST: {
             iron_element_type_t definition_kind;
             iron_element_type_t reference_kind;
@@ -312,56 +340,24 @@ static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definiti
                 definition_kind != reference_kind || (definition_kind != IRON_TYPE_CLASS && definition_kind != IRON_TYPE_VALUETYPE) ||
                 !IRON_RESULT_OK(iron_sig_read_type_def_or_ref(definition_reader, &definition_token)) ||
                 !IRON_RESULT_OK(iron_sig_read_type_def_or_ref(reference_reader, &reference_token)) ||
-                !metadata_type_tokens_equal(definition_metadata, definition_token, reference_metadata, reference_token) ||
+                !type_tokens_equal(definition_assembly, definition_token, reference_assembly, reference_token) ||
                 !IRON_RESULT_OK(iron_sig_read_compressed_u32(definition_reader, &definition_count)) ||
                 !IRON_RESULT_OK(iron_sig_read_compressed_u32(reference_reader, &reference_count)) || definition_count != reference_count) {
                 return IRON_FALSE;
             }
 
             for (argument_index = 0; argument_index < definition_count; argument_index++) {
-                if (!signature_type_matches_at_depth(definition_metadata, definition_reader, definition_type_context, reference_metadata, reference_reader, depth + 1)) {
+                if (!signature_type_matches_at_depth(definition_assembly, definition_reader, definition_type_context, reference_assembly, reference_reader, depth + 1)) {
                     return IRON_FALSE;
                 }
             }
             return IRON_TRUE;
         }
         case IRON_TYPE_ARRAY: {
-            iron_u32 definition_rank;
-            iron_u32 reference_rank;
-            iron_u32 definition_count;
-            iron_u32 reference_count;
-            iron_u32 index;
+            iron_u32 rank;
 
-            if (!signature_type_matches_at_depth(definition_metadata, definition_reader, definition_type_context, reference_metadata, reference_reader, depth + 1) ||
-                !IRON_RESULT_OK(iron_sig_read_compressed_u32(definition_reader, &definition_rank)) ||
-                !IRON_RESULT_OK(iron_sig_read_compressed_u32(reference_reader, &reference_rank)) || definition_rank != reference_rank ||
-                !IRON_RESULT_OK(iron_sig_read_compressed_u32(definition_reader, &definition_count)) ||
-                !IRON_RESULT_OK(iron_sig_read_compressed_u32(reference_reader, &reference_count)) || definition_count != reference_count) {
-                return IRON_FALSE;
-            }
-            for (index = 0; index < definition_count; index++) {
-                iron_u32 definition_size;
-                iron_u32 reference_size;
-
-                if (!IRON_RESULT_OK(iron_sig_read_compressed_u32(definition_reader, &definition_size)) ||
-                    !IRON_RESULT_OK(iron_sig_read_compressed_u32(reference_reader, &reference_size)) || definition_size != reference_size) {
-                    return IRON_FALSE;
-                }
-            }
-            if (!IRON_RESULT_OK(iron_sig_read_compressed_u32(definition_reader, &definition_count)) ||
-                !IRON_RESULT_OK(iron_sig_read_compressed_u32(reference_reader, &reference_count)) || definition_count != reference_count) {
-                return IRON_FALSE;
-            }
-            for (index = 0; index < definition_count; index++) {
-                iron_i32 definition_bound;
-                iron_i32 reference_bound;
-
-                if (!IRON_RESULT_OK(iron_sig_read_compressed_i32(definition_reader, &definition_bound)) ||
-                    !IRON_RESULT_OK(iron_sig_read_compressed_i32(reference_reader, &reference_bound)) || definition_bound != reference_bound) {
-                    return IRON_FALSE;
-                }
-            }
-            return IRON_TRUE;
+            return signature_type_matches_at_depth(definition_assembly, definition_reader, definition_type_context, reference_assembly, reference_reader, depth + 1) &&
+                   read_array_shapes(definition_reader, reference_reader, &rank);
         }
         case IRON_TYPE_FNPTR: {
             iron_call_conv_t definition_calling_convention;
@@ -376,11 +372,11 @@ static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definiti
                 !IRON_RESULT_OK(iron_sig_read_method_header(reference_reader, &reference_calling_convention, &reference_generic_count, &reference_param_count)) ||
                 definition_calling_convention != reference_calling_convention || definition_generic_count != reference_generic_count ||
                 definition_param_count != reference_param_count ||
-                !signature_type_matches_at_depth(definition_metadata, definition_reader, definition_type_context, reference_metadata, reference_reader, depth + 1)) {
+                !signature_type_matches_at_depth(definition_assembly, definition_reader, definition_type_context, reference_assembly, reference_reader, depth + 1)) {
                 return IRON_FALSE;
             }
             for (param_index = 0; param_index < definition_param_count; param_index++) {
-                if (!signature_type_matches_at_depth(definition_metadata, definition_reader, definition_type_context, reference_metadata, reference_reader, depth + 1)) {
+                if (!signature_type_matches_at_depth(definition_assembly, definition_reader, definition_type_context, reference_assembly, reference_reader, depth + 1)) {
                     return IRON_FALSE;
                 }
             }
@@ -391,23 +387,54 @@ static iron_bool signature_type_matches_at_depth(const iron_metadata_t *definiti
     }
 }
 
-static iron_bool signature_type_matches(const iron_metadata_t *definition_metadata,
+static iron_bool signature_type_matches(iron_assembly_t *definition_assembly,
                                         iron_sig_reader_t *definition_reader,
                                         const iron_signature_type_context_t *definition_type_context,
-                                        const iron_metadata_t *reference_metadata,
+                                        iron_assembly_t *reference_assembly,
                                         iron_sig_reader_t *reference_reader)
 {
-    return signature_type_matches_at_depth(definition_metadata, definition_reader, definition_type_context, reference_metadata, reference_reader, 0);
+    return signature_type_matches_at_depth(definition_assembly, definition_reader, definition_type_context, reference_assembly, reference_reader, 0);
+}
+
+/* Opens the signature blobs of a MemberRef of assembly and of the definition it may name (definition_signature, a blob
+ * index of definition_assembly), and the context of the MemberRef's TypeSpec parent; IRON_FALSE when a blob is missing. */
+static iron_bool open_member_ref_signatures(iron_assembly_t *assembly, const iron_member_ref_row_t *member_ref,
+                                            iron_assembly_t *definition_assembly, iron_u32 definition_signature,
+                                            iron_sig_reader_t *definition_reader, iron_sig_reader_t *reference_reader,
+                                            iron_signature_type_context_t *type_context, const iron_signature_type_context_t **type_context_pointer)
+{
+    const iron_u8 *data;
+    iron_u32 size;
+    iron_token_t parent_token;
+
+    if (member_ref->signature == 0 || definition_signature == 0 ||
+        !IRON_RESULT_OK(iron_metadata_get_blob(&definition_assembly->metadata, definition_signature, &data, &size))) {
+        return IRON_FALSE;
+    }
+    iron_sig_init(definition_reader, data, size);
+    if (!IRON_RESULT_OK(iron_metadata_get_blob(&assembly->metadata, member_ref->signature, &data, &size))) {
+        return IRON_FALSE;
+    }
+    iron_sig_init(reference_reader, data, size);
+
+    *type_context_pointer = NULL;
+    parent_token = iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_MEMBER_REF_PARENT, member_ref->class_);
+    if (IRON_TOKEN_TABLE(parent_token) == IRON_TABLE_TYPE_SPEC) {
+        iron_type_spec_row_t type_spec;
+
+        if (IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, parent_token, &type_spec)) &&
+            IRON_RESULT_OK(iron_metadata_get_blob(&assembly->metadata, type_spec.signature, &type_context->signature, &type_context->signature_size))) {
+            type_context->assembly = assembly;
+            *type_context_pointer = type_context;
+        }
+    }
+    return IRON_TRUE;
 }
 
 iron_bool iron_signature_matches_member_ref(iron_assembly_t *assembly, const iron_member_ref_row_t *member_ref, const iron_runtime_method_t *method)
 {
     iron_assembly_t *definition_assembly;
     iron_method_def_row_t definition_row;
-    const iron_u8 *definition_signature;
-    const iron_u8 *reference_signature;
-    iron_u32 definition_signature_size;
-    iron_u32 reference_signature_size;
     iron_sig_reader_t definition_reader;
     iron_sig_reader_t reference_reader;
     iron_call_conv_t definition_calling_convention;
@@ -417,42 +444,18 @@ iron_bool iron_signature_matches_member_ref(iron_assembly_t *assembly, const iro
     iron_u32 definition_param_count;
     iron_u32 reference_param_count;
     iron_u32 param_index;
-    iron_result_t result;
     iron_signature_type_context_t type_context;
     const iron_signature_type_context_t *type_context_pointer;
 
-    if (!assembly || !member_ref || !method || member_ref->signature == 0 || !method->declaring_type || !method->declaring_type->module) {
+    if (!assembly || !member_ref || !method || !method->declaring_type || !method->declaring_type->module) {
         return IRON_FALSE;
     }
 
     definition_assembly = method->declaring_type->module->assembly;
-    result = iron_metadata_read_row(&definition_assembly->metadata, method->token, &definition_row);
-    if (!IRON_RESULT_OK(result) || definition_row.signature == 0) {
+    if (!IRON_RESULT_OK(iron_metadata_read_row(&definition_assembly->metadata, method->token, &definition_row)) ||
+        !open_member_ref_signatures(assembly, member_ref, definition_assembly, definition_row.signature, &definition_reader, &reference_reader,
+                                    &type_context, &type_context_pointer)) {
         return IRON_FALSE;
-    }
-
-    if (!IRON_RESULT_OK(iron_metadata_get_blob(&definition_assembly->metadata, definition_row.signature, &definition_signature, &definition_signature_size)) ||
-        !IRON_RESULT_OK(iron_metadata_get_blob(&assembly->metadata, member_ref->signature, &reference_signature, &reference_signature_size))) {
-        return IRON_FALSE;
-    }
-
-    iron_sig_init(&definition_reader, definition_signature, definition_signature_size);
-    iron_sig_init(&reference_reader, reference_signature, reference_signature_size);
-    type_context_pointer = NULL;
-
-    {
-        iron_token_t parent_token;
-
-        parent_token = iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_MEMBER_REF_PARENT, member_ref->class_);
-        if (IRON_TOKEN_TABLE(parent_token) == IRON_TABLE_TYPE_SPEC) {
-            iron_type_spec_row_t type_spec;
-
-            if (IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, parent_token, &type_spec)) &&
-                IRON_RESULT_OK(iron_metadata_get_blob(&assembly->metadata, type_spec.signature, &type_context.signature, &type_context.signature_size))) {
-                type_context.metadata = &assembly->metadata;
-                type_context_pointer = &type_context;
-            }
-        }
     }
 
     if (!IRON_RESULT_OK(iron_sig_read_method_header(&definition_reader, &definition_calling_convention, &definition_generic_count, &definition_param_count)) ||
@@ -462,17 +465,45 @@ iron_bool iron_signature_matches_member_ref(iron_assembly_t *assembly, const iro
         return IRON_FALSE;
     }
 
-    if (!signature_type_matches(&definition_assembly->metadata, &definition_reader, type_context_pointer, &assembly->metadata, &reference_reader)) {
+    if (!signature_type_matches(definition_assembly, &definition_reader, type_context_pointer, assembly, &reference_reader)) {
         return IRON_FALSE;
     }
 
     for (param_index = 0; param_index < definition_param_count; param_index++) {
-        if (!signature_type_matches(&definition_assembly->metadata, &definition_reader, type_context_pointer, &assembly->metadata, &reference_reader)) {
+        if (!signature_type_matches(definition_assembly, &definition_reader, type_context_pointer, assembly, &reference_reader)) {
             return IRON_FALSE;
         }
     }
 
     return definition_reader.pos == definition_reader.size && reference_reader.pos == reference_reader.size;
+}
+
+iron_bool iron_signature_matches_field_ref(iron_assembly_t *assembly, const iron_member_ref_row_t *member_ref, const iron_runtime_field_t *field)
+{
+    iron_assembly_t *definition_assembly;
+    iron_field_row_t definition_row;
+    iron_sig_reader_t definition_reader;
+    iron_sig_reader_t reference_reader;
+    iron_signature_type_context_t type_context;
+    const iron_signature_type_context_t *type_context_pointer;
+
+    if (!assembly || !member_ref || !field || !field->declaring_type || !field->declaring_type->module) {
+        return IRON_FALSE;
+    }
+
+    definition_assembly = field->declaring_type->module->assembly;
+    if (!IRON_RESULT_OK(iron_metadata_read_row(&definition_assembly->metadata, field->token, &definition_row)) ||
+        !open_member_ref_signatures(assembly, member_ref, definition_assembly, definition_row.signature, &definition_reader, &reference_reader,
+                                    &type_context, &type_context_pointer) ||
+        definition_reader.size == 0 || definition_reader.data[0] != IRON_CALL_FIELD || reference_reader.size == 0 ||
+        reference_reader.data[0] != IRON_CALL_FIELD) {
+        return IRON_FALSE;
+    }
+    definition_reader.pos = 1;
+    reference_reader.pos = 1;
+
+    return signature_type_matches(definition_assembly, &definition_reader, type_context_pointer, assembly, &reference_reader) &&
+           definition_reader.pos == definition_reader.size && reference_reader.pos == reference_reader.size;
 }
 
 static iron_runtime_type_t *resolve_signature_type_at_depth(iron_assembly_t *assembly, iron_sig_reader_t *reader,
@@ -490,25 +521,9 @@ static iron_runtime_type_t *resolve_signature_type_at_depth(iron_assembly_t *ass
         return NULL;
     }
 
-    result = iron_sig_read_element_type(reader, &element_type);
+    result = iron_signature_read_element_type(reader, &element_type);
     if (!IRON_RESULT_OK(result)) {
         return NULL;
-    }
-
-    while (element_type == IRON_TYPE_CMOD_OPT || element_type == IRON_TYPE_CMOD_REQD || element_type == IRON_TYPE_PINNED) {
-        iron_token_t modifier_token;
-
-        if (element_type != IRON_TYPE_PINNED) {
-            result = iron_sig_read_type_def_or_ref(reader, &modifier_token);
-            if (!IRON_RESULT_OK(result)) {
-                return NULL;
-            }
-        }
-
-        result = iron_sig_read_element_type(reader, &element_type);
-        if (!IRON_RESULT_OK(result)) {
-            return NULL;
-        }
     }
 
     if (out_element_type) {
@@ -543,35 +558,11 @@ static iron_runtime_type_t *resolve_signature_type_at_depth(iron_assembly_t *ass
     if (element_type == IRON_TYPE_ARRAY) {
         iron_runtime_type_t *array_element;
         iron_u32 rank;
-        iron_u32 size_count;
-        iron_u32 lower_bound_count;
-        iron_u32 index;
 
         array_element = resolve_signature_type_at_depth(assembly, reader, type_arguments, type_argument_count, method_arguments, method_argument_count, NULL, NULL, depth + 1);
-        if (!array_element || !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &rank)) || rank == 0 || rank > IRON_ARRAY_MAX_RANK ||
-            !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &size_count)) || size_count > rank) {
+        if (!array_element || !iron_signature_read_array_shape(reader, &rank)) {
             return NULL;
         }
-
-        for (index = 0; index < size_count; index++) {
-            iron_u32 size;
-
-            if (!IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &size))) {
-                return NULL;
-            }
-        }
-
-        if (!IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &lower_bound_count)) || lower_bound_count > rank) {
-            return NULL;
-        }
-        for (index = 0; index < lower_bound_count; index++) {
-            iron_i32 lower_bound;
-
-            if (!IRON_RESULT_OK(iron_sig_read_compressed_i32(reader, &lower_bound))) {
-                return NULL;
-            }
-        }
-
         return iron_type_make_mdarray(assembly->domain, array_element, rank);
     }
 

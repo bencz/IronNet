@@ -29,7 +29,7 @@ namespace System
 
         public override string ToString()
         {
-            return GetType().FullName;
+            return GetType().ToString();
         }
     }
 }

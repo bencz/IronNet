@@ -8,7 +8,7 @@ are the examples named in section 2. Paths are relative to the repository root.
 
 ## 1. Summary
 
-- The corlib covers 385 of the 2417 types of the .NET Standard 2.0 contract (see `docs/API-INVENTORY.md`). Folders
+- The corlib covers 396 of the 2417 types of the .NET Standard 2.0 contract (see `docs/API-INVENTORY.md`). Folders
   follow namespaces and each public type has its own file (arity families such as `Func`, `Action` and `ValueTuple`
   share one). Most of it is ported from dotnet/runtime `v10.0.0` and listed in `THIRD-PARTY-NOTICES.md`: the exception
   family, `String` and its comparison, search and manipulation members, `Char` and the Unicode tables, number
@@ -26,17 +26,24 @@ are the examples named in section 2. Paths are relative to the repository root.
 - Globalization runs in invariant mode, as .NET does with `InvariantGlobalization` set: `CultureInfo.CurrentCulture` is
   the invariant culture, culture-sensitive comparison is ordinal, `IgnoreCase` uses the simple case mapping of
   `CharUnicodeInfo`, and creating any other culture throws `CultureNotFoundException` with .NET's message.
-- Top risk 1, async: there is no thread pool. Every suspended `await`, `Task.Run`, `Task.Delay`, `ContinueWith`,
-  `CancelAfter` and `Post` creates an OS thread.
+- Async runs on a managed thread pool (`corlib/System/Threading/ThreadPool.cs`: one global queue, background workers,
+  starvation-driven injection) and a timer queue (`TimerQueue.cs`: one background thread over a min-heap of due times).
+  `Task.Start`/`Run`, await continuations without a custom SynchronizationContext, `Task.Yield`, `ContinueWith`,
+  `SynchronizationContext.Post` and `ThrowAsync` queue to the pool; `Task.Delay`, `CancelAfter` and `Timer` are timers
+  of the queue (`examples/ThreadPoolTimerTest.cs`).
+- Top risk 1, async: the Task implementation and its builders still allocate heavily (section 2).
 - Top risk 2, missing contract surface: a netstandard binary that touches an absent member fails with
-  `MissingMethodException`; the thread pool types, file IO, `DateTime` parsing and custom attribute reflection are the
-  gaps most programs hit (section 3).
+  `MissingMethodException`; `TaskFactory`, `SemaphoreSlim`, file IO, `DateTime` parsing and custom attribute reflection
+  are the gaps most programs hit (section 3).
 - Top risk 3, VM-coupled gaps: `Type` does not derive from `MemberInfo`, exceptions have no stack traces, strings have
   no NUL terminator (section 2).
 - Local time follows the operating system's time-zone rules for each instant (`iron_platform_local_utc_offset`, behind
-  `DateTime.LocalUtcOffset` in `corlib/System/DateTime.cs`). Offsets are truncated to whole minutes, and a local time
-  that is skipped or repeated by a transition takes the standard offset, as `TimeZoneInfo` does. `TimeZoneInfo` itself
-  is absent.
+  `DateTime.LocalUtcOffset` in `corlib/System/DateTime.cs`). An offset keeps the hours and minutes of its difference
+  from the base offset and stays within 14 hours of UTC, as the TZif reader of `TimeZoneInfo` does (local mean time
+  across the date line included). A local time that is skipped or repeated by a transition takes the standard offset,
+  except one converted from a UTC instant in the repeated hour, which keeps the daylight offset through .NET's
+  ambiguous-DST kind, so it converts back to the same instant (`examples/LocalTimeTest.cs`). `TimeZoneInfo` itself is
+  absent.
 - The current culture flows like .NET's `ExecutionContext` flows it, through `FlowedCultures`
   (`corlib/System/Threading/FlowedCultures.cs`): captured at `Thread.Start`, at task creation and at each `await`, and
   applied where the work runs. Nothing else of the execution context flows yet (no `AsyncLocal<T>`).
@@ -53,39 +60,25 @@ are the examples named in section 2. Paths are relative to the repository root.
 
 ## 2. Findings
 
-### [critical] No thread pool: one OS thread per continuation, task, delay and timer
-- Category: performance, design, correctness. Status: CONFIRMED.
-- Where: `corlib/System/Runtime/CompilerServices/AsyncContinuation.cs` (every await continuation without a custom
-  SynchronizationContext, and ThrowAsync); `corlib/System/Threading/Tasks/Task.cs` (Start, ContinueWith, Delay);
-  `corlib/System/Threading/CancellationTokenSource.cs` (CancelAfter);
-  `corlib/System/Threading/SynchronizationContext.cs` (Post); `corlib/System/Runtime/CompilerServices/YieldAwaitable.cs`
-  (Yield).
-- Evidence: `for (i<n) await Task.Yield();` takes 28 ms for n=200 and 59 ms for n=400, then never finishes for n=450
-  under `ulimit -v 4000000` (25 s timeout). With a 60 GB limit n=1000 takes 867 ms and n=1500 hangs. RSS grows about 31
-  KB per await (12.5 MB at 250, 36 MB at 1000), so finished threads are not fully reclaimed. `Task.Run` x500 under the 4
-  GB limit exits with code 1, empty stdout and empty stderr. Real .NET runs n=2000 in 10 ms.
-- Consequence: any real async workload (a server loop, a pipeline, a retry loop) stops after a few hundred to about a
-  thousand suspensions. When thread creation fails the continuation is simply lost, so the awaiting code hangs instead
-  of failing.
-- Fix: replace the scheduling layer; see section 4 (managed thread pool, one timer thread with a deadline heap,
-  continuations queued to the pool or run inline with a stack guard). The thread-lifecycle leak belongs to the native
-  threading area but must be fixed too.
-
 ### [high] Binaries compiled against the netstandard2.0 reference still miss common members
 - Category: contract-mismatch. Status: CONFIRMED.
 - Fixed and covered by `examples/BindingShapeTest.cs` (run against the netstandard reference by the probe harness): the
   `Chars` indexers of `String` and `StringBuilder`, Dictionary's public enumerator structs, field-like events
   (`Interlocked.CompareExchange<T>`), the argument exception constructors and `ParamName`, `Interlocked` overloads for
   `float`, `double` and `IntPtr`, `Action`/`Func` up to 16 parameters, `Type.IsSubclassOf`, and the `IFormattable`,
-  `IComparable` and `IEquatable<T>` interfaces of the primitives.
+  `IComparable` and `IEquatable<T>` interfaces of the primitives. Also fixed: the equality operators of the reflection
+  types, `DateTimeOffset`'s implicit conversion from `DateTime`, unary plus on `TimeSpan`,
+  `DateTime.IsDaylightSavingTime` and `Thread.CurrentCulture`/`CurrentUICulture` (`examples/ContractOperatorsTest.cs`);
+  `Delegate.CreateDelegate`, `MethodInfo.CreateDelegate` and `DynamicInvoke` (`examples/DelegateCreateTest.cs`,
+  `examples/MethodInvokeTest.cs`); `Type.TypeHandle`, `GetTypeHandle`, `TypeInitializer` and
+  `RuntimeHelpers.RunClassConstructor` (`examples/ReflectionHidingTest.cs`).
 - Still absent, so a netstandard binary using them fails with `MissingMethodException` or a type load error:
-  `Task.Factory`, `ThreadPool`, `Timer`, `SemaphoreSlim`, `ArraySegment<T>`, `Activator`, `Delegate.DynamicInvoke` and
-  `CreateDelegate` (they need the VM to invoke a delegate's runtime `Invoke` through reflection and to bind a delegate
-  to a `MethodInfo`), the `Convert.ToDateTime` family, the `String(sbyte*)` constructors, `String.Normalize`,
-  `Path`/`File`, `Environment.GetCommandLineArgs`, `Exception.Source`, the binary serialization members of the
-  collections (`ISerializable`, `IDeserializationCallback`), `DateTime`/`TimeSpan`/`DateTimeOffset` `Parse`, the public
-  `DateTimeFormatInfo` and calendars (an internal invariant `DateTimeFormatInfo` drives formatting),
-  `GetDateTimeFormats`, `Type.GetMethod`/`GetConstructor` with a `Binder`.
+  `Task.Factory`, `SemaphoreSlim`, `ArraySegment<T>`, `Activator`, the `Convert.ToDateTime`
+  family, the `String(sbyte*)` constructors, `String.Normalize`, `Path`/`File`, `Environment.GetCommandLineArgs`,
+  `Exception.Source`, the binary serialization members of the collections (`ISerializable`,
+  `IDeserializationCallback`), `DateTime`/`TimeSpan`/`DateTimeOffset` `Parse`, the public `DateTimeFormatInfo` and
+  calendars (an internal invariant `DateTimeFormatInfo` drives formatting), `GetDateTimeFormats`,
+  `Type.GetMethod`/`GetConstructor` with a `Binder`.
 - Note: the VM resolves every local type of a method before running it, so one unknown type in `Main` fails the program
   before the first statement (with `BadImageFormatException` or `OutOfMemoryException` instead of .NET's
   `TypeLoadException`).
@@ -97,15 +90,6 @@ are the examples named in section 2. Paths are relative to the repository root.
   `Environment.FailFast` and a failed `Debug.Assert` (`Process terminated.`, the message, abort).
 - `AppDomain.UnhandledException` and `TaskScheduler.UnobservedTaskException` do not exist.
 - Fix: stack capture at throw; the two events.
-
-### [high] IsBackground is ignored, so every pending timer thread keeps the process alive
-- Category: correctness, performance. Status: CONFIRMED.
-- `Task.WhenAny(Task.Delay(50), Task.Delay(4000)).Wait()` returns after 50 ms but the process exits after 4.48 s. `using
-  (new CancellationTokenSource(4000)) {}` also holds the process 4.47 s: the CancelAfter thread sleeps the full delay
-  even after Dispose (`CancellationTokenSource.cs`, `CancelAfter`).
-- Consequence: the common timeout idiom (`WhenAny` with a delay, or a CTS per request with a 30 s timeout) adds the full
-  timeout to process exit and parks one thread per call for the whole timeout.
-- Fix: timer queue (section 4); cancel the timer entry on Dispose/Cancel; honor `IsBackground` at shutdown.
 
 ### [low] TaskCreationOptions.RunContinuationsAsynchronously is discarded
 - Category: contract-mismatch. Status: by reading (`corlib/System/Threading/Tasks/Task.cs`). The option is validated
@@ -121,7 +105,14 @@ are the examples named in section 2. Paths are relative to the repository root.
 - `Type.ToString`, `Name`, `FullName` and `Namespace` follow .NET (`examples/TypeNameTest.cs`) on the runtime's name
   writer (`iron_type_append_name`). `FullName` of a constructed generic type carries assembly-qualified arguments with
   this corlib's identity (`corlib, Version=0.0.0.0`), where .NET names `System.Private.CoreLib`.
-  `MethodInfo.ToString` does not use .NET's format yet (`PropertyInfo.ToString` does).
+  `MethodInfo.ToString` does not use .NET's format yet (`PropertyInfo.ToString` does), so neither does the message of
+  an `AmbiguousMatchException`.
+- `MemberInfo.ReflectedType` returns `DeclaringType`: members are not told apart by the type they were obtained from, so
+  `typeof(Derived).GetMethod("M") == typeof(Base).GetMethod("M")` is True for an inherited `M` (False on .NET, whose
+  members carry the reflected type). The fix gives the runtime member objects a reflected type, set by each lookup.
+- The type loader does not know byref-like types: `MakeArrayType` of `TypedReference` (or a `ref struct`) and
+  `Array.CreateInstance` of one succeed where .NET throws `TypeLoadException` and `NotSupportedException`. Arrays of
+  pointers cannot be created with `Array.CreateInstance` (.NET can).
 - `Type.GetHashCode` hashes `FullName` on every call; a `Dictionary<Type,...>` lookup costs a string hash. Use identity
   hash.
 - No custom-attribute reflection at all (`Attribute` has only a constructor; 1/39 members).
@@ -190,21 +181,43 @@ are the examples named in section 2. Paths are relative to the repository root.
 - `string`'s `IConvertible.ToDateTime`, and so `Convert.ChangeType("...", typeof(DateTime))`, throws
   `PlatformNotSupportedException` (`corlib/System/String.cs`): .NET parses with `DateTime.Parse`, which is absent, and
   the `Convert.ToDateTime` family is left out until it exists.
-- `Lazy<T>` without a factory creates the value through reflection (`corlib/System/Lazy.cs`,
-  `CreateViaDefaultConstructor`) and wraps constructor exceptions in `TargetInvocationException` itself, as .NET's
+- `Lazy<T>` without a factory creates the value through `ConstructorInfo.Invoke` (`corlib/System/Lazy.cs`,
+  `CreateViaDefaultConstructor`), which wraps constructor exceptions in `TargetInvocationException` as .NET's
   `Activator.CreateInstance<T>` does; waiting for another thread's publication sleeps with `Thread.Sleep(0)` where
   .NET spins with `SpinWait`.
+- `MethodBase.Invoke` checks and converts its arguments as .NET does (`corlib/System/Reflection/InvokeUtils.cs`) but
+  has no `Binder`, `BindingFlags` or culture overload, and no pointer arguments.
+- A local time inside a day a zone skipped by moving across the date line (Pacific/Apia, 2011-12-30) takes the offset
+  before the jump; .NET takes the one after.
+- `Environment.FailFast(null)` writes CoreCLR's default text; the fatal tests compare only the first line of standard
+  error, so that text has no regression test.
 - `Random()` of a derived type takes its seed from a process-wide Xoshiro generator under a lock, where .NET uses
   `Random.Shared` (thread-static); both give an unpredictable seed.
 - The collector has one generation, so `GC.MaxGeneration` is 0 (.NET: 2) and
   `GC.Collect(2, GCCollectionMode.Aggressive)` throws the `ArgumentException` that .NET reserves for a generation other
   than the maximum (`corlib/System/GC.cs`).
+- `Assembly.Load(string)` and `Load(AssemblyName)` parse and format display names as .NET does (ported
+  `AssemblyNameParser`, `AssemblyNameFormatter`, `AssemblyName`) and bind through the loader
+  (`iron_domain_bind_assembly`); `examples/AssemblyLoadTest.cs`. Differences: the contract facades (`mscorlib`,
+  `netstandard`, `System.Runtime`) bind to the corlib itself, so `Assembly.Load("netstandard") ==
+  typeof(object).Assembly` is True (False on .NET, which loads facade assemblies); `RuntimeAssembly.GetName()` leaves
+  `CodeBase` null, `HashAlgorithm` None and `ProcessorArchitecture` None (.NET: a file URI, SHA1, MSIL). A culture other
+  than the neutral one throws `CultureNotFoundException`, as .NET does in invariant globalization mode (both sides of
+  the tests run in that mode). The text of `FileLoadException` for an HRESULT comes from a table of the codes the loader
+  uses; other codes get the generic "Error N (0xN)" form, where CoreCLR may find a system message.
+- A `Timer` that is no longer referenced keeps firing until it is disposed: the timer queue holds it, where .NET lets
+  the collector reclaim it and stop it (`corlib/System/Threading/Timer.cs`).
+- `BitArray.LeftShift`/`RightShift` and `SortedSet.TryGetValue` are public beyond .NET Standard 2.0; they are kept
+  because they behave as .NET's members (`examples/BitArrayShiftTest.cs`).
 - `Debug` output goes to the platform debug log in one message; .NET on Windows splits messages longer than 4091 UTF-16
   units (`DebugProvider.Windows.cs`), which `corlib/System/Diagnostics/DebugProvider.cs` does not.
 
 ### Cross-area observations seen while probing (owners: other reviewers)
 - Recursion: `Rec(900)` prints the result and then dumps core; `Rec(2000)` aborts with "double free or corruption"; an
   async recursion of depth 1100 segfaults. .NET handles 20,000.
+- Converting a NaN, an infinity or an out-of-range floating-point value to an integer does not saturate as .NET 9 and
+  later do on every platform (`(long)double.NaN` is 0 on .NET, `long.MinValue` here); so `DateTime.AddDays(double.NaN)`
+  throws where .NET returns the same date.
 - Interpreter speed: about 1 µs per simple loop iteration (1M iterations in 938 ms). This is the reason section 4 asks
   for bulk memory operations to be native.
 - A global execution lock serializes managed threads.
@@ -217,20 +230,23 @@ P0, blocks typical console programs and most libraries:
 - Console: `ReadKey`, `KeyAvailable`, colors, cursor and window members, `IsOutputRedirected` (needs `isatty`).
 - Core types: `ArraySegment<T>`, `WeakReference`, `Activator`,
   `IAsyncResult`, `AsyncCallback`, `IServiceProvider`, `IProgress<T>`, `Uri`, `TimeZoneInfo`.
-- Attributes the compilers and libraries emit: `ObsoleteAttribute`, `SerializableAttribute`, `ThreadStaticAttribute`,
-  `STAThreadAttribute`, `Debugger*Attribute`, `Assembly*Attribute`,
-  `TupleElementNamesAttribute`, `TypeForwardedToAttribute`.
-- Exceptions: IO exceptions beyond `IOException`; `Exception.Source`, `TargetSite`, `StackTrace` (and with them the
-  dispatch state `ExceptionDispatchInfo` restores in .NET).
-- Delegate: `DynamicInvoke`, `CreateDelegate` (VM support requested); the `(object, string)` and `(Type, string)`
-  constructors throw `PlatformNotSupportedException`.
+- Attributes the compilers and libraries emit: `ObsoleteAttribute`, `SerializableAttribute`, `STAThreadAttribute`,
+  `Debugger*Attribute`, `Assembly*Attribute`, `TupleElementNamesAttribute`, `TypeForwardedToAttribute`.
+  (`ThreadStaticAttribute` exists and the type loader gives the fields it marks one copy per thread;
+  `FieldInfo.GetValue`/`SetValue` reach the calling thread's copy, `examples/ThreadStaticReflectionTest.cs`.)
+- Exceptions: IO exceptions beyond `IOException`, `FileNotFoundException` and `FileLoadException`;
+  `Exception.Source`, `TargetSite`, `StackTrace` (and with them the dispatch state `ExceptionDispatchInfo` restores in
+  .NET).
+- Delegate: the `(object, string)` and `(Type, string)` constructors throw `PlatformNotSupportedException`; binary
+  serialization (`GetObjectData`) is absent.
 - Array and List: `ConvertAll`, `Find*`/`Exists`/`TrueForAll` on `Array`, `Copy` with `long` indexes, `ConstrainedCopy`.
 - IO: `Path`, `File`, `Directory`, `FileStream`, `StreamReader/Writer`, `BinaryReader/Writer`, the async members of
   `TextReader`/`TextWriter`, `Environment.GetCommandLineArgs/OSVersion`.
 
 P1, async and threading:
-- `ThreadPool`, `Timer`, `TaskScheduler`, `TaskFactory`, `TaskContinuationOptions`, `WhenAll/WhenAny(IEnumerable<>)`,
-  `ContinueWith` overloads, `Task.Id/CurrentId/Factory/CreationOptions`, `Parallel`.
+- `ThreadPool.RegisterWaitForSingleObject` (and `RegisteredWaitHandle`), `TaskScheduler`, `TaskFactory`,
+  `TaskContinuationOptions`, `WhenAll/WhenAny(IEnumerable<>)`, `ContinueWith` overloads,
+  `Task.Id/CurrentId/Factory/CreationOptions`, `Parallel`.
 - `ExecutionContext`, `AsyncLocal<T>`, `ThreadLocal<T>`, `[ThreadStatic]`, `SemaphoreSlim` (with `WaitAsync`),
   `ManualResetEventSlim`, `SpinWait`, `SpinLock`, `Volatile`, `LazyInitializer`, `ReaderWriterLockSlim`,
   `CountdownEvent`, `Barrier`, `WaitHandle.WaitAny/WaitAll`, `Thread.Yield/SpinWait`,
@@ -249,8 +265,8 @@ P3, text and globalization: `DateTimeFormatInfo`, calendars, `RegionInfo`, `Text
 invariant culture is out of scope by design (invariant mode, section 1).
 
 P4, reflection and runtime services: `Type : MemberInfo`, `TypeInfo`, custom attributes, `Module`, `Binder`,
-`TargetInvocationException` wrapping, `Assembly.Load*` and resources, `AppDomain`, `AppContext`, `GC` (9/28), `Buffer`,
-`Marshal` (11/142), `RuntimeHelpers`, `ConditionalWeakTable`.
+`MemberInfo.ReflectedType`, `Assembly.Load(byte[])`, `LoadFrom`, `LoadFile` and resources, `AppDomain`, `AppContext`,
+`GC` (9/28), `Buffer`, `Marshal` (11/142), `RuntimeHelpers`, `ConditionalWeakTable`.
 
 P5, the remaining 1,300+ types (`System.Xml*`, `System.Data*`, `System.Net*`, `System.ComponentModel*`,
 `System.Security*`, `System.IO.Compression`, `System.Linq.Expressions`, ...): separate assemblies, not CoreLib work.
@@ -343,9 +359,11 @@ split:
   instead of a `_gate` object; continuation slot is a single object that upgrades to a list; continuations run inline
   when the stack guard allows, otherwise go to the pool; a wait event is allocated only by a blocking `Wait`;
   `ValueTask` completes synchronously without a Task; `ExecutionContext` captured only when non-default.
-- Thread pool: start with one global queue and a few workers (the execution lock limits parallelism anyway), keep the
-  `IThreadPoolWorkItem` shape so work-stealing can come later; blocked workers must release the execution lock and
-  trigger worker injection. One timer thread with a deadline min-heap serves `Task.Delay`, `CancelAfter`, `Timer`.
+- Thread pool: one global queue and a few workers (the execution lock limits parallelism anyway), with the internal
+  `IThreadPoolWorkItem` shape so work-stealing can come later; a worker blocked in a wait releases the execution lock
+  and the starvation check injects another. One timer thread with a deadline min-heap serves `Task.Delay`,
+  `CancelAfter`, `Timer` and the starvation check. In place; the minimum is 2 workers, since the runtime has no
+  processor count to report (`ThreadPool.GetMinThreads`).
 - General: no closures or `params` arrays in corlib hot paths (pass state objects), static cached delegates,
   `Array.Empty<T>()`, `ArrayPool<T>` for transient buffers (`Stream.CopyTo` allocates 81,920 bytes per call, `Stream.cs`
   `CopyTo`).
@@ -358,8 +376,8 @@ split:
 
 ## 5. Suggested order of work
 
-1. Thread pool + timer queue + new Task/builders (import the TPL or rewrite along section 4), then
-   `ExecutionContext/AsyncLocal`, `SemaphoreSlim`, `ThreadPool`, `Timer`, `TaskScheduler`.
+1. New Task/builders over the thread pool and timer queue (import the TPL or rewrite along section 4), then
+   `ExecutionContext/AsyncLocal`, `SemaphoreSlim`, `TaskScheduler`.
 2. `Decimal` (import), `IConvertible`/`TypeCode`/`Convert`/`BitConverter`, and the `decimal` members of `Console`,
    `TextWriter`, `StringBuilder` and `Math`.
 3. Enum parsing and formatting over a cached names-and-values primitive; `Tuple`/`Lazy<T>`.

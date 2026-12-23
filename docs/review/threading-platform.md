@@ -16,15 +16,16 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   threads run.
 - **Blocking calls release the lock by hand.** `Sleep`, `Join`, monitor waits and console reads suspend it around their
   wait; each new blocking internal call must do the same.
-- **Thread lifecycle is not .NET-compatible.** Background threads block process exit forever and a concurrent `Join`
-  kills the process. A finished thread releases its roots, evaluation stack and frame memory, but its context and native
-  handle stay until the runtime shuts down.
+- **Thread lifecycle is partly .NET-compatible.** When `Main` returns, the host waits for the foreground threads only
+  and exits with `Main`'s exit code while background threads still run; a concurrent `Join` kills the process. A
+  finished thread releases its roots, evaluation stack and frame memory, but its context and native handle stay until
+  the runtime shuts down.
 - **Async is one OS thread per event.** Every `Task.Run`, `Task.Delay`, `CancelAfter` and non-inline `await`
   continuation creates a thread that is never joined. A 32-bit process dies or hangs after roughly 250-400 of them.
 - **Monitors are fat-only.** Each locked object gets a malloc'd mutex plus two condvars, behind a global lookup lock,
   and the GIL is dropped and retaken even when uncontended. `Wait` reports "signaled" after a timeout; misuse errors
   kill the process instead of throwing.
-- **Absent from the area:** `[ThreadStatic]`, ThreadPool, Timer, `Volatile`, `SpinWait`, the `*Slim` primitives,
+- **Absent from the area:** ThreadPool, Timer, `Volatile`, `SpinWait`, the `*Slim` primitives,
   `WaitAny`/`WaitAll`, `Interrupt`, safepoints, and a finalizer thread.
 - **Platform layer is small and sound.** The build selects one OS backend (`src/platform/posix`, `windows`) and one
   compiler backend (`gnu`, `msvc`); the Windows backend compiles and runs with mingw for both word sizes. The LE readers
@@ -85,16 +86,17 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - Fix: a runtime thread pool plus a timer queue (design in section 4). `Task.Run`, continuations and `Post` enqueue work
   items; `Task.Delay` and `CancelAfter` register timer nodes.
 
-### [HIGH] Background threads block process exit forever; the exit code is lost
-- Category: correctness. Status: **CONFIRMED**.
-- Where: `corlib/System/Threading/Thread.cs:47` (`IsBackground` is a plain auto-property the runtime never sees),
-  `exec.c:1797-1799` (at shutdown `iron_thread_destroy` joins every thread with an infinite timeout),
-  `threading.c:257-261` (`Sleep(-1)` loops forever).
-- Repro P4: a background thread looping on `Sleep(50)`, `Main` returns 7. .NET exits with 7; IronNet prints "main done"
-  and hangs. Every corlib helper thread is marked background, so one pending `Task.Delay(-1, token)` or a blocked
-  continuation hangs any program at exit.
-- Fix: pass the flag to the native context. At shutdown wait only for foreground threads, then stop the world and exit
-  without joining background ones.
+### Process exit with background threads
+- `Thread.IsBackground` set before `Start` is passed to the runtime's thread (`Thread.StartInternal`), later through
+  `iron_exec_thread_set_background` (`examples/ThreadBackgroundTest.cs`). When `Main` returns, `iron_host_run`
+  (`src/iron.c`) joins every foreground thread (`iron_exec_wait_foreground_threads`). If background threads still run,
+  `iron_host_stop` calls `iron_exec_abandon`, which takes the execution lock for good so no managed code runs again
+  and detaches the native threads not joined (`iron_thread_detach`, so none is left joinable), and leaves the context
+  and domain allocated for the ending process instead of destroying them under those threads; they stay reachable from
+  the threads' stacks, so LeakSanitizer does not report them. `ironnet` then returns `Main`'s
+  exit code, as .NET does. An unhandled exception ends the process at once (`iron_exec_fail_unhandled`), without
+  waiting for any thread; an internal error that ends `Main` instead (a load failure) destroys the context, which
+  joins every thread.
 
 ### [MEDIUM] Some monitor and thread-API errors raise the wrong exception
 - Category: correctness. Status: **CONFIRMED** by reading.
@@ -121,21 +123,23 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - Fix: a per-thread exited event (mutex, condvar, flag); joiners wait on it with a monotonic timeout and never touch the
   native handle.
 
-### [MEDIUM] Waiting for another thread's type initializer is a busy loop
-- Category: performance (ECMA-335 I.8.9.5, II.10.5.3.3). Status: **CONFIRMED** by code reading.
+### [LOW] Type initializers wait on one domain-wide condition
+- Category: performance (ECMA-335 I.8.9.5, II.10.5.3.3). Status: by code reading.
 - Where: `statics.c` (`iron_type_init_static`, `type_init_wait_would_deadlock`). The type records the thread running its
   initializer (`static_init_thread`). Another thread that reaches it waits until the initializer finishes, unless the
   waits-for chain (`iron_thread_context_t.waiting_for_type_init`) leads back to itself, in which case it proceeds as
   II.10.5.3.3 allows; the initializer's own thread sees the statics as they are. `examples/TypeInitWaitTest.cs` has the
   main thread and a worker read a static while its `.cctor` runs; both see the initialized value, as on .NET.
-- The wait suspends the execution lock, calls `iron_thread_yield` and retries; there is no condition variable, so a
-  waiting thread spins for the whole duration of the initializer.
+- The waiting thread gives up the execution lock and sleeps on `domain->type_init_done` under
+  `domain->type_init_lock`, which guard the initializer state; the initializer's thread sets the state under that lock
+  and broadcasts when the initializer ends, successfully or not. One condition serves every type, so the end of any
+  initializer wakes every waiting thread to recheck its own.
 - A failed initializer is latched: `iron_exec_wrap_type_initializer_failure` (`exec.c`) wraps the exception in a
   `TypeInitializationException` whose `TypeName` is the type's name as `Type.ToString` writes it
   (`iron_type_append_name`, ``List`1[System.Int32]``), the type keeps it in `static_init_exception` (a GC handle), and
   every later access, also by the threads that were waiting, rethrows that same object
   (`examples/TypeInitFailureTest.cs`).
-- Fix: waiters parked on a condition variable (or the per-thread park object of section 4) instead of spinning.
+- Fix: a per-type wait record (or the per-thread park object of section 4) when initializers become frequent.
 
 ### [HIGH] Finalizers run inline on the mutator that triggered the collection, mid-collection
 - Category: gc-safety / concurrency. Status: **CONFIRMED** (re-entrancy), PLAUSIBLE (mid-collection lock release).
@@ -191,15 +195,6 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - Fix: an in-tree striped-lock fallback, backends for the other compilers, and inline MSVC intrinsics once an MSVC
   build is verified.
 
-### [MEDIUM] `[ThreadStatic]` is not implemented
-- Category: missing-feature / correctness. Status: **CONFIRMED**.
-- There is no `ThreadStatic` string anywhere in `src/` or `corlib/`. Probe P6 (attribute declared in the probe): the
-  worker sees main's value 99 and main then sees the worker's 5. .NET: 0 and 99.
-- Binaries built against the reference assemblies silently share such fields.
-- Fix: at static layout time put fields carrying `System.ThreadStaticAttribute` into a per-type thread-static block.
-  Each thread context keeps a growable array indexed by a per-type slot id, lazily allocated, scanned as roots, freed at
-  thread exit. `ThreadLocal<T>` and `AsyncLocal<T>` build on it.
-
 ### [MEDIUM] Environment members are stubs
 - Category: correctness / missing-feature. Status: **CONFIRMED**.
 - `:55`: `ExitCode` is never read by the host (`main.c:371-396`). Probe P20: `void Main` with `ExitCode = 3` exits 0.
@@ -246,7 +241,7 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 ## 3. Missing features against ECMA-335 and .NET Standard 2.0
 
 **Thread**
-- `IsBackground` and `Priority` have no effect; `ThreadState`, `Interrupt`, `Yield`, `SpinWait`, `MemoryBarrier`,
+- `Priority` has no effect; `ThreadState`, `Interrupt`, `Yield`, `SpinWait`, `MemoryBarrier`,
   `VolatileRead`/`VolatileWrite`, `IsThreadPoolThread`, `maxStackSize` constructors,
   `CurrentCulture`/`CurrentUICulture`, `ExecutionContext`, data slots, `Join(TimeSpan)`, apartment state,
   `ThreadInterruptedException`, `ThreadStartException`, `ThreadAbortException` are absent.
@@ -269,9 +264,8 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   flow.
 
 **Runtime**
-- Thread statics, safepoints and thread suspension, a finalizer thread and `GC.WaitForPendingFinalizers`,
-  a `.cctor` wait that parks instead of spinning, unhandled-exception policy,
-  the foreground/background exit rule.
+- Safepoints and thread suspension, a finalizer thread and `GC.WaitForPendingFinalizers`, unhandled-exception
+  policy.
 
 **Platform**
 - High-resolution monotonic clock (for `Stopwatch`, which is missing), UTC offset and time-zone query (the only
@@ -355,15 +349,15 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 
 1. Add a TSan job over the Task and Thread examples to CI.
 2. `enter_blocking` / `leave_blocking` around console and file I/O, sleep and join; a FIFO hand-over of the GIL.
-3. Thread lifecycle: unregister and detach at exit, per-thread exited event for `Join`, background flag at shutdown, the
+3. Thread lifecycle: unregister and detach at exit, per-thread exited event for `Join`, the
    remaining error-to-exception mapping.
-4. A parked wait for type initializers; a finalizer thread and
+4. A finalizer thread and
    `GC.WaitForPendingFinalizers`.
 5. Monitor rewrite: per-thread park object, FIFO wait and entry queues (fixes the `Wait` return value), thin lock word,
    monotonic timed waits.
 6. Runtime ThreadPool and timer queue; move `Task`, continuations, `Delay`, `CancelAfter` and `Post` onto them; then
    `Timer`, `SemaphoreSlim`, `ManualResetEventSlim`, `WaitAny`/`WaitAll`.
-7. `[ThreadStatic]`, `ThreadLocal<T>`, `Volatile`, the remaining `Interlocked` overloads, `Thread.Yield` / `SpinWait` /
+7. `ThreadLocal<T>`, `Volatile`, the remaining `Interlocked` overloads, `Thread.Yield` / `SpinWait` /
    `Interrupt`.
 8. `iron/atomic.h` (inline, ordered, per-compiler, with fallback); macOS, Cygwin and old-Windows
    fixes; platform split; real `Environment` data; delete the dead code.

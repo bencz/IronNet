@@ -15,6 +15,7 @@ design doc replaces it.
 | IronIR, the prepared internal representation that will replace the IL loop (planned) | [design/ironir.md](design/ironir.md) |
 | Type loading, identity, layout, generics, vtables, statics, assembly binding | [review/type-system.md](review/type-system.md) |
 | GC, allocation, roots, finalization, handles, `src/core/memory.c` | [review/gc-memory.md](review/gc-memory.md) |
+| The new memory manager: heap, allocation, roots, finalization (planned) | [design/gc.md](design/gc.md) |
 | Threads, monitors, atomics, execution lock, platform backends | [review/threading-platform.md](review/threading-platform.md) |
 | Internal calls, reflection, strings, formatting, console, the `ironnet` host | [review/native-corlib.md](review/native-corlib.md) |
 | Managed corlib (`corlib/`), async/Task, collections, LINQ, contract fidelity | [review/managed-corlib.md](review/managed-corlib.md) |

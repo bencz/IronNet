@@ -6,6 +6,8 @@
 #include "loader.h"
 #include "token_cache.h"
 #include "iron/exec.h"
+#include "exec_internal.h"
+#include "ir/ir_internal.h"
 #include "iron/pe.h"
 #include "iron/debug.h"
 #include "iron/thread.h"
@@ -196,6 +198,12 @@ iron_result_t iron_exec_method(iron_exec_context_t *ctx,
         /* Try to find by name pattern */
         return IRON_ERROR(IRON_ERR_NOT_FOUND, "Internal call not registered");
     }
+
+    /* Methods the runtime implements without IL: a delegate type's constructor and Invoke (II.14.6), reached here from
+     * reflection invoke and native callers; call instructions dispatch them in call_method. */
+    if ((method->impl_attrs & IRON_IMPL_CODE_TYPE_MASK) == IRON_IMPL_RUNTIME) {
+        return iron_exec_invoke_runtime_method(ctx, method, args, arg_count, result);
+    }
     
     /* The prologue allocates (locals, possibly a collection) and publishes the frame, so it runs under the execution
      * lock; the instruction loop below takes the lock per instruction. */
@@ -205,6 +213,21 @@ iron_result_t iron_exec_method(iron_exec_context_t *ctx,
     if (!method->body || !method->body->code) {
         iron_exec_leave_execution_as(thread, prologue_acquired);
         return IRON_ERROR(IRON_ERR_NOT_IMPLEMENTED, "Method has no IL body");
+    }
+
+    /* IronIR runs the method when it is selected and its translator supports the method (docs/design/ironir.md,
+     * section 14); the activation keeps the execution lock and hands it over at its polls. */
+    if (thread && ctx->engine == IRON_EXEC_ENGINE_IR) {
+        struct iron_ir_method *ir = iron_ir_prepare(thread, method);
+
+        if (ir && iron_ir_arguments_supported(ir, args, arg_count)) {
+            iron_result_t ir_result;
+
+            ensure_call_stack_space(thread, method->body);
+            ir_result = iron_ir_execute(thread, ir, args, arg_count, result);
+            iron_exec_leave_execution_as(thread, prologue_acquired);
+            return ir_result;
+        }
     }
     
     /* Execute IL code using interpreter */

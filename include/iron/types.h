@@ -35,6 +35,9 @@ IRON_API iron_bool iron_sv_ends_with(iron_string_view_t sv, iron_string_view_t s
 IRON_API iron_i32 iron_sv_find(iron_string_view_t sv, char c);
 IRON_API iron_string_view_t iron_sv_substr(iron_string_view_t sv, iron_size start, iron_size len);
 IRON_API iron_string_view_t iron_sv_trim(iron_string_view_t sv);
+/* Compares two NUL-terminated strings with ASCII letters folded to lower case (assembly names, culture names, option
+ * values): negative, zero or positive as strcmp. */
+IRON_API int iron_ascii_compare_ignore_case(const char *left, const char *right);
 
 /* ============================================================================
  * Error Handling

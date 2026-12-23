@@ -1,8 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 // Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Array.cs
-// (adapted for IronNet: the searches, predicates and 64-bit index overloads; the element loops use GetValue where
-// .NET specializes primitive arrays, with the same results).
+// (adapted for IronNet: the searches, generic ones included, Resize, predicates and 64-bit index overloads; the element
+// loops use GetValue where .NET specializes primitive arrays, with the same results).
 
 using System.Collections;
 using System.Collections.Generic;
@@ -12,11 +12,123 @@ namespace System
 {
     public abstract partial class Array
     {
+        public static int IndexOf<T>(T[] array, T value)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+            return IndexOf(array, value, 0, array.Length);
+        }
+
+        public static int IndexOf<T>(T[] array, T value, int startIndex)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+            return IndexOf(array, value, startIndex, array.Length - startIndex);
+        }
+
+        public static int IndexOf<T>(T[] array, T value, int startIndex, int count)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+
+            if ((uint)startIndex > (uint)array.Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(startIndex), SR.ArgumentOutOfRange_IndexMustBeLessOrEqual);
+            }
+
+            if ((uint)count > (uint)(array.Length - startIndex))
+            {
+                throw new ArgumentOutOfRangeException(nameof(count), SR.ArgumentOutOfRange_Count);
+            }
+
+            EqualityComparer<T> comparer = EqualityComparer<T>.Default;
+            int endIndex = startIndex + count;
+            for (int i = startIndex; i < endIndex; i++)
+            {
+                if (comparer.Equals(array[i], value))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        public static int LastIndexOf<T>(T[] array, T value)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+            return LastIndexOf(array, value, array.Length - 1, array.Length);
+        }
+
+        public static int LastIndexOf<T>(T[] array, T value, int startIndex)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+            return LastIndexOf(array, value, startIndex, (array.Length == 0) ? 0 : (startIndex + 1));
+        }
+
+        public static int LastIndexOf<T>(T[] array, T value, int startIndex, int count)
+        {
+            ArgumentNullException.ThrowIfNull(array);
+
+            if (array.Length == 0)
+            {
+                // An empty array accepts startIndex -1 and 0 with count 0, for compatibility.
+                if (startIndex != -1 && startIndex != 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(startIndex), SR.ArgumentOutOfRange_IndexMustBeLess);
+                }
+
+                if (count != 0)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(count), SR.ArgumentOutOfRange_Count);
+                }
+                return -1;
+            }
+
+            if ((uint)startIndex >= (uint)array.Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(startIndex), SR.ArgumentOutOfRange_IndexMustBeLess);
+            }
+
+            if (count < 0 || startIndex - count + 1 < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(count), SR.ArgumentOutOfRange_Count);
+            }
+
+            EqualityComparer<T> comparer = EqualityComparer<T>.Default;
+            int endIndex = startIndex - count + 1;
+            for (int i = startIndex; i >= endIndex; i--)
+            {
+                if (comparer.Equals(array[i], value))
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        public static void Resize<T>(ref T[] array, int newSize)
+        {
+            if (newSize < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(newSize), SR.ArgumentOutOfRange_NeedNonNegNum);
+            }
+
+            T[] larray = array;
+            if (larray == null)
+            {
+                array = new T[newSize];
+                return;
+            }
+
+            if (larray.Length != newSize)
+            {
+                T[] newArray = new T[newSize];
+                Copy(larray, 0, newArray, 0, Math.Min(newSize, larray.Length));
+                array = newArray;
+            }
+        }
 
         // Whether a value of the primitive type source widens to the primitive type destination (.NET's
-        // PrimitiveWidenTable, which SetValue applies natively).
+        // PrimitiveWidenTable, which SetValue applies natively and MethodBase.Invoke applies to its arguments).
         [MethodImpl(MethodImplOptions.InternalCall)]
-        private static extern bool CanPrimitiveWiden(Type source, Type destination);
+        internal static extern bool CanPrimitiveWiden(Type source, Type destination);
 
         private static readonly Type[] s_integerPairs =
         {

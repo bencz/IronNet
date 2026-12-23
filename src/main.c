@@ -46,6 +46,7 @@ static void print_usage(const char *program)
     printf("  --disasm                Print the IL of the entry point before running it\n");
     printf("  --gc-threshold <n>      Collect when the managed heap reaches n bytes\n");
     printf("  --gc-stress             Collect before every allocation (finds unrooted references)\n");
+    printf("  --engine <old|ir>       Interpreter: ir (default) runs methods on IronIR where it can, old never does\n");
     printf("  --verify-internal-calls Check the corlib's InternalCall methods against the native table, then exit\n");
     printf("\n");
     printf("Examples:\n");
@@ -75,6 +76,7 @@ typedef struct ironnet_config {
     iron_bool no_color;
     iron_bool verify_internal_calls;
     iron_bool gc_threshold_set;
+    iron_exec_engine_t engine;
     iron_size gc_threshold;
 } ironnet_config_t;
 
@@ -188,6 +190,10 @@ static int parse_args(int argc, char **argv, ironnet_config_t *config)
         else if (strcmp(argv[i], "--verify-internal-calls") == 0) {
             config->verify_internal_calls = IRON_TRUE;
         }
+        else if (strcmp(argv[i], "--engine") == 0 && i + 1 < argc &&
+                 (strcmp(argv[i + 1], "old") == 0 || strcmp(argv[i + 1], "ir") == 0)) {
+            config->engine = strcmp(argv[++i], "old") == 0 ? IRON_EXEC_ENGINE_OLD : IRON_EXEC_ENGINE_IR;
+        }
         else if (strcmp(argv[i], "--gc-stress") == 0) {
             config->gc_threshold = 0;
             config->gc_threshold_set = IRON_TRUE;
@@ -270,12 +276,14 @@ int main(int argc, char **argv)
     iron_exec_config_t exec_config = IRON_EXEC_DEFAULT_CONFIG;
     iron_assembly_t *corlib = NULL;
     iron_assembly_t *main_assembly = NULL;
-    iron_runtime_method_t *entry_point = NULL;
-    iron_domain_config_t domain_config;
+    iron_host_config_t host_config;
+    iron_host_t host;
+    char *base_path = NULL;
     int exit_code = 0;
     int i;
     
     /* Parse command line */
+    memset(&host, 0, sizeof(host));
     config_init(&config);
     i = parse_args(argc, argv, &config);
     if (i != 0) {
@@ -310,59 +318,52 @@ int main(int argc, char **argv)
     IRON_INFO_CORE("Corlib: %s", config.corlib_path);
     IRON_DEBUG_CORE("Debug level: %s", iron_debug_level_name(config.debug_level));
     
-    /* Create domain */
-    memset(&domain_config, 0, sizeof(domain_config));
-    domain_config.name = "IronNet";
-    domain_config.base_path = ".";
-    
-    result = iron_domain_create(&domain, &domain_config, NULL);
-    if (!IRON_RESULT_OK(result)) {
-        exit_code = report_failure("cannot create the application domain", result);
-        goto cleanup;
+    /* The application directory, where referenced assemblies are probed first, is the program's directory. */
+    base_path = NULL;
+    if (config.assembly_path) {
+        const char *separator = strrchr(config.assembly_path, '/');
+        const char *backslash = strrchr(config.assembly_path, '\\');
+
+        if (backslash && (!separator || backslash > separator)) {
+            separator = backslash;
+        }
+        if (separator) {
+            base_path = (char *)malloc((size_t)(separator - config.assembly_path) + 1);
+            if (base_path) {
+                memcpy(base_path, config.assembly_path, (size_t)(separator - config.assembly_path));
+                base_path[separator - config.assembly_path] = '\0';
+            }
+        }
     }
-    
-    /* Add search paths */
-    for (i = 0; i < config.search_path_count; i++) {
-        iron_domain_add_search_path(domain, config.search_paths[i]);
-        IRON_DEBUG_CORE("Added search path: %s", config.search_paths[i]);
-    }
-    
-    /* Create execution context */
+
     if (config.gc_threshold_set) {
         exec_config.gc.threshold = config.gc_threshold;
     }
-    result = iron_exec_create(&ctx, domain, &exec_config);
+    exec_config.engine = config.engine;
+    memset(&host_config, 0, sizeof(host_config));
+    host_config.corlib_path = config.corlib_path;
+    host_config.base_path = base_path;
+    host_config.search_paths = config.search_paths;
+    host_config.search_path_count = (iron_u32)config.search_path_count;
+    host_config.exec_config = &exec_config;
+    IRON_INFO_CORE("Loading corlib from: %s", config.corlib_path);
+    result = iron_host_start(&host, &host_config);
     if (!IRON_RESULT_OK(result)) {
-        exit_code = report_failure("cannot create the execution context", result);
+        fprintf(stderr, "ironnet: cannot start with the corlib '%s': %s\n", config.corlib_path, result.message ? result.message : iron_error_str(result.error));
+        exit_code = 1;
         goto cleanup;
     }
-    
+    domain = host.domain;
+    ctx = host.ctx;
+    corlib = host.corlib;
+
     /* Set up debug hooks if requested */
     if (config.trace_mode) {
         ctx->on_method_enter = on_method_enter;
         ctx->on_method_exit = on_method_exit;
         ctx->on_exception = on_exception;
     }
-    
-    /* Register internal calls */
-    result = iron_register_corlib(ctx);
-    if (!IRON_RESULT_OK(result)) {
-        exit_code = report_failure("cannot register the internal calls", result);
-        goto cleanup;
-    }
-    IRON_DEBUG_CORLIB("Internal calls registered");
-    
-    /* Load corlib */
-    IRON_INFO_CORE("Loading corlib from: %s", config.corlib_path);
-    
-    result = iron_domain_load_assembly(domain, config.corlib_path, &corlib);
-    if (!IRON_RESULT_OK(result)) {
-        fprintf(stderr, "ironnet: cannot load the corlib '%s': %s\n", config.corlib_path, result.message ? result.message : iron_error_str(result.error));
-        exit_code = 1;
-        goto cleanup;
-    }
-    IRON_INFO_CORE("Corlib loaded successfully");
-    
+
     if (config.verify_internal_calls) {
         exit_code = iron_corlib_verify_internal_calls(ctx, corlib) == 0 ? 0 : 1;
         goto cleanup;
@@ -389,25 +390,16 @@ int main(int argc, char **argv)
         iron_disasm_assembly(main_assembly);
     }
     
-    /* Find entry point */
-    entry_point = iron_assembly_get_entry_point(main_assembly);
-    if (!entry_point) {
+    /* Execute */
+    if (!iron_assembly_get_entry_point(main_assembly)) {
         fprintf(stderr, "ironnet: '%s' has no entry point\n", config.assembly_path);
         exit_code = 1;
         goto cleanup;
     }
-    
-    IRON_INFO_EXEC("Entry point: %s.%s",
-           entry_point->declaring_type ? entry_point->declaring_type->name : "?",
-           entry_point->name ? entry_point->name : "Main");
-    
-    /* Execute */
     IRON_INFO_EXEC("Starting execution...");
     IRON_INFO_EXEC("========================================");
-    
-    result = iron_exec_entry_point(ctx, entry_point, 
-                                   config.assembly_args, config.assembly_argc,
-                                   &exit_code);
+
+    result = iron_host_run(&host, main_assembly, config.assembly_argc, config.assembly_args, &exit_code);
     
     IRON_INFO_EXEC("========================================");
     
@@ -419,12 +411,8 @@ int main(int argc, char **argv)
     
 cleanup:
     IRON_DEBUG_CORE("Cleaning up...");
-    if (ctx) {
-        iron_exec_destroy(ctx);
-    }
-    if (domain) {
-        iron_domain_destroy(domain);
-    }
+    iron_host_stop(&host);
+    free(base_path);
     iron_shutdown();
     iron_debug_shutdown();
     config_cleanup(&config);

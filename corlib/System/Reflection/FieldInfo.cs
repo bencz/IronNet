@@ -26,5 +26,16 @@ namespace System.Reflection
 
         public abstract object GetValue(object obj);
         public abstract void SetValue(object obj, object value);
+
+        public override bool Equals(object obj) => base.Equals(obj);
+
+        public override int GetHashCode() => base.GetHashCode();
+
+        public static bool operator ==(FieldInfo left, FieldInfo right)
+        {
+            return ReferenceEquals(left, right) || (left is not null && right is not null && left.Equals(right));
+        }
+
+        public static bool operator !=(FieldInfo left, FieldInfo right) => !(left == right);
     }
 }

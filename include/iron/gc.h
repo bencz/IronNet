@@ -98,6 +98,12 @@ typedef struct iron_gc_copy_source {
     const void *source;
 } iron_gc_copy_source_t;
 
+/* An object marked but not scanned yet; an array is scanned in chunks, from element next_element on (gc.c). */
+typedef struct iron_gc_mark_entry {
+    void *object;
+    iron_u32 next_element;
+} iron_gc_mark_entry_t;
+
 typedef struct iron_gc {
     iron_allocator_t *allocator;
     iron_exec_context_t *exec_ctx;
@@ -121,6 +127,16 @@ typedef struct iron_gc {
     iron_hashmap_t live_objects;            /* the address of every live object: validates references in O(1) */
     iron_size next_collection_heap;         /* heap size that starts the next collection (adaptive trigger) */
     iron_bool allocation_failed;            /* an allocation ran out of memory; cleared by whoever reports it */
+
+    /* Marking: objects marked and not scanned yet; overflowed when the stack could not grow (gc_drain rescans) */
+    iron_gc_mark_entry_t *mark_stack;
+    iron_size mark_stack_count;
+    iron_size mark_stack_capacity;
+    iron_bool mark_stack_overflowed;
+
+    /* The vtable slot of Object.Finalize; finalize_slot_state is 0 until looked up, 1 found, 2 absent */
+    iron_u32 finalize_slot;
+    iron_u8 finalize_slot_state;
     
     /* Root scanning callback */
     void (*scan_roots)(struct iron_gc *gc, void *user_data);
@@ -254,8 +270,18 @@ IRON_API void iron_gc_write_barrier_value(void *obj, void *field_addr,
  * Root Scanning
  * ============================================================================ */
 
-/* Mark object as reachable (called during collection) */
+/* Marks obj and everything it reaches (called during collection) */
 IRON_API void iron_gc_mark(iron_gc_t *gc, void *obj);
+
+/* Builds the collector's descriptor of type (its reference slots) with the domain's allocator once its layout is final,
+ * and those of the value types it contains; succeeds without building while the layout is provisional (the collector
+ * then scans the type through its fields). Called outside collections: at allocation, when static storage is laid
+ * out, and by the execution core for value types its frames hold. An error means out of memory. */
+IRON_API iron_result_t iron_gc_type_prepare(iron_allocator_t *allocator, iron_runtime_type_t *type);
+
+/* Frees what the collector built for type (its GC descriptor); called by the type loader when it frees the type, with
+ * the domain's allocator. */
+IRON_API void iron_gc_type_release(iron_allocator_t *allocator, iron_runtime_type_t *type);
 
 /* Set root scanner callback */
 IRON_API void iron_gc_set_root_scanner(iron_gc_t *gc,

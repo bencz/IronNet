@@ -21,9 +21,8 @@ iteration were counted from `--trace` output.
   caches and the other changes listed in section 2.4.
 - Value types on the evaluation stack are **heap-allocated GC objects**; `v = AddVec(v, d)` on a two-int struct does 7
   GC allocations and 17 `malloc`s per iteration (22,190 Ir).
-- There is **no vtable**: the first `callvirt` of a method on a type scans the MethodImpl metadata table and compares
-  method names up the hierarchy; the result is cached per (type, method) in the type's `dispatch_cache`. The search
-  also gives wrong answers for `new`/`newslot` methods (confirmed, 3 of 4 cases wrong).
+- `callvirt` resolves through the loader's method tables, once per (type, method), cached in the type's
+  `dispatch_cache`; at the review commit it searched names up the hierarchy and got `new`/`newslot` methods wrong.
 - A **global lock** serializes all threads. It is handed to a waiting thread after each batch of 4,096 instructions, in
   any frame, so threads interleave but never run in parallel.
 - **Recursion depth**: every managed call nests C calls, so the native stack bounds the depth (a one-argument method
@@ -220,6 +219,34 @@ Baseline of the current interpreter (Release, GCC 16.2.1, i9-11900K, best of 3, 
 0.623, Calls 0.425, Fields 1.291, Arrays 0.740, Dispatch 0.869, Collections 1.257, Allocation 0.480, Strings 0.357,
 Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md](../design/ironir.md), section 2.1.
 
+### 2.6 IronIR, migration step 2
+
+IronIR runs the static methods over numbers without exception clauses (design/ironir.md, section 14, step 2); every
+other method stays on the old interpreter. Both engines are in one binary (`--engine old|ir`), so the table compares
+them on the same build: Release, GCC 16.2.1, i9-11900K, computed-goto dispatch. The machine was shared with other
+builds (load average about 45), so wall times varied by up to 50 percent between runs; user-mode instructions
+(`perf stat -e instructions:u`, whole process, startup included) are stable to 1 percent and are the figure that counts.
+
+| Benchmark | Old engine (M instructions) | IronIR (M instructions) | Ratio | IronIR best wall time (s) |
+| --- | --- | --- | --- | --- |
+| Empty | 13 | 13 | 1.00 | 0.016 |
+| Arithmetic | 5,331 | 311 | 0.058 (17x fewer) | 0.051 |
+| Calls | 3,675 | 289 | 0.079 (13x fewer) | 0.072 |
+| Fields | 11,314 | 11,338 | 1.002 | |
+| Arrays | 5,990 | 6,009 | 1.003 | |
+| Dispatch | 6,446 | 6,401 | 0.993 | |
+| Collections | 7,785 | 7,841 | 1.007 | |
+| Allocation | 2,969 | 2,983 | 1.005 | |
+| Strings | 2,487 | 2,494 | 1.003 | |
+| Exceptions | 2,355 | 2,374 | 1.008 | |
+| Structs | 6,828 | 6,853 | 1.004 | |
+
+Arithmetic and Calls run their loops in translated methods; the other programs run almost entirely on the old
+interpreter, and their up to 0.8 percent more instructions are the first-call work: the signature test of every
+method, and the front end and translator for the static methods over numbers that pass it. With the `switch` dispatch (`IRON_ENABLE_COMPUTED_GOTO=OFF`) Arithmetic takes 373 M and Calls 326 M
+instructions: computed goto saves 13 to 16 percent. Per loop iteration, `IntLoop` (`s += i ^ (s >> 3)`, five IR
+instructions) costs 52 instructions; a call and return of `Fib` with its body, about 73.
+
 ## 3. Findings
 
 ### [CRITICAL] Managed calls recurse on the C stack, which bounds the recursion depth
@@ -233,7 +260,8 @@ Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md]
   active call stay on it, so a six-argument recursive method stops between 2,300 and 2,400 frames.
 - Fix: one interpreter loop per thread that pushes and pops managed frames itself (section 4). C recursion only at
   genuine re-entry points (internal call invoking a delegate, static constructors, reflection invoke), guarded by a
-  depth counter.
+  depth counter. Done for the methods IronIR runs (section 2.6): calls between them push records on the thread's
+  frame stack; the old interpreter's calls are unchanged.
 
 ### [CRITICAL] No method preparation: every instruction re-decodes IL
 - Category: performance, design
@@ -242,28 +270,23 @@ Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md]
   `iron_assembly_find_type` remains a linear scan that loads every TypeDef it compares (its first miss loads all types
   of the corlib, about 0.6 G instructions).
 - Fix: resolve at preparation time and embed pointers in the IR (section 4); a `(namespace, name)` hash per assembly
-  that does not load types; pointer-tuple hashing for generic instances instead of display names.
+  that does not load types; pointer-tuple hashing for generic instances instead of display names. IronIR prepares the
+  methods it runs (section 2.6); the rest still decode IL per instruction.
 
-### [CRITICAL] No vtable; dispatch is a metadata scan plus name comparison, and is wrong
-- Category: performance, correctness
-- `src/runtime/exec.c` (`find_virtual_implementation`, the `callvirt` case); `src/runtime/method_table.c`
-  (`iron_type_find_method_implementation` reads the MethodImpl rows of each type in the hierarchy)
-- `find_virtual_implementation` caches its result per (type, method) in the type's `dispatch_cache`
-  (`src/runtime/token_cache.h`, kind `IRON_TOKEN_CACHE_DISPATCH`), so the search runs once per pair; the first call
-  still searches by name and signature.
-- CONFIRMED performance before that cache: after P3, `dict` still spent 177,000 Ir per iteration in
-  `iron_metadata_read_row` under this function. P4's prototype cache: `lambda` 1,300 to 230 ns, `list` 5,050 to 950 ns,
-  `dict` 21 to 9.6 us.
-- The wrong results this finding first reported (a `new` or `new virtual` method reached through the base class) are
-  fixed: the search takes only virtual candidates, starts above a newslot method of the same signature, and maps an
-  interface through the class that lists it (interpreter-semantics.md, first finding). The loader's method tables
-  (`iron_type_load_method_table`, `iron_type_find_implementation`) exist but `callvirt` does not use them yet.
+### [MEDIUM] Virtual dispatch costs a cache lookup per call
+- Category: performance
+- `src/runtime/exec.c` (`find_virtual_implementation`, the `callvirt` case)
+- `callvirt` takes the implementation from the loader's method table and interface map (`iron_type_find_implementation`,
+  `method_table.c`) and caches it per (type, method) in the type's `dispatch_cache` (`src/runtime/token_cache.h`, kind
+  `IRON_TOKEN_CACHE_DISPATCH`), so every call pays one cache lookup and the first one per pair the method-table query.
+  The name search this finding first reported, and its wrong answers for `new` and `new virtual` methods, are gone.
+- CONFIRMED performance before the cache existed: after P3, `dict` still spent 177,000 Ir per iteration in
+  `iron_metadata_read_row` under the old search. P4's prototype cache: `lambda` 1,300 to 230 ns, `list` 5,050 to 950
+  ns, `dict` 21 to 9.6 us.
 - Also: `iron_managed_reference_get_type` (`exec.c`) does a hash lookup on every `callvirt` to ask whether the
   receiver is a raw `iron_runtime_type_t` posing as a `System.Type` object.
-- Fix: build vtables at type load following II.10.3 (newslot/reuseslot, MethodImpl overrides, sealed), store a slot
-  index in each virtual method, and build per-type interface maps. `callvirt` becomes `type->vtable[slot]`; interface
-  calls use a per-call-site inline cache backed by a per-type interface-offset table. Give `System.Type` instances a
-  normal object header.
+- Fix: IronIR call sites embed the vtable slot (`type->vtable[method->slot]`) or an inline cache for interface calls
+  (design/ironir.md, sections 7.2 and 7.3); give `System.Type` instances a normal object header.
 
 ### [MEDIUM] Global execution lock
 - Category: performance, design
@@ -374,13 +397,6 @@ Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md]
   same problem.
 - Fix: in the prepared IR, address-taken locals are stored at their exact declared width and loaded with width-specific
   moves (`mov.i4.u1`, `mov.i4.i2`).
-
-### [LOW] Type layout recomputed on hot paths
-- Category: performance
-- `iron_type_compute_layout`, reached from every object allocation (`gc.c:137`), including the boxes of struct copies
-- CONFIRMED by reading: the instance layout of the type, its bases and its value-type fields is recomputed each time
-  (gc-memory.md, M3). Static layout runs once, at the first static access.
-- Fix: a `layout_done` flag checked inline; sizes baked into the IR.
 
 ### [LOW] IL operands read without a bounds check
 - Category: correctness-noticed-in-passing

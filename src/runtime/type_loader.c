@@ -58,6 +58,7 @@ static void load_type_layout_metadata(iron_runtime_type_t *type)
     iron_u32 type_row_index;
     iron_u32 row_index;
     iron_u32 row_count;
+    iron_u32 field_index;
 
     if (!type || !type->module || !type->module->assembly || IRON_TOKEN_TABLE(type->token) != IRON_TABLE_TYPE_DEF) {
         return;
@@ -80,18 +81,18 @@ static void load_type_layout_metadata(iron_runtime_type_t *type)
         return;
     }
 
-    row_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_FIELD_LAYOUT);
-    for (row_index = 1; row_index <= row_count; row_index++) {
-        iron_field_layout_row_t row;
-        iron_runtime_field_t *field;
+    for (field_index = 0; field_index < type->field_count; field_index++) {
+        iron_runtime_field_t *field = type->fields[field_index];
+        iron_u32 field_row = IRON_TOKEN_INDEX(field->token);
 
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_FIELD_LAYOUT, row_index), &row))) {
-            continue;
-        }
+        iron_metadata_key_rows(&assembly->metadata, IRON_TABLE_FIELD_LAYOUT, field_row, &row_index, &row_count);
+        for (; row_index < row_count; row_index++) {
+            iron_field_layout_row_t row;
 
-        field = iron_field_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_FIELD, row.field));
-        if (field && field->declaring_type == type) {
-            field->offset = row.offset;
+            if (IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_FIELD_LAYOUT, row_index), &row)) && row.field == field_row) {
+                field->offset = row.offset;
+                break;
+            }
         }
     }
 }
@@ -193,166 +194,76 @@ static iron_bool load_type_interfaces(iron_runtime_type_t *type)
 static iron_bool load_type_properties(iron_runtime_type_t *type)
 {
     iron_assembly_t *assembly;
-    iron_u32 property_map_count;
-    iron_u32 property_map_index;
-    iron_u32 property_start;
-    iron_u32 property_end;
-    iron_u32 property_index;
+    iron_u32 first;
+    iron_u32 end;
+    iron_u32 index;
 
     if (!type || !type->module || !type->module->assembly || IRON_TOKEN_TABLE(type->token) != IRON_TABLE_TYPE_DEF) {
         return IRON_FALSE;
     }
 
     assembly = type->module->assembly;
-    property_map_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY_MAP);
-    property_start = 0;
-    property_end = 0;
-    for (property_map_index = 1; property_map_index <= property_map_count; property_map_index++) {
-        iron_property_map_row_t map;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY_MAP, property_map_index), &map)) ||
-            map.parent != IRON_TOKEN_INDEX(type->token)) {
-            continue;
-        }
-
-        property_start = map.property_list;
-        if (property_map_index < property_map_count) {
-            iron_property_map_row_t next_map;
-
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY_MAP, property_map_index + 1), &next_map))) {
-                return IRON_FALSE;
-            }
-            property_end = next_map.property_list;
-        } else {
-            iron_u32 property_pointer_count;
-
-            property_pointer_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY_PTR);
-            property_end = (property_pointer_count != 0 ? property_pointer_count : iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY)) + 1;
-        }
-        break;
+    if (!iron_member_list_range(assembly, IRON_MEMBER_PROPERTIES, IRON_TOKEN_INDEX(type->token), &first, &end)) {
+        return IRON_FALSE;
     }
-
-    if (property_start == 0 || property_end <= property_start) {
+    if (first == end) {
         return IRON_TRUE;
     }
 
-    type->property_count = property_end - property_start;
+    type->property_count = end - first;
     type->properties = (iron_runtime_property_t **)iron_alloc(assembly->allocator, (iron_size)type->property_count * sizeof(iron_runtime_property_t *));
     if (!type->properties) {
         type->property_count = 0;
         return IRON_FALSE;
     }
     memset(type->properties, 0, (iron_size)type->property_count * sizeof(iron_runtime_property_t *));
+    for (index = 0; index < type->property_count; index++) {
+        iron_u32 row = iron_member_list_row(assembly, IRON_MEMBER_PROPERTIES, first + index);
 
-    for (property_index = 0; property_index < type->property_count; property_index++) {
-        iron_u32 metadata_index;
-
-        metadata_index = property_start + property_index;
-        if (iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_PROPERTY_PTR) != 0) {
-            iron_property_ptr_row_t pointer_row;
-
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY_PTR, metadata_index), &pointer_row))) {
-                iron_free(assembly->allocator, type->properties, (iron_size)type->property_count * sizeof(iron_runtime_property_t *));
-                type->properties = NULL;
-                type->property_count = 0;
-                return IRON_FALSE;
-            }
-            metadata_index = pointer_row.property;
-        }
-
-        type->properties[property_index] = iron_property_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY, metadata_index));
-        if (!type->properties[property_index]) {
-            iron_free(assembly->allocator, type->properties, (iron_size)type->property_count * sizeof(iron_runtime_property_t *));
-            type->properties = NULL;
-            type->property_count = 0;
+        type->properties[index] = row != 0 ? iron_property_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_PROPERTY, row)) : NULL;
+        if (!type->properties[index]) {
             return IRON_FALSE;
         }
-        type->properties[property_index]->declaring_type = type;
+        type->properties[index]->declaring_type = type;
     }
-
     return IRON_TRUE;
 }
 
 static iron_bool load_type_events(iron_runtime_type_t *type)
 {
     iron_assembly_t *assembly;
-    iron_u32 event_map_count;
-    iron_u32 event_map_index;
-    iron_u32 event_start;
-    iron_u32 event_end;
-    iron_u32 event_index;
+    iron_u32 first;
+    iron_u32 end;
+    iron_u32 index;
 
     if (!type || !type->module || !type->module->assembly || IRON_TOKEN_TABLE(type->token) != IRON_TABLE_TYPE_DEF) {
         return IRON_FALSE;
     }
 
     assembly = type->module->assembly;
-    event_map_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT_MAP);
-    event_start = 0;
-    event_end = 0;
-    for (event_map_index = 1; event_map_index <= event_map_count; event_map_index++) {
-        iron_event_map_row_t map;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_EVENT_MAP, event_map_index), &map)) ||
-            map.parent != IRON_TOKEN_INDEX(type->token)) {
-            continue;
-        }
-
-        event_start = map.event_list;
-        if (event_map_index < event_map_count) {
-            iron_event_map_row_t next_map;
-
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_EVENT_MAP, event_map_index + 1), &next_map))) {
-                return IRON_FALSE;
-            }
-            event_end = next_map.event_list;
-        } else {
-            iron_u32 event_pointer_count;
-
-            event_pointer_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT_PTR);
-            event_end = (event_pointer_count != 0 ? event_pointer_count : iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT)) + 1;
-        }
-        break;
+    if (!iron_member_list_range(assembly, IRON_MEMBER_EVENTS, IRON_TOKEN_INDEX(type->token), &first, &end)) {
+        return IRON_FALSE;
     }
-
-    if (event_start == 0 || event_end <= event_start) {
+    if (first == end) {
         return IRON_TRUE;
     }
 
-    type->event_count = event_end - event_start;
+    type->event_count = end - first;
     type->events = (iron_runtime_event_t **)iron_alloc(assembly->allocator, (iron_size)type->event_count * sizeof(iron_runtime_event_t *));
     if (!type->events) {
         type->event_count = 0;
         return IRON_FALSE;
     }
     memset(type->events, 0, (iron_size)type->event_count * sizeof(iron_runtime_event_t *));
+    for (index = 0; index < type->event_count; index++) {
+        iron_u32 row = iron_member_list_row(assembly, IRON_MEMBER_EVENTS, first + index);
 
-    for (event_index = 0; event_index < type->event_count; event_index++) {
-        iron_u32 metadata_index;
-
-        metadata_index = event_start + event_index;
-        if (iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_EVENT_PTR) != 0) {
-            iron_event_ptr_row_t pointer_row;
-
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_EVENT_PTR, metadata_index), &pointer_row))) {
-                iron_free(assembly->allocator, type->events, (iron_size)type->event_count * sizeof(iron_runtime_event_t *));
-                type->events = NULL;
-                type->event_count = 0;
-                return IRON_FALSE;
-            }
-            metadata_index = pointer_row.event;
-        }
-
-        type->events[event_index] = iron_event_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_EVENT, metadata_index));
-        if (!type->events[event_index]) {
-            iron_free(assembly->allocator, type->events, (iron_size)type->event_count * sizeof(iron_runtime_event_t *));
-            type->events = NULL;
-            type->event_count = 0;
+        type->events[index] = row != 0 ? iron_event_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_EVENT, row)) : NULL;
+        if (!type->events[index]) {
             return IRON_FALSE;
         }
-        type->events[event_index]->declaring_type = type;
+        type->events[index]->declaring_type = type;
     }
-
     return IRON_TRUE;
 }
 
@@ -454,63 +365,32 @@ static iron_bool load_type_declaring_type(iron_runtime_type_t *type)
 static iron_bool load_type_nested_types(iron_runtime_type_t *type)
 {
     iron_assembly_t *assembly;
-    iron_u32 row_count;
-    iron_u32 row_index;
-    iron_u32 nested_count;
-    iron_u32 nested_index;
+    const iron_u32 *rows;
+    iron_u32 count;
+    iron_u32 index;
 
     if (!type || !type->module || !type->module->assembly || IRON_TOKEN_TABLE(type->token) != IRON_TABLE_TYPE_DEF) {
         return IRON_FALSE;
     }
 
     assembly = type->module->assembly;
-    row_count = iron_metadata_table_rows(&assembly->metadata, IRON_TABLE_NESTED_CLASS);
-    nested_count = 0;
-    for (row_index = 1; row_index <= row_count; row_index++) {
-        iron_nested_class_row_t row;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_NESTED_CLASS, row_index), &row))) {
-            return IRON_FALSE;
-        }
-        if (row.enclosing_class == IRON_TOKEN_INDEX(type->token)) {
-            nested_count++;
-        }
-    }
-
-    if (nested_count == 0) {
-        return IRON_TRUE;
-    }
-
-    type->nested_type_count = nested_count;
-    type->nested_types = (iron_runtime_type_t **)iron_alloc(assembly->allocator, (iron_size)nested_count * sizeof(iron_runtime_type_t *));
-    if (!type->nested_types) {
-        type->nested_type_count = 0;
+    if (!iron_nested_type_rows(assembly, IRON_TOKEN_INDEX(type->token), &rows, &count)) {
         return IRON_FALSE;
     }
-    memset(type->nested_types, 0, (iron_size)nested_count * sizeof(iron_runtime_type_t *));
-
-    nested_index = 0;
-    for (row_index = 1; row_index <= row_count; row_index++) {
-        iron_nested_class_row_t row;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_NESTED_CLASS, row_index), &row))) {
-            iron_free(assembly->allocator, type->nested_types, (iron_size)type->nested_type_count * sizeof(iron_runtime_type_t *));
-            type->nested_types = NULL;
-            type->nested_type_count = 0;
+    if (count == 0) {
+        return IRON_TRUE;
+    }
+    type->nested_types = (iron_runtime_type_t **)iron_alloc(assembly->allocator, (iron_size)count * sizeof(iron_runtime_type_t *));
+    if (!type->nested_types) {
+        return IRON_FALSE;
+    }
+    memset(type->nested_types, 0, (iron_size)count * sizeof(iron_runtime_type_t *));
+    type->nested_type_count = count;
+    for (index = 0; index < count; index++) {
+        type->nested_types[index] = iron_type_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, rows[index]));
+        if (!type->nested_types[index]) {
             return IRON_FALSE;
         }
-        if (row.enclosing_class != IRON_TOKEN_INDEX(type->token)) {
-            continue;
-        }
-
-        type->nested_types[nested_index] = iron_type_resolve_token(type->module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, row.nested_class));
-        if (!type->nested_types[nested_index]) {
-            iron_free(assembly->allocator, type->nested_types, (iron_size)type->nested_type_count * sizeof(iron_runtime_type_t *));
-            type->nested_types = NULL;
-            type->nested_type_count = 0;
-            return IRON_FALSE;
-        }
-        nested_index++;
     }
     return IRON_TRUE;
 }
@@ -536,6 +416,7 @@ static iron_runtime_type_t *resolve_type_ref_uncached(iron_module_t *module, iro
         iron_runtime_type_t *enclosing_type;
         iron_runtime_type_t *enclosing_definition;
         iron_assembly_t *definition_assembly;
+        const iron_u32 *nested_rows;
         iron_u32 nested_row_count;
         iron_u32 nested_row_index;
 
@@ -550,40 +431,25 @@ static iron_runtime_type_t *resolve_type_ref_uncached(iron_module_t *module, iro
         }
 
         definition_assembly = enclosing_definition->module->assembly;
-        nested_row_count = iron_metadata_table_rows(&definition_assembly->metadata, IRON_TABLE_NESTED_CLASS);
-        for (nested_row_index = 1; nested_row_index <= nested_row_count; nested_row_index++) {
-            iron_nested_class_row_t nested_row;
-            iron_runtime_type_t *nested_type;
+        if (iron_nested_type_rows(definition_assembly, IRON_TOKEN_INDEX(enclosing_definition->token), &nested_rows, &nested_row_count)) {
+            for (nested_row_index = 0; nested_row_index < nested_row_count; nested_row_index++) {
+                iron_runtime_type_t *nested_type = iron_type_resolve_token(definition_assembly->module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, nested_rows[nested_row_index]));
 
-            if (!IRON_RESULT_OK(iron_metadata_read_row(&definition_assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_NESTED_CLASS, nested_row_index), &nested_row)) ||
-                nested_row.enclosing_class != IRON_TOKEN_INDEX(enclosing_definition->token)) {
-                continue;
-            }
-
-            nested_type = iron_type_resolve_token(definition_assembly->module, IRON_MAKE_TOKEN(IRON_TABLE_TYPE_DEF, nested_row.nested_class));
-            if (nested_type && nested_type->name && type_name && strcmp(nested_type->name, type_name) == 0) {
-                return nested_type;
+                if (nested_type && nested_type->name && type_name && strcmp(nested_type->name, type_name) == 0) {
+                    return nested_type;
+                }
             }
         }
 
         return NULL;
     }
 
-    /* Search in every loaded assembly, including the defining corlib. */
-    {
-        iron_u32 assembly_index;
-
-        for (assembly_index = 0; assembly_index < assembly->domain->assembly_count; assembly_index++) {
-            iron_runtime_type_t *resolved;
-
-            resolved = iron_assembly_find_type(assembly->domain->assemblies[assembly_index], type_ns, type_name);
-            if (resolved) {
-                return resolved;
-            }
-        }
+    /* II.22.38: the scope is the module itself (or one of its modules), an assembly reference, or nil, which leaves the
+     * type to the current assembly's ExportedType rows. */
+    if (IRON_TOKEN_TABLE(resolution_scope) == IRON_TABLE_ASSEMBLY_REF) {
+        return iron_assembly_resolve_type(iron_assembly_bind_reference(assembly, resolution_scope), type_ns, type_name, 0);
     }
-
-    return NULL;
+    return iron_assembly_resolve_type(assembly, type_ns, type_name, 0);
 }
 
 /* A TypeRef names the same type every time, so its resolution is cached per row (under the execution lock). */

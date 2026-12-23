@@ -1,0 +1,75 @@
+int->long -> Int64:5
+byte->long -> Int64:5
+char->long -> Int64:97
+int->double -> Double:5
+long->double -> Double:5
+float->double -> Double:1.5
+char->double -> Double:98
+long->int !! ArgumentException: Object of type 'System.Int64' cannot be converted to type 'System.Int32'.
+E->int -> Int32:2
+int->E -> E:B
+int->char !! ArgumentException: Object of type 'System.Int32' cannot be converted to type 'System.Char'.
+byte->char -> Char:A
+char->int -> Int32:65
+int->short !! ArgumentException: Object of type 'System.Int32' cannot be converted to type 'System.Int16'.
+byte->short -> Int16:1
+sbyte->ulong !! ArgumentException: Object of type 'System.SByte' cannot be converted to type 'System.UInt64'.
+uint->ulong -> UInt64:1
+int->float -> Single:3
+ulong->float -> Single:3
+double->float !! ArgumentException: Object of type 'System.Double' cannot be converted to type 'System.Single'.
+int->int? -> Int32:4
+null->int? -> null
+null->int -> Int32:0
+str->int !! ArgumentException: Object of type 'System.String' cannot be converted to type 'System.Int32'.
+str->obj -> String:x
+E->long -> Int64:1
+bool->int !! ArgumentException: Object of type 'System.Boolean' cannot be converted to type 'System.Int32'.
+void -> null
+void nullargs -> null
+count !! TargetParameterCountException: Parameter count mismatch.
+count2 !! TargetParameterCountException: Parameter count mismatch.
+ref -> null
+42
+ref widen !! ArgumentException: Object of type 'System.Int16' cannot be converted to type 'System.Int32&'.
+41 Int16
+ref null -> null
+1
+inst null !! TargetException: Non-static method requires a target.
+inst wrong !! TargetException: Object type MethodInvokeTest+C does not match target type System.String.
+inst ok -> Int32:1
+static with target -> null
+throw !! TargetInvocationException: Exception has been thrown by the target of an invocation. / FormatException: f
+open generic !! InvalidOperationException: Late bound operations cannot be performed on types or methods for which ContainsGenericParameters is true.
+closed generic -> Int32:1
+ctor !! TargetException: Non-static method requires a target.
+ctor count !! TargetException: Non-static method requires a target.
+ctor on existing -> null
+new System.ArgumentException: m
+new !! ArgumentException: Object of type 'System.Int32' cannot be converted to type 'System.String'.
+new !! TargetParameterCountException: Parameter count mismatch.
+new !! TargetParameterCountException: Parameter count mismatch.
+new !! TargetInvocationException: Exception has been thrown by the target of an invocation. / FormatException: ctor
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+Abstract because it is an abstract class.
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+Abstract because it is an abstract class.
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+Open`1[T] because Type.ContainsGenericParameters is true.
+new MethodInvokeTest+Open`1[System.Int32]
+StaticClass.cctor
+new initializer ran
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+StaticClass because it is an abstract class.
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+AbstractOpen`1[T] because it is an abstract class.
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+AbstractOpen`1[T] because it is an abstract class.
+new !! MemberAccessException: Cannot create an instance of MethodInvokeTest+IWithInitializer because it is an interface.
+IWithInitializer.cctor
+new interface initializer ran
+new open initializer skipped
+new 42
+dynamic !! TargetInvocationException: Exception has been thrown by the target of an invocation. / InvalidOperationException: boom
+dynamic !! TargetInvocationException: Exception has been thrown by the target of an invocation. / NullReferenceException: Object reference not set to an instance of an object.
+dynamic !! TargetParameterCountException: Parameter count mismatch.
+dynamic !! ArgumentException: Object of type 'System.String' cannot be converted to type 'System.Int32'.
+dynamic 49
+dynamic null
+dynamic 4
+direct NullReferenceException
+MethodInvokeTest+Open`1[System.Int32] MethodInvokeTest+KeyValuePairLike`2[System.String,System.Int32]

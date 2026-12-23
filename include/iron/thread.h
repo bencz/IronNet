@@ -22,6 +22,10 @@ IRON_API iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn f
 /* Waits for a joinable thread and receives what its function returned. */
 IRON_API iron_result_t iron_thread_join(iron_thread_t *thread, void **result);
 
+/* Gives up joining a joinable thread: the system releases it when it ends, running or ended already. It cannot be
+ * joined afterwards. */
+IRON_API iron_result_t iron_thread_detach(iron_thread_t *thread);
+
 IRON_API void iron_thread_sleep(iron_u32 ms);
 /* Gives the processor to another ready thread, if there is one. */
 IRON_API void iron_thread_yield(void);

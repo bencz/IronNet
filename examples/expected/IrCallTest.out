@@ -1,0 +1,12 @@
+depth 100000
+deepsum 200010006
+mutual False True
+mix 31218.75
+narrow 255 255
+locals 24615
+icalls 12
+engines 31 0
+before init
+InitOwner.cctor
+init 14 18
+through Attempted to divide by zero.

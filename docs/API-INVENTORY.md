@@ -2,12 +2,12 @@
 
 Declared public/protected types and member signatures, including property/event accessors. Presence is not behavioral or binary conformance.
 
-Types present: 385/2417. Member signatures present: 4979/32559.
+Types present: 401/2417. Member signatures present: 5185/32559.
 
 | Namespace | Types present | Types required | Signatures present | Signatures required |
 | --- | ---: | ---: | ---: | ---: |
 | Microsoft.Win32.SafeHandles | 0 | 11 | 0 | 23 |
-| System | 168 | 256 | 2318 | 3770 |
+| System | 169 | 256 | 2339 | 3770 |
 | System.CodeDom.Compiler | 0 | 2 | 0 | 50 |
 | System.Collections | 25 | 25 | 361 | 365 |
 | System.Collections.Concurrent | 0 | 10 | 0 | 145 |
@@ -17,7 +17,7 @@ Types present: 385/2417. Member signatures present: 4979/32559.
 | System.ComponentModel | 8 | 180 | 26 | 1618 |
 | System.ComponentModel.Design | 0 | 60 | 0 | 476 |
 | System.ComponentModel.Design.Serialization | 0 | 19 | 0 | 135 |
-| System.Configuration.Assemblies | 0 | 2 | 0 | 11 |
+| System.Configuration.Assemblies | 2 | 2 | 11 | 11 |
 | System.Data | 0 | 97 | 0 | 1365 |
 | System.Data.Common | 0 | 33 | 0 | 757 |
 | System.Data.SqlTypes | 0 | 24 | 0 | 897 |
@@ -29,7 +29,7 @@ Types present: 385/2417. Member signatures present: 4979/32559.
 | System.Drawing | 0 | 7 | 0 | 513 |
 | System.Dynamic | 0 | 20 | 0 | 180 |
 | System.Globalization | 10 | 41 | 315 | 1002 |
-| System.IO | 8 | 49 | 151 | 936 |
+| System.IO | 10 | 49 | 175 | 936 |
 | System.IO.Compression | 0 | 9 | 0 | 107 |
 | System.IO.IsolatedStorage | 0 | 6 | 0 | 128 |
 | System.IO.MemoryMappedFiles | 0 | 6 | 0 | 62 |
@@ -47,11 +47,11 @@ Types present: 385/2417. Member signatures present: 4979/32559.
 | System.Net.Sockets | 0 | 32 | 0 | 778 |
 | System.Net.WebSockets | 0 | 11 | 0 | 177 |
 | System.Numerics | 0 | 2 | 0 | 191 |
-| System.Reflection | 20 | 85 | 281 | 1078 |
+| System.Reflection | 25 | 85 | 363 | 1078 |
 | System.Reflection.Emit | 0 | 7 | 0 | 325 |
 | System.Resources | 0 | 11 | 0 | 95 |
 | System.Runtime | 0 | 6 | 0 | 25 |
-| System.Runtime.CompilerServices | 33 | 91 | 104 | 265 |
+| System.Runtime.CompilerServices | 33 | 91 | 105 | 265 |
 | System.Runtime.ConstrainedExecution | 0 | 5 | 0 | 17 |
 | System.Runtime.ExceptionServices | 1 | 3 | 4 | 8 |
 | System.Runtime.InteropServices | 12 | 77 | 109 | 607 |
@@ -61,7 +61,7 @@ Types present: 385/2417. Member signatures present: 4979/32559.
 | System.Runtime.Serialization.Formatters.Binary | 0 | 1 | 0 | 22 |
 | System.Runtime.Serialization.Json | 0 | 5 | 0 | 75 |
 | System.Runtime.Versioning | 0 | 8 | 0 | 50 |
-| System.Security | 0 | 18 | 0 | 123 |
+| System.Security | 1 | 18 | 36 | 123 |
 | System.Security.Authentication | 0 | 6 | 0 | 36 |
 | System.Security.Authentication.ExtendedProtection | 0 | 7 | 0 | 38 |
 | System.Security.Claims | 0 | 5 | 0 | 201 |
@@ -71,7 +71,7 @@ Types present: 385/2417. Member signatures present: 4979/32559.
 | System.Security.Principal | 0 | 6 | 0 | 35 |
 | System.Text | 10 | 26 | 250 | 418 |
 | System.Text.RegularExpressions | 0 | 12 | 0 | 197 |
-| System.Threading | 21 | 67 | 154 | 688 |
+| System.Threading | 26 | 67 | 185 | 688 |
 | System.Threading.Tasks | 7 | 18 | 114 | 419 |
 | System.Timers | 0 | 4 | 0 | 35 |
 | System.Transactions | 0 | 34 | 0 | 180 |

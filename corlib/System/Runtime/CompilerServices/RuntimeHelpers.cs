@@ -11,5 +11,17 @@ namespace System.Runtime.CompilerServices
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void InitializeArray(Array array, RuntimeFieldHandle fldHandle);
+
+        public static void RunClassConstructor(RuntimeTypeHandle type)
+        {
+            if (type.Value == IntPtr.Zero)
+            {
+                throw new ArgumentException(SR.InvalidOperation_HandleIsNotInitialized, nameof(type));
+            }
+            RunClassConstructorCore(Type.GetTypeFromHandle(type));
+        }
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern void RunClassConstructorCore(Type type);
     }
 }

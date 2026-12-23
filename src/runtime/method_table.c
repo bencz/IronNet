@@ -14,6 +14,9 @@ typedef struct iron_method_impl {
     iron_runtime_method_t *body;
 } iron_method_impl_t;
 
+/* Default implementations of one interface method considered when choosing the most specific one. */
+#define IRON_DEFAULT_METHOD_CANDIDATES 32u
+
 enum {
     METHOD_TABLE_NONE = 0,
     METHOD_TABLE_BUILDING,
@@ -285,16 +288,16 @@ static iron_bool build_vtable(iron_runtime_type_t *type)
     return for_each_method_impl(type, apply_class_method_impl, NULL);
 }
 
-static iron_bool interface_map_contains(const iron_runtime_type_t *type, const iron_runtime_type_t *interface_type)
+static const iron_interface_map_entry_t *interface_map_entry(const iron_runtime_type_t *type, const iron_runtime_type_t *interface_type)
 {
     iron_u32 index;
 
     for (index = 0; index < type->interface_map_count; index++) {
         if (type->interface_map[index].interface_type == interface_type) {
-            return IRON_TRUE;
+            return &type->interface_map[index];
         }
     }
-    return IRON_FALSE;
+    return NULL;
 }
 
 /* Adds interface_type and the interfaces it extends, each once, in the order of II.12.2's inheritance/implements tree. */
@@ -305,7 +308,7 @@ static iron_bool add_interface(iron_runtime_type_t *type, iron_allocator_t *allo
     if (!interface_type || depth >= IRON_SIGNATURE_MAX_DEPTH) {
         return interface_type != NULL;
     }
-    if (!interface_map_contains(type, interface_type)) {
+    if (!interface_map_entry(type, interface_type)) {
         if (type->interface_map_count == type->interface_map_capacity) {
             iron_u32 capacity = type->interface_map_capacity ? type->interface_map_capacity * 2 : 4;
             iron_interface_map_entry_t *grown;
@@ -359,57 +362,95 @@ static iron_bool lists_interface(const iron_runtime_type_t *type, const iron_run
     return IRON_FALSE;
 }
 
-/* The method a call of the interface method runs on an instance of type (II.12.2): walking from type to its bases,
- * the first class with a MethodImpl for the method, or that lists the interface and has a public virtual method of its
- * name and signature, gives the slot; the implementation is type's method in that slot, so overrides in derived classes
- * apply (II.10.3.4). Otherwise the most specific default implementation among the interfaces of type. */
+/* The slot of a public virtual method with the name and signature of method: among the methods current itself defines
+ * (inherited_too false), or among every method of its vtable, inherited ones included. */
+static iron_bool find_public_virtual(const iron_runtime_type_t *current, iron_runtime_method_t *method, iron_bool inherited_too, iron_u32 *slot)
+{
+    iron_u32 index;
+
+    if (!inherited_too) {
+        for (index = 0; index < current->method_count; index++) {
+            iron_runtime_method_t *candidate = current->methods[index];
+
+            if (candidate && candidate->has_slot && (candidate->attrs & IRON_METHOD_VIRTUAL) != 0 &&
+                (candidate->attrs & IRON_METHOD_ACCESS_MASK) == IRON_METHOD_PUBLIC && signatures_match(candidate, method)) {
+                *slot = candidate->slot;
+                return IRON_TRUE;
+            }
+        }
+        return IRON_FALSE;
+    }
+    for (index = current->vtable_count; index-- > 0;) {
+        iron_runtime_method_t *candidate = current->vtable[index].implementation;
+
+        if ((candidate->attrs & IRON_METHOD_ACCESS_MASK) == IRON_METHOD_PUBLIC && signatures_match(candidate, method)) {
+            *slot = index;
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* The method a call of the interface method runs on an instance of type (II.12.2). Walking from type to its bases, the
+ * first class with a MethodImpl for the method, or that lists the interface and itself defines a public virtual method
+ * of its name and signature, gives the slot; only when no class of the chain implements it does a class that lists the
+ * interface take an inherited public virtual method. The implementation is type's method in that slot, so overrides in
+ * derived classes apply (II.10.3.4). Otherwise the most specific default implementation among the interfaces of type:
+ * the one whose interface extends the interfaces of all the others, none when no such one exists. */
 static iron_runtime_method_t *resolve_interface_method(iron_runtime_type_t *type, iron_runtime_type_t *interface_type, iron_runtime_method_t *method)
 {
     interface_method_search_t search;
     iron_runtime_type_t *current;
-    iron_runtime_type_t *best_owner;
-    iron_runtime_method_t *best;
+    iron_runtime_method_t *candidates[IRON_DEFAULT_METHOD_CANDIDATES];
+    iron_runtime_type_t *candidate_owners[IRON_DEFAULT_METHOD_CANDIDATES];
+    iron_u32 candidate_count;
     iron_u32 index;
+    iron_u32 pass;
 
     search.method = method;
-    for (current = type; current; current = current->base_type) {
-        iron_u32 slot;
+    for (pass = 0; pass < 2; pass++) {
+        for (current = type; current; current = current->base_type) {
+            iron_u32 slot;
 
-        search.body = NULL;
-        (void)for_each_method_impl(current, find_method_impl_body, &search);
-        if (search.body) {
-            return search.body->has_slot && search.body->slot < type->vtable_count ? type->vtable[search.body->slot].implementation : search.body;
-        }
-        if (!lists_interface(current, interface_type)) {
-            continue;
-        }
-        for (slot = current->vtable_count; slot-- > 0;) {
-            iron_runtime_method_t *candidate = current->vtable[slot].implementation;
-
-            if ((candidate->attrs & IRON_METHOD_ACCESS_MASK) == IRON_METHOD_PUBLIC && signatures_match(candidate, method)) {
+            if (pass == 0) {
+                search.body = NULL;
+                (void)for_each_method_impl(current, find_method_impl_body, &search);
+                if (search.body) {
+                    return search.body->has_slot && search.body->slot < type->vtable_count ? type->vtable[search.body->slot].implementation : search.body;
+                }
+            }
+            if (lists_interface(current, interface_type) && find_public_virtual(current, method, pass == 1, &slot) && slot < type->vtable_count) {
                 return type->vtable[slot].implementation;
             }
         }
     }
 
-    best = (method->attrs & IRON_METHOD_ABSTRACT) == 0 ? method : NULL;
-    best_owner = best ? interface_type : NULL;
-    for (index = 0; index < type->interface_map_count; index++) {
-        iron_runtime_type_t *candidate_owner = type->interface_map[index].interface_type;
-
+    candidate_count = 0;
+    if ((method->attrs & IRON_METHOD_ABSTRACT) == 0) {
+        candidates[candidate_count] = method;
+        candidate_owners[candidate_count++] = interface_type;
+    }
+    for (index = 0; index < type->interface_map_count && candidate_count < IRON_DEFAULT_METHOD_CANDIDATES; index++) {
         search.body = NULL;
-        (void)for_each_method_impl(candidate_owner, find_method_impl_body, &search);
-        if (!search.body || search.body == best) {
-            continue;
-        }
-        if (!best_owner || iron_type_is_assignable_to(candidate_owner, best_owner)) {
-            best = search.body;
-            best_owner = candidate_owner;
-        } else if (!iron_type_is_assignable_to(best_owner, candidate_owner)) {
-            return NULL;
+        (void)for_each_method_impl(type->interface_map[index].interface_type, find_method_impl_body, &search);
+        if (search.body) {
+            candidates[candidate_count] = search.body;
+            candidate_owners[candidate_count++] = type->interface_map[index].interface_type;
         }
     }
-    return best;
+    for (index = 0; index < candidate_count; index++) {
+        iron_u32 other;
+
+        for (other = 0; other < candidate_count; other++) {
+            if (other != index && !iron_type_is_assignable_to(candidate_owners[index], candidate_owners[other])) {
+                break;
+            }
+        }
+        if (other == candidate_count) {
+            return candidates[index];
+        }
+    }
+    return NULL;
 }
 
 static iron_bool build_interface_map(iron_runtime_type_t *type)
@@ -491,6 +532,11 @@ iron_result_t iron_type_load_method_table(iron_runtime_type_t *type)
     return IRON_SUCCESS;
 }
 
+iron_bool iron_type_method_table_built(const iron_runtime_type_t *type)
+{
+    return type && type->method_table_state == METHOD_TABLE_BUILT;
+}
+
 void iron_type_free_method_table(iron_allocator_t *allocator, iron_runtime_type_t *type)
 {
     iron_u32 index;
@@ -550,7 +596,8 @@ iron_runtime_method_t *iron_type_find_implementation(iron_runtime_type_t *type, 
         return iron_method_make_generic(type->module ? type->module->assembly->domain : method->declaring_type->module->assembly->domain,
                                         implementation, method->generic_args, method->generic_arg_count);
     }
-    if ((method->attrs & IRON_METHOD_VIRTUAL) == 0 || (method->attrs & IRON_METHOD_STATIC) != 0) {
+    if ((method->attrs & IRON_METHOD_VIRTUAL) == 0 ||
+        ((method->attrs & IRON_METHOD_STATIC) != 0 && method->declaring_type->kind != IRON_KIND_INTERFACE)) {
         return method;
     }
     if (!IRON_RESULT_OK(iron_type_load_method_table(type))) {
@@ -574,21 +621,36 @@ iron_runtime_method_t *iron_type_find_implementation(iron_runtime_type_t *type, 
     }
 
     if (declaring->kind == IRON_KIND_INTERFACE) {
-        const iron_interface_map_entry_t *variant = NULL;
+        const iron_interface_map_entry_t *entry;
 
-        for (index = 0; index < type->interface_map_count; index++) {
-            const iron_interface_map_entry_t *entry = &type->interface_map[index];
+        /* II.12.2 invocation: from the exact type to its bases, a class that lists the interface itself, or else one that
+         * lists a variance-compatible instance of it, gives the implementation; so a variant match in a derived class
+         * comes before an exact one in a base class. Interfaces reached only through other interfaces come last. */
+        for (current = type; current; current = current->base_type) {
+            entry = NULL;
+            if (lists_interface(current, declaring)) {
+                entry = interface_map_entry(type, declaring);
+            }
+            for (index = 0; !entry && index < current->interface_count; index++) {
+                iron_runtime_type_t *listed = current->interfaces[index];
 
-            if (entry->interface_type == declaring) {
+                if (listed != declaring && declaring->generic_definition && listed->generic_definition == declaring->generic_definition &&
+                    iron_type_is_assignable_to(listed, declaring)) {
+                    entry = interface_map_entry(type, listed);
+                }
+            }
+            if (entry) {
                 return method->slot < entry->implementation_count ? entry->implementations[method->slot] : NULL;
             }
-            /* II.12.2, invocation step 2: no exact match, the first interface that converts by variance. */
-            if (!variant && declaring->generic_definition && entry->interface_type->generic_definition == declaring->generic_definition &&
-                iron_type_is_assignable_to(entry->interface_type, declaring)) {
-                variant = entry;
+        }
+        entry = interface_map_entry(type, declaring);
+        for (index = 0; !entry && declaring->generic_definition && index < type->interface_map_count; index++) {
+            if (type->interface_map[index].interface_type->generic_definition == declaring->generic_definition &&
+                iron_type_is_assignable_to(type->interface_map[index].interface_type, declaring)) {
+                entry = &type->interface_map[index];
             }
         }
-        return variant && method->slot < variant->implementation_count ? variant->implementations[method->slot] : NULL;
+        return entry && method->slot < entry->implementation_count ? entry->implementations[method->slot] : NULL;
     }
 
     for (current = type; current && current != declaring; current = current->base_type) {
@@ -597,38 +659,4 @@ iron_runtime_method_t *iron_type_find_implementation(iron_runtime_type_t *type, 
         return NULL;
     }
     return type->vtable[method->slot].implementation;
-}
-
-typedef struct method_impl_lookup {
-    const iron_runtime_method_t *contract;
-    iron_runtime_method_t *body;
-} method_impl_lookup_t;
-
-static iron_bool match_contract(iron_runtime_type_t *type, const iron_method_impl_t *impl, void *context)
-{
-    method_impl_lookup_t *lookup = (method_impl_lookup_t *)context;
-    const iron_runtime_method_t *contract = lookup->contract;
-
-    (void)type;
-    if (impl->declaration == contract || (contract->is_generic_instance && impl->declaration == contract->generic_definition)) {
-        lookup->body = impl->body;
-        return IRON_FALSE;
-    }
-    return IRON_TRUE;
-}
-
-iron_runtime_method_t *iron_type_find_method_implementation(iron_runtime_type_t *type, const iron_runtime_method_t *contract)
-{
-    method_impl_lookup_t lookup;
-
-    if (!type || !type->module || !type->module->assembly || !contract || !contract->declaring_type) {
-        return NULL;
-    }
-    lookup.contract = contract;
-    lookup.body = NULL;
-    (void)for_each_method_impl(type, match_contract, &lookup);
-    if (lookup.body && contract->is_generic_instance && lookup.body->is_generic_definition) {
-        return iron_method_make_generic(type->module->assembly->domain, lookup.body, contract->generic_args, contract->generic_arg_count);
-    }
-    return lookup.body;
 }

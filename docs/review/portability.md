@@ -11,9 +11,7 @@ Reviewed at commit 435832d (branch v2). Host: Fedora 45 x86-64, GCC 16.2.1, Clan
   the first bytes of a union, so `ref byte/bool/char/short` and small enums read the wrong byte on BE.
 - Native-int arithmetic is wrong on every platform (`nint` 6*7 gives 0), and `newarr` with a native-int length reads the
   wrong half on 64-bit BE.
-- Float-to-int conversions are C undefined behaviour, vary by CPU, and differ from real .NET on 7 of 8 probes.
-  `Interlocked` wraparound is signed-overflow UB.
-- FieldRVA statics read through `ldsflda` are zero-filled and undersized (ASan heap overflow).
+- `Interlocked` wraparound is signed-overflow UB.
 - What I ran at `435832d`: the unit tests and 61/61 examples pass on x64 (GCC -O0, -O2, -O3 -flto), i686 (`-m32`), mingw
   i686 and x86_64 under wine, and UBSan (also with `--gc-threshold 1`). UBSan is clean on the existing tests; every UB
   finding below needed a new probe.
@@ -75,42 +73,20 @@ Reviewed at commit 435832d (branch v2). Host: Fedora 45 x86-64, GCC 16.2.1, Clan
 - Fix: one canonical native-int representation (`intptr_t` under its own tag), one `binary_numeric_op` implementing the
   ECMA-335 III.1.5 tables, and `stack_value_to_i64/u64` used everywhere instead of direct member reads.
 
-### [HIGH] Float-to-integer conversions are C undefined behaviour and CPU-dependent
-- Category: undefined-behavior. CONFIRMED by UBSan and by a differential run.
-- `exec.c:5144-5271` (`conv.i1..u8`, `conv.i`, `conv.u`) cast `double`/`float` directly, e.g.
-  `(iron_i32)val1.value.f64`. Out of range and NaN are UB (C99 6.3.1.4).
-- UBSan reports at `exec.c:5159`, `5167`, `5169`, `5177`, `5187`, `5207`, `5217`.
+### [LOW] Checked float-to-integer conversions use `long double`
+- Category: portability/performance. By code reading.
+- Unchecked conversions saturate as .NET does (NaN gives 0) through the helpers of `src/runtime/ir/ir_arith.h`, which
+  both engines use (`examples/ConversionSaturationTest.cs`).
+- The old interpreter's `checked_convert_integer` (`exec.c`) still uses `long double`, `truncl` and `ldexpl`. On
+  aarch64/s390x/ppc64 that is software quad or double-double arithmetic; plain `double` comparisons against 2^N are
+  sufficient.
 
-| Expression | IronNet x64 | .NET 10 x64 |
-|---|---|---|
-| `(int)1e20` | -2147483648 | 2147483647 |
-| `(long)1e20` | long.MinValue | long.MaxValue |
-| `(uint)1e20` | 0 | 4294967295 |
-| `(ulong)-1.0` | 18446744073709551615 | 0 |
-| `(int)NaN` | -2147483648 | 0 |
-| `(int)3e10f` | -2147483648 | 2147483647 |
-| `(short)3e10f` | 0 | -1 |
-
-- Results will also differ between x86 and ARM64/PPC, which saturate in hardware.
-- Fix: explicit saturating helpers (NaN gives 0, as .NET 9+ does on every architecture), shared by `conv.*` and
-  `conv.ovf.*`.
-- `checked_convert_integer` (`exec.c:761-783`) uses `long double`, `truncl` and `ldexpl`. On aarch64/s390x/ppc64 that is
-  software quad or double-double arithmetic; plain `double` comparisons against 2^N are sufficient.
-
-### [HIGH] FieldRVA statics are zero-filled and undersized when accessed with ldsflda/ldsfld
-- Category: portability (FieldRVA) / correctness. CONFIRMED.
-- `fields.c` (`load_field_rva_data`) records `rva_data`; only `RuntimeHelpers.InitializeArray` consumes it.
-  `compute_static_field_layout` (`statics.c`) allocates zeroed storage, and `exec.c:5713-5722` returns that
-  address.
-- Scenario: `byte* p = stackalloc byte[] {1,...,12}` (Roslyn emits `ldsflda` + `cpblk`) sums to 0 instead of 78. ASan
-  reports a heap-buffer-overflow READ of 12 bytes from an 8-byte static (`exec.c:3676`). The storage is `sizeof(void*)`,
-  so the overrun is larger on 32-bit.
-- Same path: `ReadOnlySpan<byte>` literals and `"..."u8`.
-- Fix: size the static from `ClassLayout.ClassSize` and copy the RVA bytes when the static is laid out. A raw copy is
-  correct on BE too: Roslyn uses direct RVA access only for byte data, and multi-byte data goes through
-  `InitializeArray`/`CreateSpan`, which must swap.
-- The FieldRVA lookup is a lookup per field (`fields.c`, `load_field_rva_data`, through `iron_metadata_key_rows`); index
-  it once.
+### [LOW] FieldRVA statics keep the file's byte order
+- Category: portability. By code reading.
+- A field with an RVA lives in the image (`statics.c`, `iron_field_get_address`; `examples/RvaStaticTest.cs`), so
+  `ldsflda` and `cpblk` read the bytes of the file. Roslyn reads RVA data directly only as bytes; multi-byte data goes
+  through `RuntimeHelpers.InitializeArray`, which converts per element. An `ldsfld` of a multi-byte RVA field reads it
+  in the host's order, wrong on a big-endian CPU (type-system.md, RVA statics).
 
 ### [MEDIUM] Signed-overflow UB in Interlocked internal calls and in the disassembler
 - Category: undefined-behavior. CONFIRMED by UBSan for `threading.c`; by reading for the rest.
@@ -189,7 +165,7 @@ Verdicts: OK = safe on BE and strict alignment. BE = wrong on big-endian. W = wo
 | `exec.c:3290`, `3379-3393`, `4829-5038` and all token reads | IL operands via `iron_read_*_le` | OK for endian (truncated operands not all bounds-checked) |
 | `disasm/disasm.c:104-187` | Manual byte assembly | Endian OK; signed-shift UB |
 | `corlib/runtime_helpers.c:37-217` | `InitializeArray`: per-element LE to host, recursing into struct fields | OK. Perf: per-element call even on LE; add a `memcpy` fast path for LE or 1-byte elements |
-| `fields.c` (`load_field_rva_data`), `exec.c` | FieldRVA data via `ldsflda` | Broken on all platforms (finding above) |
+| `fields.c` (`load_field_rva_data`), `statics.c` | FieldRVA data via `ldsflda` | Aliases the image; multi-byte `ldsfld` keeps file order (finding above) |
 | Custom-attribute blobs | Not decoded anywhere; only the table is scanned (`enum.c:258-280`) | Nothing to audit yet; future decoders must use `iron_read_*_le` |
 | `BitConverter` | Not in corlib | When added, `IsLittleEndian` must come from the runtime |
 | corlib C# | Pointer reinterpretations between same-size types (`Math.cs`, `Double.cs`, `Single.cs`, `Interlocked.cs`), byte-order neutral | OK |
@@ -249,7 +225,7 @@ UB found by new probes or by reading:
 | Float to int out of range / NaN | `exec.c:5144-5271` | CONFIRMED (UBSan) |
 | Signed overflow | `threading.c:46`, `60`, `74`, `88`, `213`, `227` | CONFIRMED (UBSan) |
 | Shift into sign bit | `disasm.c:104`, `126`, `159`, `187` | CONFIRMED by reading |
-| Heap overflow | `exec.c:974` (eval stack); `exec.c:3676` (RVA static) | CONFIRMED (ASan) |
+| Heap overflow | `exec.c:974` (eval stack) | CONFIRMED (ASan) |
 | Misaligned access | `marshal.c:238` | By reading; not triggered on x86 |
 | Type punning | The value union is read against its tag at the sites in section 3 | Defined in C99, but endian-dependent |
 
@@ -312,8 +288,8 @@ Fuzzing:
 1. Replace the eval-stack asserts with real checks and enforce a call-depth limit. Rename the `IRON_DEBUG` configuration
    macro.
 2. Add the six probes as examples. Start CI with Linux GCC/Clang, sanitizers, `-m32` and mingw.
-3. Fix value-model correctness on LE first: canonical native int and a single numeric-op helper, saturating float
-   conversions, unsigned arithmetic in Interlocked, FieldRVA statics.
+3. Fix value-model correctness on LE first: canonical native int and a single numeric-op helper, unsigned arithmetic
+   in Interlocked.
 4. Add the zig (or sysroot) BE toolchain and an s390x job. Then fix slot byrefs properly with true-size frame storage
    for locals and arguments, plus the remaining `.i32`/`.ptr` reads from section 3.
 5. Set managed thread stack sizes.

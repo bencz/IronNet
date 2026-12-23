@@ -4,6 +4,37 @@ True False True True
 Int32[*] System.Int32[*] Int32[][*]
 IndexOutOfRangeException: Index was outside the bounds of the array.
 IndexOutOfRangeException: Index was outside the bounds of the array.
+TypeLoadException: Could not create a ByRef of a ByRef. Type: 'System.Int32&'. Assembly: '<corlib>'.
+TypeLoadException: Could not create a pointer to a ByRef. Type: 'System.Int32&'. Assembly: '<corlib>'.
+TypeLoadException: Could not create array type 'System.Int32&' from assembly '<corlib>' because the element type is ByRef.
+TypeLoadException: Could not create array type 'System.Int32&' from assembly '<corlib>' because the element type is ByRef.
+TypeLoadException: Could not create array type 'System.Void[]' from assembly '<corlib>' because the element type is System.Void.
+TypeLoadException: Could not create array type 'System.Void[,]' from assembly '<corlib>' because the element type is System.Void.
+System.Void* | System.Void* | Void*
+System.Void& | System.Void& | Void&
+TypeLoadException: 'System.Int32[,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,]' from assembly '<corlib>' has too many dimensions.
+38
+NotSupportedException: Arrays of System.Void are not supported.
+NotSupportedException: Type is not supported.
+NotSupportedException: Cannot create arrays of open type.
+NotSupportedException: Arrays of System.Void are not supported.
+ArgumentOutOfRangeException: length ('-1') must be a non-negative value. (Parameter 'length')
+Actual value was -1.
+ArgumentOutOfRangeException: length2 ('-1') must be a non-negative value. (Parameter 'length2')
+Actual value was -1.
+ArgumentOutOfRangeException: Non-negative number required. (Parameter 'lengths[1]')
+ArgumentException: Must provide at least one rank.
+ArgumentException: Number of lengths and lowerBounds must match.
+6
+2
+System.Collections.Generic.List`1[T][] | System.Collections.Generic.List`1[] | List`1[]
+System.Collections.Generic.List`1[T]* | System.Collections.Generic.List`1* | List`1*
+System.Collections.Generic.List`1[T]& | System.Collections.Generic.List`1& | List`1&
+System.Collections.Generic.Dictionary`2[TKey,TValue][,] | System.Collections.Generic.Dictionary`2[,] | Dictionary`2[,]
+System.Int32** | System.Int32** | Int32**
+System.Int32*[] | System.Int32*[] | Int32*[]
+System.Int32*& | System.Int32*& | Int32*&
+T[] | null | T[]
 System.Collections.Generic.Dictionary`2[System.String,System.Int32]
 True
 Int32,String:4,x

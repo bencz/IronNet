@@ -93,6 +93,15 @@ iron_result_t iron_domain_create(iron_domain_t **out_domain,
 
     memset(domain, 0, sizeof(iron_domain_t));
     domain->allocator = alloc;
+    if (!IRON_RESULT_OK(iron_mutex_init(&domain->type_init_lock))) {
+        iron_free(alloc, domain, sizeof(iron_domain_t));
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to create the type initializer lock");
+    }
+    if (!IRON_RESULT_OK(iron_cond_init(&domain->type_init_done))) {
+        iron_mutex_destroy(&domain->type_init_lock);
+        iron_free(alloc, domain, sizeof(iron_domain_t));
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to create the type initializer condition");
+    }
     
     /* Initialize interner FIRST before using it */
     iron_interner_init(&domain->interner, alloc);
@@ -108,6 +117,8 @@ iron_result_t iron_domain_create(iron_domain_t **out_domain,
         if (config->assembly_path_count > 0) {
             domain->assembly_paths = (const char **)iron_alloc(alloc, config->assembly_path_count * sizeof(const char *));
             if (!domain->assembly_paths) {
+                iron_cond_destroy(&domain->type_init_done);
+                iron_mutex_destroy(&domain->type_init_lock);
                 iron_interner_destroy(&domain->interner);
                 iron_free(alloc, domain, sizeof(iron_domain_t));
                 return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to copy assembly search paths");
@@ -161,16 +172,7 @@ void iron_domain_destroy(iron_domain_t *domain)
         }
 
         memcpy(&method, value, sizeof(method));
-        iron_token_cache_release(&method->token_cache);
-        if (method->params) {
-            iron_params_free(domain->allocator, method->params, method->param_count);
-        }
-        if (method->locals) {
-            iron_free(domain->allocator, method->locals, (iron_size)method->local_count * sizeof(iron_runtime_type_t *));
-        }
-        if (method->generic_args) {
-            iron_free(domain->allocator, method->generic_args, (iron_size)method->generic_arg_count * sizeof(iron_runtime_type_t *));
-        }
+        iron_method_release(domain, method, IRON_FALSE);
         iron_free(domain->allocator, method, sizeof(iron_runtime_method_t));
     }
 
@@ -190,12 +192,18 @@ void iron_domain_destroy(iron_domain_t *domain)
         iron_free(domain->allocator, (void *)domain->assembly_paths, domain->assembly_path_count * sizeof(const char *));
     }
 
+    if (domain->thread_static_types) {
+        iron_free(domain->allocator, domain->thread_static_types, domain->thread_static_type_capacity * sizeof(iron_runtime_type_t *));
+    }
+
     /* Free caches */
     iron_hashmap_destroy(&domain->type_cache);
     iron_hashmap_destroy(&domain->type_descriptors);
     iron_hashmap_destroy(&domain->generic_method_cache);
     iron_interner_destroy(&domain->interner);
-    
+    iron_cond_destroy(&domain->type_init_done);
+    iron_mutex_destroy(&domain->type_init_lock);
+
     iron_free(domain->allocator, domain, sizeof(iron_domain_t));
 }
 
@@ -339,51 +347,30 @@ iron_runtime_type_t *iron_domain_find_type(iron_domain_t *domain,
                                             const char *full_name)
 {
     iron_runtime_type_t *type = NULL;
+    const char *name;
+    iron_size namespace_length;
     iron_u32 i;
-    const char *dot_pos;
-    const char *namespace_ = NULL;
-    const char *name = full_name;
-    char namespace_buf[512];
-    
+
     if (!domain || !full_name) return NULL;
-    
-    /* Check cache first */
+
     if (iron_hashmap_get(&domain->type_cache, &full_name, &type)) {
         return type;
     }
-    
-    /* Parse namespace and name from full_name (e.g., "System.Console") */
-    dot_pos = full_name;
-    while (*dot_pos) {
-        if (*dot_pos == '.') {
-            name = dot_pos + 1;
-        }
-        dot_pos++;
-    }
-    
-    if (name != full_name) {
-        iron_size ns_len = (iron_size)(name - full_name - 1);
-        if (ns_len < sizeof(namespace_buf)) {
-            memcpy(namespace_buf, full_name, ns_len);
-            namespace_buf[ns_len] = '\0';
-            namespace_ = namespace_buf;
-        }
-    }
-    
-    /* Search in all assemblies */
-    for (i = 0; i < domain->assembly_count; i++) {
-        iron_assembly_t *assembly = domain->assemblies[i];
-        if (!assembly) continue;
 
-        type = iron_assembly_find_type(assembly, namespace_, name);
+    /* "System.Console": the namespace ends at the last dot. */
+    name = strrchr(full_name, '.');
+    namespace_length = name ? (iron_size)(name - full_name) : 0;
+    name = name ? name + 1 : full_name;
+    for (i = 0; i < domain->assembly_count; i++) {
+        type = iron_assembly_find_type_counted(domain->assemblies[i], full_name, namespace_length, name);
         if (type) {
-            /* Cache the result */
             const char *interned_name = iron_intern_cstr(&domain->interner, full_name);
+
             iron_hashmap_set(&domain->type_cache, &interned_name, &type);
             return type;
         }
     }
-    
+
     return NULL;
 }
 

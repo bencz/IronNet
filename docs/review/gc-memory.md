@@ -18,7 +18,8 @@ interpreter lock. It does not scale to large heaps and is not memory-safe today.
 - **Marking cost**: the trigger adapts (the next collection waits until the heap is twice what survived, at least the
   configured threshold), a marked reference is validated with one lookup in the `live_objects` hash map, and objects
   and arrays that hold no references are not scanned. Every pointer, byref and typed-reference root and every pending
-  copy source still walks the whole object list, and marking recurses on the C stack.
+  copy source still walks the whole object list. Marking is iterative and scans objects through per-type GC
+  descriptors; finalizers come from the `Object.Finalize` vtable slot ([design/gc.md](../design/gc.md), step 1).
 - **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with a 48-byte
   header.
 - **Finalizers run inline inside the collector** on the allocating thread, in the middle of an instruction and under
@@ -42,12 +43,10 @@ current collector safe enough to keep developing against in the meantime.
   collection costs O(such roots × objects).
 - What is in place: `iron_gc_collect` sets `next_collection_heap` to twice the heap left after the collection, at
   least `config.threshold` (threshold 0, `--gc-stress`, still collects before every allocation); `gc_find_object_header`
-  validates a reference with one lookup in the `live_objects` hash map; `gc_type_has_references` (cached in
-  `iron_runtime_type_t.gc_reference_state`) lets `iron_gc_mark` skip objects and arrays that hold no references.
+  validates a reference with one lookup in the `live_objects` hash map; objects are scanned through their type's GC
+  descriptor (the offsets of its reference slots), and objects and arrays that hold no references are not scanned.
   `examples/LargeLiveHeapTest.cs` allocates in a loop above a 1 MB live array.
-- Value-type fields and elements that may hold references are still walked field by field through the type's field
-  metadata (`gc_mark_value_fields`).
-- Fix: O(1) interior-pointer lookup (section 4.2) and a precomputed reference bitmap per type (section 4.1).
+- Fix: O(1) interior-pointer lookup (section 4.2; design/gc.md section 4.4).
 
 ### [high] H2. Finalizers run inline inside the collector on the allocating thread
 - Category: correctness/design. `gc.c:900-941`, `966-974`. CONFIRMED.
@@ -56,15 +55,6 @@ current collector safe enough to keep developing against in the meantime.
   recursive, so a finalizer can mutate a collection mid-update); a finalizer exception is logged and swallowed (.NET
   terminates); a blocking finalizer stalls the collection with `collection_in_progress` set.
 - Fix: finalization queue plus a dedicated finalizer thread (section 4.8).
-
-### [high] H3. Inherited finalizers are ignored
-- Category: correctness. `gc.c:880-898`. CONFIRMED.
-- `gc_find_finalizer` searches only the exact type's own methods. `class A { ~A(){} } class B : A {}`: `B` instances are
-  never finalized. Probe output shows `~A on C` and `~A on A` but no `~A on B`.
-- It also does a `strcmp` scan over the type's method table for every dead object in every collection, and treats any
-  non-static parameterless method named `Finalize` as a finalizer.
-- Fix: resolve the `Object.Finalize` vtable slot once at type load; cache a `has_finalizer` flag and method pointer on
-  the type; register finalizable objects at allocation.
 
 ### [medium] H4. The execution lock is not a safepoint protocol
 - Category: concurrency. `exec_method.c` (`iron_exec_method`), `exec.c` (`iron_exec_yield_execution`). By reading.
@@ -90,13 +80,6 @@ current collector safe enough to keep developing against in the meantime.
 | 1,000 | > 60 s (timeout) |
 
 - Fix: unregister the context when the thread stops; add a thread pool (section 4.9).
-
-### [high] H6. Recursive marking overflows the C stack
-- Category: memory-safety. `gc.c:604-661` (`iron_gc_mark`) with `gc_mark_value_fields` at `530-563`. CONFIRMED.
-- A 30,000-node singly linked list followed by `GC.Collect()` segfaults with a 1 MB stack (`ulimit -s 1024`, `-O3`). A
-  100,000-node list survives the 8 MB default, so the limit there is higher; small-stack platforms (musl threads, macOS
-  secondary threads) are the exposed ones.
-- Fix: explicit mark stack with overflow recovery (section 4.4).
 
 ### [high] H8. Every value type on the eval stack or in a local is a separate GC object
 - Category: design/performance. `exec.c:2653-2731`, `2217-2232`; `iron_stack_value_t` at `types.h:537`. CONFIRMED.
@@ -198,8 +181,9 @@ current collector safe enough to keep developing against in the meantime.
   `SuppressFinalize`, `ReRegisterForFinalize`, `KeepAlive`, `GetGeneration(object)`, `MaxGeneration`.
 - **Handles and weak references**: `GCHandle`/`GCHandleType` (including pinned and `AddrOfPinnedObject`),
   `WeakReference`, `WeakReference<T>`, `ConditionalWeakTable<,>` (needs dependent handles).
-- **Finalization**: finalizer thread, inherited finalizers (H3), `CriticalFinalizerObject`/`SafeHandle` ordering.
-- **Statics**: `[ThreadStatic]` and `ThreadLocal<T>` (no thread-static storage and no roots for it).
+- **Finalization**: finalizer thread, `CriticalFinalizerObject`/`SafeHandle` ordering.
+- **Statics**: `ThreadLocal<T>`. The blocks of `[ThreadStatic]` fields are marked as roots of their thread
+  (`gc_mark_thread_statics`).
 - **Strings**: literal interning, `String.Intern`, `String.IsInterned`.
 - **Runtime**: a host option for the heap size, memory statistics that include native overhead.
 
@@ -353,17 +337,50 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 
 ## 5. Suggested order of work
 
-1. **Safety patches in the current collector**: resolve finalizers through the base chain and cache them (H3).
-2. **Stop the quadratic behaviour**: O(1) interior-pointer lookup (C2), explicit mark stack (H6), finish provisional
-   layouts once (M3).
+1. **Safety patches in the current collector**: done (finalizers from the method table, H3).
+2. **Stop the quadratic behaviour**: O(1) interior-pointer lookup (C2), explicit mark stack (H6, done), finish
+   provisional layouts once (M3).
 3. **New heap**: two-word header, size-class blocks with side mark bitmaps, thread-local free lists, large-object space,
    lazy sweep, pacing, managed OOM (4.1, 4.2, 4.5; H9, M5).
 4. **Frames and roots**: segmented per-thread stack with inline value types and reference maps, handle scopes for
    internal calls, statics arena, real `RuntimeType` objects, handle table plus
    `GCHandle`/`WeakReference`/`ConditionalWeakTable` (4.3; H8, H10, H11).
-5. **Finalizer thread and weak semantics** (4.8), string interning (M4), thread statics.
+5. **Finalizer thread and weak semantics** (4.8), string interning (M4).
 6. **Safepoint protocol** replacing the batch hand-over of the execution lock (4.7), then the thread pool and async fast
    paths (4.9).
 7. **Generational sticky-mark collection** with the card-marking barrier (4.6); parallel marking; optional nursery.
 8. **`memory.c` cleanup** (4.10) alongside steps 2 and 3, since the hash map and allocators sit under type loading and
    the interner.
+
+The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (planned, under review).
+
+## 6. Measured costs
+
+Benchmarks of `benchmarks/` on a Release build (`-DIRON_BUILD_BENCHMARKS=ON`, GCC 16, x86-64 Linux), tree of
+2026-12-23. Instruction counts from `valgrind --tool=callgrind` (exact); wall times are the best of six runs on a
+machine shared with other builds (load average 43 to 52 on 16 cores) and are only indicative.
+
+| Benchmark | Instructions | Allocation path | Collections | Collection count | Wall time |
+| --- | --- | --- | --- | --- | --- |
+| `Allocation` | 3,040 M | 261 M (8.6%) | 620 M (20.4%) | 73 | 0.57 s |
+| `Collections` | 7,970 M | 315 M (4.0%) | 1,186 M (14.9%) | 57 | 1.79 s |
+| `Structs` | 6,949 M | 1,402 M (20.2%) | 1,712 M (24.6%) | 352 | 1.92 s |
+| `Strings` | 2,506 M | 10 M (0.4%) | 44 M (1.7%) | 4 | 0.59 s |
+
+- "Allocation path": `gc_alloc_object` without the collections it starts, about 430 instructions per object.
+- "Collections": `iron_gc_collect`, about 900 instructions per dead object. In a Debug build of `Allocation`, 60% of it
+  is `gc_run_finalizers` (H3: a name comparison over every method of every dead object's type), 38% `gc_sweep` (`free`,
+  a `live_objects` removal and a monitor check per dead object), about 2% marking and roots.
+
+After migration step 1 of design/gc.md (descriptors, explicit mark stack, finalizers from the method table), measured
+the same way against a build of the same tree without it:
+
+| Benchmark | Instructions before | after | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Allocation` | 3,017 M | 2,685 M (-11%) | 597 M | 247 M (-59%) | 261 M | 275 M (+5%) |
+| `Collections` | 7,919 M | 7,163 M (-10%) | 1,122 M | 309 M (-72%) | 315 M | 348 M (+11%) |
+| `Structs` | 6,878 M | 6,797 M (-1%) | 1,640 M | 1,416 M (-14%) | 1,402 M | 1,535 M (+9%) |
+
+The finalizer lookup by name is gone from collections; what remains is mostly the sweep (`free`, the `live_objects`
+removal and the monitor check per dead object), which the new heap replaces. The allocation path gained the check
+that the type is prepared (its descriptor and finalizer known).

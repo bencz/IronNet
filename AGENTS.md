@@ -165,6 +165,8 @@ by its C ABI). What has actually been built and run is listed in [docs/testing.m
   is never used as the expectation. A change to object layout, metadata reading or anything byte-order sensitive is
   also built for a 32-bit target and checked for big-endian (run under emulation when a big-endian toolchain is
   available, otherwise stated as not verified).
+- A test lands together with the change that makes it pass; a failing test is never left in the shared tree (keep it
+  in the scratch directory until its fix is ready), so the tree stays green and can be committed at any time.
 
 ## Review
 

@@ -157,43 +157,7 @@ static iron_u32 collect_enum_fields(iron_runtime_type_t *enum_type, iron_runtime
 
 static iron_bool enum_has_flags_attribute(iron_runtime_type_t *enum_type)
 {
-    iron_assembly_t *assembly;
-    iron_u32 attribute_count;
-    iron_u32 attribute_index;
-    iron_u32 parent_key;
-
-    if (!enum_type || !enum_type->module || !enum_type->module->assembly) {
-        return IRON_FALSE;
-    }
-
-    assembly = enum_type->module->assembly;
-    if (!iron_metadata_encode_coded(&assembly->metadata, IRON_CODED_HAS_CUSTOM_ATTRIBUTE, enum_type->token, &parent_key)) {
-        return IRON_FALSE;
-    }
-    iron_metadata_key_rows(&assembly->metadata, IRON_TABLE_CUSTOM_ATTRIBUTE, parent_key, &attribute_index, &attribute_count);
-    for (; attribute_index < attribute_count; attribute_index++) {
-        iron_custom_attribute_row_t row;
-        iron_token_t parent_token;
-        iron_token_t constructor_token;
-        iron_runtime_method_t *constructor;
-
-        if (!IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, IRON_MAKE_TOKEN(IRON_TABLE_CUSTOM_ATTRIBUTE, attribute_index), &row))) {
-            continue;
-        }
-
-        parent_token = iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_HAS_CUSTOM_ATTRIBUTE, row.parent);
-        if (parent_token != enum_type->token) {
-            continue;
-        }
-
-        constructor_token = iron_metadata_decode_coded(&assembly->metadata, IRON_CODED_CUSTOM_ATTRIBUTE_TYPE, row.type);
-        constructor = iron_method_resolve_token(enum_type->module, constructor_token);
-        if (constructor && iron_type_is_well_known(constructor->declaring_type, IRON_WELL_KNOWN_FLAGS_ATTRIBUTE)) {
-            return IRON_TRUE;
-        }
-    }
-
-    return IRON_FALSE;
+    return enum_type && enum_type->module && iron_has_well_known_attribute(enum_type->module, enum_type->token, IRON_WELL_KNOWN_FLAGS_ATTRIBUTE);
 }
 
 static iron_runtime_type_t *enum_type_argument(iron_stack_value_t *argument)

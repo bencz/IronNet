@@ -10,6 +10,10 @@ namespace System
         // The runtime reads this field when it converts between pointers and native integers.
         private readonly void* _value;
 
+        // The value as a signed integer: a pointer converts to long unsigned (conv.u8), so it goes through nint
+        // (conv.i, then conv.i8), which keeps the sign on 32-bit targets.
+        private long Signed => (nint)_value;
+
         public static readonly IntPtr Zero;
 
         public IntPtr(int value)
@@ -45,8 +49,8 @@ namespace System
 
         public override int GetHashCode()
         {
-            long value = (long)_value;
-            return unchecked((int)value) ^ (int)(value >> 32);
+            long value = Signed;
+            return sizeof(void*) == 4 ? (int)value : value.GetHashCode();
         }
 
         public int CompareTo(object value)
@@ -65,8 +69,8 @@ namespace System
 
         public int CompareTo(IntPtr value)
         {
-            long left = (long)_value;
-            long right = (long)value._value;
+            long left = Signed;
+            long right = value.Signed;
             if (left < right)
             {
                 return -1;
@@ -80,12 +84,12 @@ namespace System
 
         public int ToInt32()
         {
-            return checked((int)(long)_value);
+            return checked((int)Signed);
         }
 
         public long ToInt64()
         {
-            return (long)_value;
+            return Signed;
         }
 
         public void* ToPointer()
@@ -115,12 +119,12 @@ namespace System
 
         public static explicit operator int(IntPtr value)
         {
-            return checked((int)(long)value._value);
+            return checked((int)value.Signed);
         }
 
         public static explicit operator long(IntPtr value)
         {
-            return (long)value._value;
+            return value.Signed;
         }
 
         public static bool operator ==(IntPtr value1, IntPtr value2)
@@ -155,22 +159,23 @@ namespace System
 
         public override string ToString()
         {
-            return ((long)_value).ToString();
+            return ToString(null, null);
         }
 
         public string ToString(string format)
         {
-            return ((long)_value).ToString(format);
+            return ToString(format, null);
         }
 
         public string ToString(IFormatProvider provider)
         {
-            return ((long)_value).ToString(provider);
+            return ToString(null, provider);
         }
 
+        // Formatted as the native-size integer, so that "X" gives 8 digits on a 32-bit target, as .NET's nint_t.
         public string ToString(string format, IFormatProvider provider)
         {
-            return sizeof(void*) == 4 ? ((int)(long)_value).ToString(format, provider) : ((long)_value).ToString(format, provider);
+            return sizeof(void*) == 4 ? ((int)Signed).ToString(format, provider) : Signed.ToString(format, provider);
         }
     }
 }

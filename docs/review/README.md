@@ -42,17 +42,14 @@ Most severe findings, grouped by the defect they share (CONFIRMED unless marked 
 
 | Defect | Effect | Reports |
 | --- | --- | --- |
-| Managed calls recurse on the C stack and keep their arguments on a 16,384-slot evaluation stack | Recursion ends with `Stack overflow.` after a few thousand frames (Release: a one-argument method between 3,000 and 3,600, a six-argument one between 2,300 and 2,400); no `tail.` | interpreter-semantics, perf-interpreter |
-| Virtual and interface dispatch by name and signature, no method tables | Slow first call per (type, method); no accessibility or default interface method rules | type-system, interpreter-semantics, perf-interpreter |
-| Type identity keyed by display names | Distinct types alias (partially loaded nested types, generic parameter names) | type-system |
-| Generic constraints validated before the instantiation cache lookup | CRTP constraints (`where T : Base<T>`) overflow the native stack | type-system |
-| GC: byref and pointer roots resolved by walking the object list, recursive mark, finalizers inline in the collector | Collection cost grows with byref roots times heap size; stack overflow at 30k-node lists; finalizers run inside the collection | gc-memory |
+| Managed calls recurse on the C stack and keep their arguments on a 16,384-slot evaluation stack (except between the methods IronIR runs) | Recursion ends with `Stack overflow.` after a few thousand frames (Release: a one-argument method between 3,000 and 3,600, a six-argument one between 2,300 and 2,400); no `tail.` | interpreter-semantics, perf-interpreter |
+| `callvirt` resolves through the loader's method tables but pays a per-(type, method) cache lookup on every call | A lookup per virtual call instead of a slot load | interpreter-semantics, perf-interpreter |
+| GC: byref and pointer roots resolved by walking the object list, finalizers inline in the collector | Collection cost grows with byref roots times heap size; finalizers run inside the collection | gc-memory |
 | One global execution lock, handed over every 4,096 instructions | No parallelism; threads run one at a time | threading-platform, gc-memory, interpreter-semantics |
 | No thread pool: one OS thread per `await`, `Task.Run`, `Delay`, `CancelAfter` | Async programs hang or die after a few hundred suspensions | managed-corlib, threading-platform, gc-memory |
-| Static constructors run only on static field access | Missing initialization (no run on static method calls or `newobj`) | type-system, interpreter-semantics, threading-platform |
 | MemberRef signatures matched by simple type names | The wrong overload is called when two parameter types share a simple name | type-system, pe-metadata |
 | No assembly binding (`AssemblyRef`, `ExportedType` never read) | No program with a dependency runs | type-system, pe-metadata |
 | No method preparation: IL decoded and dispatched per instruction | Hundreds of native instructions per IL op | perf-interpreter, type-system |
 | Value types are separate GC objects on the evaluation stack | 7 allocations per struct copy chain; async state machines pay it | perf-interpreter, gc-memory |
-| Native-int arithmetic, float-to-int UB | Wrong values on every platform | portability, interpreter-semantics |
+| Native-int arithmetic | Wrong values on every platform | portability, interpreter-semantics |
 | Byrefs to sub-int32 locals point at the start of a 32-bit slot (PLAUSIBLE: code reading and a freestanding model only) | Wrong byte read on big-endian | portability, interpreter-semantics, perf-interpreter |

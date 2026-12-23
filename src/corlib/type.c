@@ -40,32 +40,49 @@ static iron_result_t return_type_boolean(iron_stack_value_t *result, iron_bool v
  * System.Type Internal Calls
  * ============================================================================ */
 
-iron_result_t icall_Type_GetTypeFromHandle(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+/* Type.TypeHandleCore(): the runtime type descriptor this Type object is, as the value of its RuntimeTypeHandle (the
+ * value ldtoken produces and GetTypeFromHandle reads), or zero for an object that is not a descriptor (a user subclass
+ * of Type, for which Type.TypeHandle throws). Descriptors do not move. */
+iron_result_t icall_Type_TypeHandleCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_type_t *type;
+
+    type = get_runtime_type_argument(args, arg_count);
+    if (!ctx || !type || !result) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Type.TypeHandleCore requires 'this'");
+    }
+    result->type = IRON_VAL_PTR;
+    result->value.ptr = iron_domain_is_type_descriptor(ctx->domain, type) ? type : NULL;
+    return IRON_SUCCESS;
+}
+
+/* Type.GetTypeFromHandle(RuntimeTypeHandle handle): the type a handle holds, null for the default handle. A handle is
+ * one pointer: ldtoken pushes it bare (a descriptor the runtime resolved), a RuntimeTypeHandle value built in managed
+ * code arrives as the struct's storage, whose value is checked to be a descriptor so that a forged one gives null. */
+iron_result_t icall_Type_GetTypeFromHandle(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     void *handle;
 
-    (void)ctx;
-
-    if (arg_count < 1 || !result) {
+    if (!ctx || !args || arg_count < 1 || !result) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "GetTypeFromHandle requires handle");
     }
 
-    /*
-     * RuntimeTypeHandle is a value type wrapping a pointer to the runtime type.
-     * The handle is passed as a pointer/obj on the stack.
-     */
-    handle = args[0].value.obj;
-    if (!handle) {
-        handle = args[0].value.ptr;
+    handle = NULL;
+    if (args[0].type == IRON_VAL_VALUETYPE) {
+        const void *storage = iron_corlib_value_argument_data(&args[0]);
+
+        if (storage) {
+            memcpy(&handle, storage, sizeof(handle));
+        }
+        if (handle && !iron_domain_is_type_descriptor(ctx->domain, handle)) {
+            handle = NULL;
+        }
+    } else {
+        handle = iron_corlib_object_argument(&args[0]);
     }
 
     result->type = IRON_VAL_OBJ;
     result->value.obj = handle;
-
     return IRON_SUCCESS;
 }
 
@@ -711,7 +728,7 @@ static iron_result_t return_constructed_element_type(iron_exec_context_t *ctx,
         if (rank == 0) {
             constructed_type = iron_type_make_array(ctx->domain, element_type, 1);
         } else {
-            constructed_type = rank <= 32 ? iron_type_make_mdarray(ctx->domain, element_type, rank) : NULL;
+            constructed_type = rank <= IRON_ARRAY_MAX_RANK ? iron_type_make_mdarray(ctx->domain, element_type, rank) : NULL;
         }
     } else if (kind == IRON_KIND_POINTER) {
         constructed_type = iron_type_make_pointer(ctx->domain, element_type);
@@ -727,8 +744,8 @@ static iron_result_t return_constructed_element_type(iron_exec_context_t *ctx,
     return IRON_SUCCESS;
 }
 
-/* Type.MakeArrayType(): the vector of the type. */
-iron_result_t icall_Type_MakeArrayType(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+/* Type.MakeSZArrayTypeCore(): the vector of the type; Type.MakeArrayType rejects the element types II.14.1 forbids. */
+iron_result_t icall_Type_MakeSZArrayTypeCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_ARRAY, 0);
 }
@@ -742,12 +759,12 @@ iron_result_t icall_Type_MakeArrayTypeCore(iron_exec_context_t *ctx, iron_stack_
     return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_ARRAY, (iron_u32)args[1].value.i32);
 }
 
-iron_result_t icall_Type_MakePointerType(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+iron_result_t icall_Type_MakePointerTypeCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_POINTER, 0);
 }
 
-iron_result_t icall_Type_MakeByRefType(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+iron_result_t icall_Type_MakeByRefTypeCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_BYREF, 0);
 }
