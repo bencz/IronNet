@@ -10,7 +10,7 @@
  * its temporaries.
  *
  * Migration steps 2 and 3 (section 14) translate methods whose arguments, locals and stack values are numbers and
- * object references (no managed pointers or value types other than numbers yet), without exception clauses: constants,
+ * object references and managed pointers (no value types other than numbers yet), without exception clauses: constants,
  * locals, arguments, arithmetic, conversions, comparisons, branches, switch, calls, newobj, fields, statics, vectors,
  * strings, casts, box and unbox.any of numbers, throw and ret. Any other method is reported as unsupported and runs on
  * the old interpreter. The emitter also builds the GC maps of section 4.4: the frame descriptor (the argument, local
@@ -28,6 +28,7 @@
 #include <string.h>
 
 #define IR_NO_OP 0xFFFFu
+
 #define IR_MAX_SLOTS 65535u
 
 /* How an argument or local is stored: a representation, or a small integer at its own width (design 4.2). */
@@ -37,6 +38,7 @@ enum {
     HOME_R4 = IR_REP_R4,
     HOME_R8 = IR_REP_R8,
     HOME_REF = IR_REP_REF,
+    HOME_BYREF = IR_REP_BYREF,
     HOME_I1,
     HOME_U1,
     HOME_I2,
@@ -93,6 +95,7 @@ typedef struct ir_emitter {
     iron_u32 temp_base;
     iron_u32 frame_slots;
     iron_u8 *homes;                /* HOME_* of each argument and local slot */
+    iron_u8 *addressed;            /* whether ldloca or ldarga takes the address of each argument and local slot */
     iron_u32 home_count;
     iron_u8 return_home;           /* HOME_* of the return type, HOME_NONE for void */
     iron_u32 *offset_unit;         /* unit index of the block starting at each IL offset */
@@ -263,19 +266,21 @@ static iron_u8 rep_of_kind(iron_u8 kind)
         case K_R4: return IR_REP_R4;
         case K_R8: return IR_REP_R8;
         case K_O: case K_NULL: return IR_REP_REF;
+        case K_BYREF: return IR_REP_BYREF;
         default: return IR_REP_VOID;
     }
 }
 
 static iron_u8 rep_of_home(iron_u8 home)
 {
-    return home <= HOME_REF ? home : home == HOME_UNSIGNED_NATIVE ? (iron_u8)IR_REP_NATIVE : (iron_u8)IR_REP_I4;
+    return home <= HOME_BYREF ? home : home == HOME_UNSIGNED_NATIVE ? (iron_u8)IR_REP_NATIVE : (iron_u8)IR_REP_I4;
 }
 
-/* The representation the integer opcodes use for rep: a reference compares as a native int (Table III.4). */
+/* The representation the integer opcodes use for rep: references and managed pointers compare, and managed pointers
+ * add and subtract, as native ints (Tables III.2 and III.4). */
 static iron_u8 arithmetic_rep(iron_u8 rep)
 {
-    return rep == IR_REP_REF ? (iron_u8)IR_REP_NATIVE : rep;
+    return rep == IR_REP_REF || rep == IR_REP_BYREF ? (iron_u8)IR_REP_NATIVE : rep;
 }
 
 static iron_bool is_small(iron_u8 home)
@@ -291,8 +296,8 @@ static iron_bool coercion_pending(const ir_value_t *value, iron_u8 home)
     return home == HOME_UNSIGNED_NATIVE && value->rep == IR_REP_I4 && IR_REP_NATIVE == IR_REP_I8;
 }
 
-/* The home of a value of type; HOME_NONE for a type IronIR does not translate yet (managed pointers, value types other
- * than primitives and enums). */
+/* The home of a value of type; HOME_NONE for a type IronIR does not translate yet (value types other than primitives
+ * and enums). */
 static iron_u8 home_of_type(const iron_runtime_type_t *type)
 {
     if (!type) {
@@ -308,6 +313,7 @@ static iron_u8 home_of_type(const iron_runtime_type_t *type)
         case IRON_TYPE_R4: return HOME_R4;
         case IRON_TYPE_R8: return HOME_R8;
         case IRON_TYPE_I: return (iron_u8)IR_REP_NATIVE;
+        case IRON_TYPE_BYREF: return HOME_BYREF;
         default:
             if (iron_ir_is_native_int(type->element_type)) {
                 return HOME_UNSIGNED_NATIVE;
@@ -331,6 +337,9 @@ static iron_u32 temp(const ir_emitter_t *e, iron_u32 depth)
 /* The conversion between representations an implicit coercion needs (III.1.6, Table III.9; design 4.2.1). */
 static iron_u32 coercion(iron_u8 from, iron_u8 to)
 {
+    /* A managed pointer has the bits of a native int (III.1.5: & converts to and from native int). */
+    from = from == IR_REP_BYREF ? (iron_u8)IR_REP_NATIVE : from;
+    to = to == IR_REP_BYREF ? (iron_u8)IR_REP_NATIVE : to;
     if (from == to) {
         return IR_OP_MOV;
     }
@@ -566,22 +575,16 @@ static iron_u8 result_kind(const ir_emitter_t *e, iron_u32 depth)
     return e->front->stack[depth].kind;
 }
 
-/* Records the stack shape at the next unit (design 4.4): the temporaries below depth that hold an object reference.
- * Entries still virtual name a local (scanned through the frame descriptor) or the null constant and are not listed.
- * Called before a safepoint instruction is emitted, with its operands still counted, and at every block start, where
- * a backward branch polls. Two shapes at one unit describe the same stack before and after an instruction popped its
- * operands, so the longer one is kept. */
-static iron_bool record_shape(ir_emitter_t *e, iron_u32 depth)
+/* Appends to the shape being recorded the temporaries below depth that hold a value of rep. */
+static iron_bool record_shape_slots(ir_emitter_t *e, iron_u32 depth, iron_u8 rep)
 {
-    void *shapes = e->shapes;
     void *slots = e->shape_slots;
-    iron_u32 first = e->shape_slot_count;
     iron_u32 index;
 
     for (index = 0; index < depth; index++) {
         const ir_value_t *value = &e->stack[index];
 
-        if (value->rep == IR_REP_REF && value->where == VALUE_SLOT && value->slot == temp(e, index)) {
+        if (value->rep == rep && value->where == VALUE_SLOT && value->slot == temp(e, index)) {
             if (!grow(e, &slots, &e->shape_slot_capacity, e->shape_slot_count + 1u, sizeof(iron_u16))) {
                 return IRON_FALSE;
             }
@@ -589,19 +592,43 @@ static iron_bool record_shape(ir_emitter_t *e, iron_u32 depth)
             e->shape_slots[e->shape_slot_count++] = value->slot;
         }
     }
+    return IRON_TRUE;
+}
+
+/* Records the stack shape at the next unit (design 4.4): the temporaries below depth that hold an object reference,
+ * then those that hold a managed pointer. Entries still virtual name a local (scanned through the frame descriptor) or
+ * the null constant and are not listed. Called before a safepoint instruction is emitted, with its operands still
+ * counted, and at every block start, where a backward branch polls. Two shapes at one unit describe the same stack
+ * before and after an instruction popped its operands, so the longer one is kept. */
+static iron_bool record_shape(ir_emitter_t *e, iron_u32 depth)
+{
+    void *shapes = e->shapes;
+    iron_u32 first = e->shape_slot_count;
+    iron_u32 count;
+    iron_u32 byref_count;
+
+    if (!record_shape_slots(e, depth, IR_REP_REF)) {
+        return IRON_FALSE;
+    }
+    count = e->shape_slot_count - first;
+    if (!record_shape_slots(e, depth, IR_REP_BYREF)) {
+        return IRON_FALSE;
+    }
+    byref_count = e->shape_slot_count - first - count;
     if (e->shape_count != 0 && e->shapes[e->shape_count - 1].unit == e->count) {
         iron_ir_shape_t *last = &e->shapes[e->shape_count - 1];
 
-        if (last->count >= e->shape_slot_count - first) {
+        if (last->count + last->byref_count >= count + byref_count) {
             e->shape_slot_count = first;
             return IRON_TRUE;
         }
-        memmove(&e->shape_slots[last->first], &e->shape_slots[first], (iron_size)(e->shape_slot_count - first) * sizeof(iron_u16));
-        last->count = e->shape_slot_count - first;
-        e->shape_slot_count = last->first + last->count;
+        memmove(&e->shape_slots[last->first], &e->shape_slots[first], (iron_size)(count + byref_count) * sizeof(iron_u16));
+        last->count = count;
+        last->byref_count = byref_count;
+        e->shape_slot_count = last->first + count + byref_count;
         return IRON_TRUE;
     }
-    if (e->shape_slot_count == first) {
+    if (count + byref_count == 0) {
         return IRON_TRUE;
     }
     if (!grow(e, &shapes, &e->shape_capacity, e->shape_count + 1u, sizeof(iron_ir_shape_t))) {
@@ -610,7 +637,8 @@ static iron_bool record_shape(ir_emitter_t *e, iron_u32 depth)
     e->shapes = (iron_ir_shape_t *)shapes;
     e->shapes[e->shape_count].unit = e->count;
     e->shapes[e->shape_count].first = first;
-    e->shapes[e->shape_count].count = e->shape_slot_count - first;
+    e->shapes[e->shape_count].count = count;
+    e->shapes[e->shape_count].byref_count = byref_count;
     e->shape_count++;
     return IRON_TRUE;
 }
@@ -631,6 +659,21 @@ static iron_bool home_index(const ir_emitter_t *e, const ir_insn_t *insn, iron_u
             *home = insn->operand;
             return IRON_TRUE;
         case IRON_CEE_LDLOC_S: case IRON_CEE_LDLOC: case IRON_CEE_STLOC_S: case IRON_CEE_STLOC:
+            *home = e->arg_slots + insn->operand;
+            return IRON_TRUE;
+        default:
+            return IRON_FALSE;
+    }
+}
+
+/* The argument or local slot whose address ldarga or ldloca takes. */
+static iron_bool address_home(const ir_emitter_t *e, const ir_insn_t *insn, iron_u32 *home)
+{
+    switch (insn->opcode) {
+        case IRON_CEE_LDARGA_S: case IRON_CEE_LDARGA:
+            *home = insn->operand;
+            return IRON_TRUE;
+        case IRON_CEE_LDLOCA_S: case IRON_CEE_LDLOCA:
             *home = e->arg_slots + insn->operand;
             return IRON_TRUE;
         default:
@@ -692,7 +735,9 @@ static iron_bool emit_load(ir_emitter_t *e, iron_u32 index, iron_u32 home)
         return unsupported(e, "argument or local index");
     }
     if (!is_small(e->homes[home])) {
-        return push_slot(e, home, &e->front->stack[e->depth]);
+        /* A home whose address is taken may change through a pointer: its value is copied at the load. */
+        return push_slot(e, home, &e->front->stack[e->depth]) &&
+               (!e->addressed[home] || materialize(e, e->depth - 1, e->stack[e->depth - 1].rep));
     }
     dst = destination(e, index, e->depth, IR_REP_I4);
     return emit_r(e, small_loads[e->homes[home] - HOME_I1], dst, home, 0) && push_result(e, dst, e->depth);
@@ -827,6 +872,9 @@ static iron_u8 operand_rep(const ir_emitter_t *e, iron_u32 left, iron_u32 right)
     if (a == IR_REP_REF || b == IR_REP_REF) {
         return IR_REP_REF;
     }
+    if (a == IR_REP_BYREF || b == IR_REP_BYREF) {
+        return IR_REP_NATIVE;
+    }
     if ((a == IR_REP_I4 || a == IR_REP_I8) && (b == IR_REP_I4 || b == IR_REP_I8)) {
         return IR_REP_I8;
     }
@@ -874,7 +922,9 @@ static iron_bool emit_binary(ir_emitter_t *e, iron_u32 index, const ir_op_row_t 
         dst = destination(e, index, left, rep);
         return emit_r(e, IR_OP_ADD_I4_IMM, dst, a, b) && push_result(e, dst, left);
     }
-    if (!operand(e, left, rep, &a) || !operand(e, right, shift ? (iron_u8)IR_REP_I4 : rep, &b)) {
+    /* The operands of a managed pointer's add or sub (Table III.2) are native ints; the result is a managed pointer. */
+    if (!operand(e, left, rep == IR_REP_BYREF ? (iron_u8)IR_REP_NATIVE : rep, &a) ||
+        !operand(e, right, shift ? (iron_u8)IR_REP_I4 : rep == IR_REP_BYREF ? (iron_u8)IR_REP_NATIVE : rep, &b)) {
         return IRON_FALSE;
     }
     e->depth -= 2;
@@ -977,19 +1027,21 @@ static iron_bool conversion_target(iron_opcode_t opcode, iron_u32 *target, iron_
 
 static iron_bool emit_conversion(ir_emitter_t *e, iron_u32 index, iron_opcode_t opcode)
 {
-    const ir_value_t *value = &e->stack[e->depth - 1];
+    ir_value_t *value = &e->stack[e->depth - 1];
+    /* A managed pointer converts as the native int of its address (III.1.5); the result is no longer tracked. */
+    iron_u8 source_rep = value->rep == IR_REP_BYREF ? (iron_u8)IR_REP_NATIVE : value->rep;
     iron_u32 target;
     iron_bool checked;
     iron_bool unsigned_source;
     iron_u32 op;
 
-    if (!conversion_target(opcode, &target, &checked, &unsigned_source) || value->rep > IR_REP_R8) {
+    if (!conversion_target(opcode, &target, &checked, &unsigned_source) || source_rep > IR_REP_R8) {
         return unsupported(e, "conversion");
     }
     if (!checked) {
-        op = g_conversions[value->rep][target];
+        op = g_conversions[source_rep][target];
     } else {
-        iron_u32 row = value->rep <= IR_REP_I8 && unsigned_source ? value->rep + 2u : value->rep <= IR_REP_I8 ? value->rep : value->rep + 2u;
+        iron_u32 row = source_rep <= IR_REP_I8 && unsigned_source ? source_rep + 2u : source_rep <= IR_REP_I8 ? source_rep : source_rep + 2u;
 
         op = g_checked_conversions[row][target];
     }
@@ -999,7 +1051,8 @@ static iron_bool emit_conversion(ir_emitter_t *e, iron_u32 index, iron_opcode_t 
     /* A conversion that keeps every bit of its source changes only the stack kind, and the value stays where it is. */
     if (op == IR_OP_CONV_I4_I4 || op == IR_OP_CONV_I4_U4 || op == IR_OP_CONV_I8_I8 || op == IR_OP_CONV_I8_U8 ||
         op == IR_OP_CONV_R4_R4 || op == IR_OP_CONV_R8_R8) {
-        e->stack[e->depth - 1].kind = result_kind(e, e->depth - 1);
+        value->kind = result_kind(e, e->depth - 1);
+        value->rep = source_rep;
         return IRON_TRUE;
     }
     if (checked) {
@@ -1007,7 +1060,7 @@ static iron_bool emit_conversion(ir_emitter_t *e, iron_u32 index, iron_opcode_t 
         iron_u32 source;
         iron_u32 dst;
 
-        if (!operand(e, depth, value->rep, &source)) {
+        if (!operand(e, depth, source_rep, &source)) {
             return IRON_FALSE;
         }
         e->depth--;
@@ -1148,15 +1201,22 @@ static iron_u8 argument_home(const iron_runtime_method_t *method, iron_u32 index
 {
     iron_runtime_type_t *type = iron_ir_argument_type(method, index);
 
-    /* A value type's `this` is a managed pointer, which IronIR does not translate yet. */
+    /* A value type's `this` is a managed pointer to the value (II.13.3). */
     if (index == 0 && (method->attrs & IRON_METHOD_STATIC) == 0 && !iron_type_is_managed_reference(type)) {
-        return HOME_NONE;
+        return HOME_BYREF;
     }
     return home_of_type(type);
 }
 
-/* Why method's arguments or return value keep it out of IronIR (they must be numbers or object references); NULL
- * when they do not. */
+iron_ir_rep_t iron_ir_argument_rep(const iron_runtime_method_t *method, iron_u32 index)
+{
+    iron_u8 home = argument_home(method, index);
+
+    return home == HOME_NONE ? IR_REP_VOID : (iron_ir_rep_t)rep_of_home(home);
+}
+
+/* Why method's arguments or return value keep it out of IronIR (they must be numbers, object references or managed
+ * pointers); NULL when they do not. */
 static const char *untranslated_signature(iron_runtime_method_t *method)
 {
     iron_u32 index;
@@ -1164,16 +1224,13 @@ static const char *untranslated_signature(iron_runtime_method_t *method)
     if (!IRON_RESULT_OK(iron_method_load_signature(method))) {
         return "signature does not resolve";
     }
-    if ((method->attrs & IRON_METHOD_STATIC) == 0 && argument_home(method, 0) == HOME_NONE) {
-        return "instance method of a value type";
-    }
     for (index = 0; index < argument_count(method); index++) {
         if (argument_home(method, index) == HOME_NONE) {
-            return "argument that is neither a number nor an object reference";
+            return "argument that is neither a number, an object reference nor a managed pointer";
         }
     }
     if (!iron_ir_type_is_void(method->return_type) && home_of_type(method->return_type) == HOME_NONE) {
-        return "return value that is neither a number nor an object reference";
+        return "return value that is neither a number, an object reference nor a managed pointer";
     }
     return NULL;
 }
@@ -1271,7 +1328,7 @@ static iron_bool emit_call(ir_emitter_t *e, const ir_insn_t *insn)
 
     target = iron_exec_resolve_method_token(e->front->thread, insn->operand);
     if (!callable(target)) {
-        return unsupported(e, "call of a method whose arguments are not numbers or object references");
+        return unsupported(e, "call of a method whose arguments are not numbers, object references or managed pointers");
     }
     owner = target->declaring_type;
     count = argument_count(target) - (newobj ? 1u : 0u);
@@ -1462,6 +1519,194 @@ static iron_bool is_load_access(iron_u32 access)
     return access <= IR_ACCESS_P;
 }
 
+/* The representation an instance field access reads its owner operand as: an object reference for a field of a
+ * reference type, a managed pointer or an unmanaged pointer (native int) for one of a value type (III.4.10);
+ * IR_REP_VOID for anything else, a value type on the stack included. A native int whose owner is a primitive
+ * (IntPtr, UIntPtr) is that value itself, not a pointer to it. */
+static iron_u8 owner_operand_rep(const ir_value_t *value, const iron_runtime_type_t *owner)
+{
+    if (iron_type_is_managed_reference(owner)) {
+        return value->rep == IR_REP_REF ? (iron_u8)IR_REP_REF : (iron_u8)IR_REP_VOID;
+    }
+    if (value->rep == IR_REP_BYREF) {
+        return IR_REP_BYREF;
+    }
+    return value->rep == IR_REP_NATIVE && value->kind == K_I &&
+                   (owner->element_type == IRON_TYPE_VALUETYPE || owner->element_type == IRON_TYPE_END)
+               ? (iron_u8)IR_REP_NATIVE
+               : (iron_u8)IR_REP_VOID;
+}
+
+/* ldloca, ldarga (III.3.39, III.3.44): the address of a frame slot. */
+static iron_bool emit_address(ir_emitter_t *e, iron_u32 index, const ir_insn_t *insn)
+{
+    iron_u32 home;
+    iron_u32 dst;
+
+    if (!address_home(e, insn, &home) || home >= e->home_count) {
+        return unsupported(e, "argument or local index");
+    }
+    dst = destination(e, index, e->depth, rep_of_kind(result_kind(e, e->depth)));
+    return emit_r(e, IR_OP_LDA, dst, home, 0) && push_result(e, dst, e->depth);
+}
+
+/* ldflda, ldsflda (III.4.11, III.4.29). */
+static iron_bool emit_field_address(ir_emitter_t *e, iron_u32 index, const ir_insn_t *insn)
+{
+    iron_runtime_field_t *field = iron_exec_resolve_field_token(e->front->thread, insn->operand);
+    iron_runtime_type_t *owner = field ? field->declaring_type : NULL;
+    iron_u32 dst;
+    iron_u32 at;
+
+    if (!field || !owner || owner->is_generic_definition) {
+        return unsupported(e, "field of a type IronIR does not access yet");
+    }
+    if (insn->opcode == IRON_CEE_LDSFLDA) {
+        iron_bool guarded = iron_type_init_required(owner, IRON_TYPE_INIT_STATIC_FIELD);
+        void *address;
+
+        if ((field->attrs & IRON_FIELD_STATIC) == 0 || !iron_field_has_static_storage(field) || iron_field_is_thread_static(field)) {
+            return unsupported(e, "static field with RVA, literal or thread-static storage");
+        }
+        address = iron_field_get_address(field, NULL);
+        if (!address) {
+            return unsupported(e, "static field without storage");
+        }
+        if (guarded && !record_shape(e, e->depth)) {
+            return IRON_FALSE;
+        }
+        dst = destination(e, index, e->depth, rep_of_kind(result_kind(e, e->depth)));
+        if (!emit_units(e, 2, &at)) {
+            return IRON_FALSE;
+        }
+        e->code[at].u.r.op = guarded ? IR_OP_LDSFLDA_INIT : IR_OP_LDSFLDA;
+        e->code[at].u.r.a = (uint16_t)dst;
+        e->code[at + 1].u.p = guarded ? (void *)field : address;
+        return push_result(e, dst, e->depth);
+    }
+    {
+        iron_u8 owner_rep = owner_operand_rep(&e->stack[e->depth - 1], owner);
+        iron_u32 object;
+
+        if ((field->attrs & IRON_FIELD_STATIC) != 0 || !laid_out(owner) || field->offset > 0xFFFFu) {
+            return unsupported(e, "static field through ldflda, or offset beyond 16 bits");
+        }
+        if (owner_rep == IR_REP_VOID || !operand(e, e->depth - 1, owner_rep, &object) || !record_shape(e, e->depth)) {
+            return unsupported(e, "ldflda of a value type on the stack");
+        }
+        e->depth--;
+        dst = destination(e, index, e->depth, rep_of_kind(result_kind(e, e->depth)));
+        return emit_r(e, IR_OP_LDFLDA, dst, object, field->offset) && push_result(e, dst, e->depth);
+    }
+}
+
+/* ldelema (III.4.10). */
+static iron_bool emit_element_address(ir_emitter_t *e, iron_u32 index, const ir_insn_t *insn)
+{
+    iron_runtime_type_t *type = iron_exec_resolve_type_token(e->front->thread, insn->operand);
+    iron_u32 array;
+    iron_u32 position;
+    iron_u32 dst;
+    iron_u32 at;
+
+    if (!type) {
+        return unsupported(e, "type token");
+    }
+    if (e->stack[e->depth - 2].rep != IR_REP_REF || e->stack[e->depth - 1].rep != IR_REP_I4) {
+        return unsupported(e, "element access with a native int index");
+    }
+    if (!operand(e, e->depth - 2, IR_REP_REF, &array) || !operand(e, e->depth - 1, IR_REP_I4, &position) || !record_shape(e, e->depth)) {
+        return IRON_FALSE;
+    }
+    e->depth -= 2;
+    dst = destination(e, index, e->depth, rep_of_kind(result_kind(e, e->depth)));
+    if (!emit_units(e, 2, &at)) {
+        return IRON_FALSE;
+    }
+    e->code[at].u.r.op = IR_OP_LDELEMA;
+    e->code[at].u.r.a = (uint16_t)dst;
+    e->code[at].u.r.b = (uint16_t)array;
+    e->code[at].u.r.c = (uint16_t)position;
+    e->code[at + 1].u.p = iron_type_is_managed_reference(type) ? (void *)type : NULL;
+    return push_result(e, dst, e->depth);
+}
+
+/* The type ldind.<type> and stind.<type> access (III.4.8, III.4.27) as an element type, IRON_TYPE_END for ldobj and
+ * stobj, whose token names it. */
+static iron_element_type_t indirect_element_type(iron_opcode_t opcode)
+{
+    switch (opcode) {
+        case IRON_CEE_LDIND_I1: case IRON_CEE_STIND_I1: return IRON_TYPE_I1;
+        case IRON_CEE_LDIND_U1: return IRON_TYPE_U1;
+        case IRON_CEE_LDIND_I2: case IRON_CEE_STIND_I2: return IRON_TYPE_I2;
+        case IRON_CEE_LDIND_U2: return IRON_TYPE_U2;
+        case IRON_CEE_LDIND_I4: case IRON_CEE_STIND_I4: return IRON_TYPE_I4;
+        case IRON_CEE_LDIND_U4: return IRON_TYPE_U4;
+        case IRON_CEE_LDIND_I8: case IRON_CEE_STIND_I8: return IRON_TYPE_I8;
+        case IRON_CEE_LDIND_I: case IRON_CEE_STIND_I: return IRON_TYPE_I;
+        case IRON_CEE_LDIND_R4: case IRON_CEE_STIND_R4: return IRON_TYPE_R4;
+        case IRON_CEE_LDIND_R8: case IRON_CEE_STIND_R8: return IRON_TYPE_R8;
+        case IRON_CEE_LDIND_REF: case IRON_CEE_STIND_REF: return IRON_TYPE_OBJECT;
+        default: return IRON_TYPE_END;
+    }
+}
+
+/* ldind.*, stind.*, ldobj and stobj of numbers and references (III.4.8, III.4.27, III.4.13, III.4.31): the field
+ * accesses at offset 0 of the address. */
+static iron_bool emit_indirect(ir_emitter_t *e, iron_u32 index, const ir_insn_t *insn)
+{
+    iron_bool load = insn->opcode == IRON_CEE_LDOBJ || (insn->opcode >= IRON_CEE_LDIND_I1 && insn->opcode <= IRON_CEE_LDIND_REF);
+    iron_element_type_t element_type = indirect_element_type(insn->opcode);
+    iron_u32 pointer_depth = load ? e->depth - 1 : e->depth - 2;
+    iron_u8 pointer_rep = e->stack[pointer_depth].rep;
+    iron_u32 access;
+    iron_u8 home;
+    iron_u32 pointer;
+    iron_u32 dst;
+
+    if (element_type == IRON_TYPE_END) {
+        iron_runtime_type_t *type = iron_exec_resolve_type_token(e->front->thread, insn->operand);
+
+        if (!type) {
+            return unsupported(e, "type token");
+        }
+        access = access_of_type(type, !load);
+        home = home_of_type(type);
+    } else if (element_type == IRON_TYPE_OBJECT) {
+        access = load ? IR_ACCESS_P : IR_ACCESS_REF;
+        home = HOME_REF;
+    } else {
+        iron_runtime_type_t *type = iron_domain_primitive_type(e->front->thread->exec_ctx->domain, element_type);
+
+        access = access_of_type(type, !load);
+        home = home_of_type(type);
+    }
+    if (access == IR_ACCESS_COUNT || home == HOME_NONE || home == HOME_BYREF) {
+        return unsupported(e, "ldobj or stobj of a value type");
+    }
+    if (pointer_rep != IR_REP_BYREF && pointer_rep != IR_REP_NATIVE) {
+        return unsupported(e, "indirect access through this kind");
+    }
+    if (load) {
+        if (!operand(e, pointer_depth, pointer_rep, &pointer) || !record_shape(e, e->depth)) {
+            return IRON_FALSE;
+        }
+        e->depth--;
+        dst = destination(e, index, e->depth, rep_of_kind(result_kind(e, e->depth)));
+        return emit_r(e, g_field_ops[access], dst, pointer, 0) && push_result(e, dst, e->depth);
+    }
+    {
+        iron_u32 value;
+
+        if (!operand(e, pointer_depth, pointer_rep, &pointer) || !coerce_to_home(e, e->depth - 1, home, IRON_FALSE, &value) ||
+            !record_shape(e, e->depth)) {
+            return IRON_FALSE;
+        }
+        e->depth -= 2;
+        return emit_r(e, g_field_ops[access], pointer, value, 0);
+    }
+}
+
 /* ldfld, stfld, ldsfld, stsfld (III.4.10, III.4.14, III.4.28, III.4.30): offsets and static addresses resolved at
  * translation, the type initializer guarded (design 10.1). */
 static iron_bool emit_field(ir_emitter_t *e, iron_u32 index, const ir_insn_t *insn)
@@ -1513,15 +1758,16 @@ static iron_bool emit_field(ir_emitter_t *e, iron_u32 index, const ir_insn_t *in
         }
         return !load || push_result(e, value, e->depth);
     }
-    if ((field->attrs & IRON_FIELD_STATIC) != 0 || !iron_type_is_managed_reference(owner) || !laid_out(owner) || field->offset > 0xFFFFu) {
-        return unsupported(e, "instance field of a value type, static field through ldfld, or offset beyond 16 bits");
+    if ((field->attrs & IRON_FIELD_STATIC) != 0 || !laid_out(owner) || field->offset > 0xFFFFu) {
+        return unsupported(e, "static field through ldfld, or offset beyond 16 bits");
     }
     if (load) {
         iron_u32 object;
         iron_u32 dst;
+        iron_u8 owner_rep = owner_operand_rep(&e->stack[e->depth - 1], owner);
 
-        if (e->stack[e->depth - 1].rep != IR_REP_REF || !operand(e, e->depth - 1, IR_REP_REF, &object) || !record_shape(e, e->depth)) {
-            return unsupported(e, "ldfld through a managed pointer or a value type");
+        if (owner_rep == IR_REP_VOID || !operand(e, e->depth - 1, owner_rep, &object) || !record_shape(e, e->depth)) {
+            return unsupported(e, "ldfld of a value type on the stack");
         }
         e->depth--;
         dst = destination(e, index, e->depth, rep_of_kind(result_kind(e, e->depth)));
@@ -1531,10 +1777,12 @@ static iron_bool emit_field(ir_emitter_t *e, iron_u32 index, const ir_insn_t *in
         iron_u32 object;
         iron_u32 value;
 
-        if (e->stack[e->depth - 2].rep != IR_REP_REF) {
-            return unsupported(e, "stfld through a managed pointer or a value type");
+        iron_u8 owner_rep = owner_operand_rep(&e->stack[e->depth - 2], owner);
+
+        if (owner_rep == IR_REP_VOID) {
+            return unsupported(e, "stfld of a value type on the stack");
         }
-        if (!operand(e, e->depth - 2, IR_REP_REF, &object) || !coerce_to_home(e, e->depth - 1, home_of_type(type), IRON_FALSE, &value) ||
+        if (!operand(e, e->depth - 2, owner_rep, &object) || !coerce_to_home(e, e->depth - 1, home_of_type(type), IRON_FALSE, &value) ||
             !record_shape(e, e->depth)) {
             return IRON_FALSE;
         }
@@ -1577,6 +1825,9 @@ static iron_bool emit_element(ir_emitter_t *e, iron_u32 index, const ir_insn_t *
     if (load) {
         value = destination(e, index, array_depth, rep_of_kind(result_kind(e, array_depth)));
         return emit_r(e, g_element_ops[access], value, array, element) && push_result(e, value, array_depth);
+    }
+    if (access == IR_ACCESS_REF && !maybe_descriptor(e, e->stack[array_depth + 2].type)) {
+        return emit_r(e, IR_OP_STELEM_REF_HEAP, array, element, value);
     }
     return emit_r(e, g_element_ops[access], array, element, value);
 }
@@ -1806,6 +2057,18 @@ static iron_bool emit_instruction(ir_emitter_t *e, iron_u32 index)
             return emit_object(e, index, insn);
         case IRON_CEE_LDFLD: case IRON_CEE_STFLD: case IRON_CEE_LDSFLD: case IRON_CEE_STSFLD:
             return emit_field(e, index, insn);
+        case IRON_CEE_LDLOCA_S: case IRON_CEE_LDLOCA: case IRON_CEE_LDARGA_S: case IRON_CEE_LDARGA:
+            return emit_address(e, index, insn);
+        case IRON_CEE_LDFLDA: case IRON_CEE_LDSFLDA:
+            return emit_field_address(e, index, insn);
+        case IRON_CEE_LDELEMA:
+            return emit_element_address(e, index, insn);
+        case IRON_CEE_LDIND_I1: case IRON_CEE_LDIND_U1: case IRON_CEE_LDIND_I2: case IRON_CEE_LDIND_U2: case IRON_CEE_LDIND_I4:
+        case IRON_CEE_LDIND_U4: case IRON_CEE_LDIND_I8: case IRON_CEE_LDIND_I: case IRON_CEE_LDIND_R4: case IRON_CEE_LDIND_R8:
+        case IRON_CEE_LDIND_REF: case IRON_CEE_STIND_REF: case IRON_CEE_STIND_I1: case IRON_CEE_STIND_I2: case IRON_CEE_STIND_I4:
+        case IRON_CEE_STIND_I8: case IRON_CEE_STIND_R4: case IRON_CEE_STIND_R8: case IRON_CEE_STIND_I: case IRON_CEE_LDOBJ:
+        case IRON_CEE_STOBJ:
+            return emit_indirect(e, index, insn);
         case IRON_CEE_LDELEM_I1: case IRON_CEE_LDELEM_U1: case IRON_CEE_LDELEM_I2: case IRON_CEE_LDELEM_U2: case IRON_CEE_LDELEM_I4:
         case IRON_CEE_LDELEM_U4: case IRON_CEE_LDELEM_I8: case IRON_CEE_LDELEM_I: case IRON_CEE_LDELEM_R4: case IRON_CEE_LDELEM_R8:
         case IRON_CEE_LDELEM_REF: case IRON_CEE_LDELEM: case IRON_CEE_STELEM_I: case IRON_CEE_STELEM_I1: case IRON_CEE_STELEM_I2:
@@ -1932,7 +2195,9 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
     iron_size site_bytes = align8((iron_size)e->site_count * sizeof(iron_ir_call_site_t));
     iron_size type_site_bytes = align8((iron_size)e->type_use_count * sizeof(iron_ir_type_site_t));
     iron_u32 ref_home_count = e->hidden_slots;
+    iron_u32 byref_home_count = 0;
     iron_size ref_home_bytes;
+    iron_size byref_home_bytes;
     iron_size shape_bytes = align8((iron_size)e->shape_count * sizeof(iron_ir_shape_t));
     iron_size shape_slot_bytes = align8((iron_size)e->shape_slot_count * sizeof(iron_u16));
     iron_size size;
@@ -1944,9 +2209,12 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
 
     for (index = 0; index < e->home_count; index++) {
         ref_home_count += e->homes[index] == HOME_REF ? 1u : 0u;
+        byref_home_count += e->homes[index] == HOME_BYREF ? 1u : 0u;
     }
     ref_home_bytes = align8((iron_size)ref_home_count * sizeof(iron_u16));
-    size = header + code_bytes + site_bytes + type_site_bytes + ref_home_bytes + shape_bytes + shape_slot_bytes + e->arg_slots + 1u;
+    byref_home_bytes = align8((iron_size)byref_home_count * sizeof(iron_u16));
+    size = header + code_bytes + site_bytes + type_site_bytes + ref_home_bytes + byref_home_bytes + shape_bytes + shape_slot_bytes +
+           e->arg_slots + 1u;
     if (!iron_ir_block_alloc(e->allocator, size, &memory)) {
         unsupported(e, "out of memory");
         return NULL;
@@ -1963,6 +2231,8 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
     cursor += type_site_bytes;
     ir->ref_homes = (iron_u16 *)(void *)cursor;
     cursor += ref_home_bytes;
+    ir->byref_homes = (iron_u16 *)(void *)cursor;
+    cursor += byref_home_bytes;
     ir->shapes = (iron_ir_shape_t *)(void *)cursor;
     cursor += shape_bytes;
     ir->shape_slots = (iron_u16 *)(void *)cursor;
@@ -1985,6 +2255,8 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
     for (index = 0; index < e->home_count; index++) {
         if (e->homes[index] == HOME_REF) {
             ir->ref_homes[ir->ref_home_count++] = (iron_u16)index;
+        } else if (e->homes[index] == HOME_BYREF) {
+            ir->byref_homes[ir->byref_home_count++] = (iron_u16)index;
         }
     }
     if (e->hidden_slots != 0) {
@@ -2031,12 +2303,21 @@ static iron_bool prepare_frame(ir_emitter_t *e)
     }
     e->frame_slots = e->temp_base + e->front->max_stack + e->hidden_slots;
     e->homes = (iron_u8 *)iron_alloc(e->allocator, (iron_size)e->home_count + 1u);
+    e->addressed = (iron_u8 *)iron_alloc(e->allocator, (iron_size)e->home_count + 1u);
     if (iron_ir_block_alloc(e->allocator, ((iron_size)e->front->max_stack + 1u) * sizeof(ir_value_t), &e->stack_memory)) {
         e->stack = (ir_value_t *)e->stack_memory.data;
     }
     e->offset_unit = (iron_u32 *)iron_alloc(e->allocator, ((iron_size)e->front->code_size + 1u) * sizeof(iron_u32));
-    if (!e->homes || !e->stack || !e->offset_unit) {
+    if (!e->homes || !e->addressed || !e->stack || !e->offset_unit) {
         return unsupported(e, "out of memory");
+    }
+    memset(e->addressed, 0, (iron_size)e->home_count + 1u);
+    for (index = 0; index < e->front->insn_count; index++) {
+        iron_u32 home;
+
+        if (address_home(e, &e->front->insns[index], &home) && home < e->home_count) {
+            e->addressed[home] = 1;
+        }
     }
     memset(e->offset_unit, 0xFF, ((iron_size)e->front->code_size + 1u) * sizeof(iron_u32));
     for (index = 0; index < e->arg_slots; index++) {
@@ -2045,7 +2326,7 @@ static iron_bool prepare_frame(ir_emitter_t *e)
     for (index = 0; index < method->local_count; index++) {
         e->homes[e->arg_slots + index] = method->locals ? home_of_type(method->locals[index]) : (iron_u8)HOME_NONE;
         if (e->homes[e->arg_slots + index] == HOME_NONE) {
-            return unsupported(e, "local that is neither a number nor an object reference");
+            return unsupported(e, "local that is neither a number, an object reference nor a managed pointer");
         }
     }
     /* iron_ir_unsupported_signature checked the arguments and the return type before the front end ran. */
@@ -2081,6 +2362,9 @@ static void release(ir_emitter_t *e)
     }
     if (e->homes) {
         iron_free(e->allocator, e->homes, (iron_size)e->home_count + 1u);
+    }
+    if (e->addressed) {
+        iron_free(e->allocator, e->addressed, (iron_size)e->home_count + 1u);
     }
     if (e->offset_unit) {
         iron_free(e->allocator, e->offset_unit, ((iron_size)e->front->code_size + 1u) * sizeof(iron_u32));

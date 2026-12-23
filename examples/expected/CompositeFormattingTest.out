@@ -1,0 +1,53 @@
+plain [no items]
+one [42]
+two [a and 2.5]
+repeat [yxy]
+align [|    42|42    |abcd|z|]
+align format [|  1,234.57|1234.6    | 00FF|]
+spaces [7|   7|   7|   7]
+escapes [{0} {5} }{]
+format with braces [(1,234)]
+null arg [[] [   ]]
+formattable [(3;-4) (003;-004)]
+custom formatter [ABC 5 FF]
+long index [ten]
+missing index FormatException: Index (zero based) must be greater than or equal to zero and less than the size of the argument list.
+unclosed FormatException: Input string was not in a correct format. Failure to parse near offset 2. Format item ends prematurely.
+unclosed format FormatException: Input string was not in a correct format. Failure to parse near offset 5. Format item ends prematurely.
+stray close FormatException: Input string was not in a correct format. Failure to parse near offset 2. Unexpected closing brace without a corresponding opening brace.
+bad index FormatException: Input string was not in a correct format. Failure to parse near offset 1. Expected an ASCII digit.
+negative align FormatException: Input string was not in a correct format. Failure to parse near offset 4. Expected an ASCII digit.
+brace in format FormatException: Input string was not in a correct format. Failure to parse near offset 4. Format item ends prematurely.
+null format ArgumentNullException: Value cannot be null. (Parameter 'format')
+interpolation [1.5   -2 FF s  |]
+AppendFormat [start c-12.5 %]
+0: =0 D=0 D8=00000000 N=0.00 N0=0 X=0 x8=00000000 C=¤0.00 C0=¤0 E2=0.00E+000 F3=0.000 G=0 G3=0 P0=0 % R=0 0000=0000 #,#= 0.00;(0.00);zero=zero B=0
+7: =7 D=7 D8=00000007 N=7.00 N0=7 X=7 x8=00000007 C=¤7.00 C0=¤7 E2=7.00E+000 F3=7.000 G=7 G3=7 P0=700 % R=7 0000=0007 #,#=7 0.00;(0.00);zero=7.00 B=111
+-7: =-7 D=-7 D8=-00000007 N=-7.00 N0=-7 X=FFFFFFF9 x8=fffffff9 C=(¤7.00) C0=(¤7) E2=-7.00E+000 F3=-7.000 G=-7 G3=-7 P0=-700 % R=-7 0000=-0007 #,#=-7 0.00;(0.00);zero=(7.00) B=11111111111111111111111111111001
+1234567: =1234567 D=1234567 D8=01234567 N=1,234,567.00 N0=1,234,567 X=12D687 x8=0012d687 C=¤1,234,567.00 C0=¤1,234,567 E2=1.23E+006 F3=1234567.000 G=1234567 G3=1.23E+06 P0=123,456,700 % R=1234567 0000=1234567 #,#=1,234,567 0.00;(0.00);zero=1234567.00 B=100101101011010000111
+-2147483648: =-2147483648 D=-2147483648 D8=-2147483648 N=-2,147,483,648.00 N0=-2,147,483,648 X=80000000 x8=80000000 C=(¤2,147,483,648.00) C0=(¤2,147,483,648) E2=-2.15E+009 F3=-2147483648.000 G=-2147483648 G3=-2.15E+09 P0=-214,748,364,800 % R=-2147483648 0000=-2147483648 #,#=-2,147,483,648 0.00;(0.00);zero=(2147483648.00) B=10000000000000000000000000000000
+2147483647: =2147483647 D=2147483647 D8=2147483647 N=2,147,483,647.00 N0=2,147,483,647 X=7FFFFFFF x8=7fffffff C=¤2,147,483,647.00 C0=¤2,147,483,647 E2=2.15E+009 F3=2147483647.000 G=2147483647 G3=2.15E+09 P0=214,748,364,700 % R=2147483647 0000=2147483647 #,#=2,147,483,647 0.00;(0.00);zero=2147483647.00 B=1111111111111111111111111111111
+long: -9,223,372,036,854,775,808 1.84467E+019 FFFFFFFFFFFFFFFF FFFF ff
+0: =0 R=0 G=0 G3=0 F=0.00 F0=0 F2=0.00 N2=0.00 E=0.000000E+000 e3=0.000e+000 P=0.00 % C=¤0.00 0.##=0 #,##0.0=0.0 0.0e+0=0.0e+0 00.00;-00.00;'zero'=zero
+-0: =-0 R=-0 G=-0 G3=-0 F=-0.00 F0=-0 F2=-0.00 N2=-0.00 E=-0.000000E+000 e3=-0.000e+000 P=-0.00 % C=(¤0.00) 0.##=-0 #,##0.0=-0.0 0.0e+0=-0.0e+0 00.00;-00.00;'zero'=zero
+1.5: =1.5 R=1.5 G=1.5 G3=1.5 F=1.50 F0=2 F2=1.50 N2=1.50 E=1.500000E+000 e3=1.500e+000 P=150.00 % C=¤1.50 0.##=1.5 #,##0.0=1.5 0.0e+0=1.5e+0 00.00;-00.00;'zero'=01.50
+-1.5: =-1.5 R=-1.5 G=-1.5 G3=-1.5 F=-1.50 F0=-2 F2=-1.50 N2=-1.50 E=-1.500000E+000 e3=-1.500e+000 P=-150.00 % C=(¤1.50) 0.##=-1.5 #,##0.0=-1.5 0.0e+0=-1.5e+0 00.00;-00.00;'zero'=-01.50
+2.675: =2.675 R=2.675 G=2.675 G3=2.67 F=2.67 F0=3 F2=2.67 N2=2.67 E=2.675000E+000 e3=2.675e+000 P=267.50 % C=¤2.67 0.##=2.68 #,##0.0=2.7 0.0e+0=2.7e+0 00.00;-00.00;'zero'=02.68
+1.005: =1.005 R=1.005 G=1.005 G3=1 F=1.00 F0=1 F2=1.00 N2=1.00 E=1.005000E+000 e3=1.005e+000 P=100.50 % C=¤1.00 0.##=1.01 #,##0.0=1.0 0.0e+0=1.0e+0 00.00;-00.00;'zero'=01.01
+0.000123456: =0.000123456 R=0.000123456 G=0.000123456 G3=0.000123 F=0.00 F0=0 F2=0.00 N2=0.00 E=1.234560E-004 e3=1.235e-004 P=0.01 % C=¤0.00 0.##=0 #,##0.0=0.0 0.0e+0=1.2e-4 00.00;-00.00;'zero'=zero
+123456789.125: =123456789.125 R=123456789.125 G=123456789.125 G3=1.23E+08 F=123456789.12 F0=123456789 F2=123456789.12 N2=123,456,789.12 E=1.234568E+008 e3=1.235e+008 P=12,345,678,912.50 % C=¤123,456,789.12 0.##=123456789.13 #,##0.0=123,456,789.1 0.0e+0=1.2e+8 00.00;-00.00;'zero'=123456789.13
+1E+21: =1E+21 R=1E+21 G=1E+21 G3=1E+21 F=1000000000000000000000.00 F0=1000000000000000000000 F2=1000000000000000000000.00 N2=1,000,000,000,000,000,000,000.00 E=1.000000E+021 e3=1.000e+021 P=100,000,000,000,000,000,000,000.00 % C=¤1,000,000,000,000,000,000,000.00 0.##=1000000000000000000000 #,##0.0=1,000,000,000,000,000,000,000.0 0.0e+0=1.0e+21 00.00;-00.00;'zero'=1000000000000000000000.00
+1E-07: =1E-07 R=1E-07 G=1E-07 G3=1E-07 F=0.00 F0=0 F2=0.00 N2=0.00 E=1.000000E-007 e3=1.000e-007 P=0.00 % C=¤0.00 0.##=0 #,##0.0=0.0 0.0e+0=1.0e-7 00.00;-00.00;'zero'=zero
+NaN: =NaN R=NaN G=NaN G3=NaN F=NaN F0=NaN F2=NaN N2=NaN E=NaN e3=NaN P=NaN C=NaN 0.##=NaN #,##0.0=NaN 0.0e+0=NaN 00.00;-00.00;'zero'=NaN
+Infinity: =Infinity R=Infinity G=Infinity G3=Infinity F=Infinity F0=Infinity F2=Infinity N2=Infinity E=Infinity e3=Infinity P=Infinity C=Infinity 0.##=Infinity #,##0.0=Infinity 0.0e+0=Infinity 00.00;-00.00;'zero'=Infinity
+-Infinity: =-Infinity R=-Infinity G=-Infinity G3=-Infinity F=-Infinity F0=-Infinity F2=-Infinity N2=-Infinity E=-Infinity e3=-Infinity P=-Infinity C=-Infinity 0.##=-Infinity #,##0.0=-Infinity 0.0e+0=-Infinity 00.00;-00.00;'zero'=-Infinity
+-0.0001: =-0.0001 R=-0.0001 G=-0.0001 G3=-0.0001 F=-0.00 F0=-0 F2=-0.00 N2=-0.00 E=-1.000000E-004 e3=-1.000e-004 P=-0.01 % C=(¤0.00) 0.##=-0 #,##0.0=-0.0 0.0e+0=-1.0e-4 00.00;-00.00;'zero'=zero
+decimal 0: 0.00 0.00 0.000E+000 0 0
+decimal 0.00: 0.00 0.00 0.000E+000 0 0
+decimal 1.50: 1.50 1.50 1.500E+000 1.5 1.5
+decimal -1234.5678: -1234.57 -1,234.57 -1.235E+003 -1234.6 -1234.6
+decimal 79228162514264337593543950335: 79228162514264337593543950335.00 79,228,162,514,264,337,593,543,950,335.00 7.923E+028 7.9228E+28 79228162514264337593543950335
+decimal 0.0000000000000000000000000001: 0.00 0.00 1.000E-028 1E-28 0
+custom: ~12 34 567,89 12 34 567 ~42 ~5,5 1,00E#020 ~12.50 EUR 50.00 pct
+custom format: ~1 1 234,6    ~0,50
+parse custom: -12 -1234.5

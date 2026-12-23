@@ -189,7 +189,8 @@ Default interface methods are implemented but not tested: the corlib does not de
 - Costs paid on every execution, found by reading:
   - `bind_runtime_field` scans the field lists of the object's type hierarchy on every `ldfld`, `ldflda` and `stfld`
     (`exec.c`).
-  - Every virtual call does a hash lookup in `iron_domain_is_type_descriptor` (`exec.c`).
+  - Every virtual call on a reference that may be a `System.Type` tests `iron_domain_is_type_descriptor` (`exec.c`), an
+    inline pointer-set lookup of about 20 instructions (gc-memory.md H10).
 - Fix: sections 5.1 and 5.2.
 
 ### [low] RVA statics keep the file's byte order

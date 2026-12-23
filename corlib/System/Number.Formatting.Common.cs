@@ -794,11 +794,8 @@ namespace System
                 }
                 else
                 {
-                    do
-                    {
-                        vlb.Append((char)(digits[dig] != 0 ? (char)(digits[dig++]) : '0'));
-                    }
-                    while (--digPos > 0);
+                    dig += vlb.AppendDigits(digits, dig, digPos);
+                    digPos = 0;
                 }
             }
             else
@@ -812,19 +809,12 @@ namespace System
                 if ((digPos < 0) && (nMaxDigits > 0))
                 {
                     int zeroes = Math.Min(-digPos, nMaxDigits);
-                    for (int i = 0; i < zeroes; i++)
-                    {
-                        vlb.Append((char)('0'));
-                    }
+                    vlb.Append('0', zeroes);
                     digPos += zeroes;
                     nMaxDigits -= zeroes;
                 }
 
-                while (nMaxDigits > 0)
-                {
-                    vlb.Append((char)((digits[dig] != 0) ? (char)(digits[dig++]) : '0'));
-                    nMaxDigits--;
-                }
+                vlb.AppendDigits(digits, dig, nMaxDigits);
             }
         }
 
@@ -860,16 +850,16 @@ namespace System
             byte[] digits = number.Digits;
             int dig = 0;
 
-            vlb.Append((char)((digits[dig] != 0) ? (char)(digits[dig++]) : '0'));
+            dig += vlb.AppendDigits(digits, dig, 1);
 
             if (nMaxDigits != 1) // For E0 we would like to suppress the decimal point
             {
                 vlb.Append(info.NumberDecimalSeparator);
             }
 
-            while (--nMaxDigits > 0)
+            if (nMaxDigits > 1)
             {
-                vlb.Append((char)((digits[dig] != 0) ? (char)(digits[dig++]) : '0'));
+                vlb.AppendDigits(digits, dig, nMaxDigits - 1);
             }
 
             int e = number.Digits[0] == 0 ? 0 : number.Scale - 1;
@@ -918,11 +908,8 @@ namespace System
 
             if (digPos > 0)
             {
-                do
-                {
-                    vlb.Append((char)((digits[dig] != 0) ? (char)(digits[dig++]) : '0'));
-                }
-                while (--digPos > 0);
+                dig += vlb.AppendDigits(digits, dig, digPos);
+                digPos = 0;
             }
             else
             {
@@ -933,16 +920,14 @@ namespace System
             {
                 vlb.Append(info.NumberDecimalSeparator);
 
-                while (digPos < 0)
+                if (digPos < 0)
                 {
-                    vlb.Append((char)('0'));
-                    digPos++;
+                    vlb.Append('0', -digPos);
+                    digPos = 0;
                 }
 
-                while (digits[dig] != 0)
-                {
-                    vlb.Append((char)(digits[dig++]));
-                }
+                // The digits end at DigitsCount (upstream's NumberBuffer.CheckConsistency).
+                vlb.AppendDigits(digits, dig, number.DigitsCount - dig);
             }
 
             if (scientific)
@@ -986,11 +971,9 @@ namespace System
             byte[] digits = number.Digits;
             int dig = 0;
 
-            int i = 0;
-            while (i < pos && digits[dig + (i)] != '\0')
-            {
-                i++;
-            }
+            // The digits end at DigitsCount (upstream's NumberBuffer.CheckConsistency), so the scan of upstream for the
+            // zero byte before pos stops at the smaller of the two.
+            int i = pos <= 0 ? 0 : Math.Min(pos, number.DigitsCount);
 
             if ((i == pos) && ShouldRoundUp(digits, dig, i, number.Kind, isCorrectlyRounded))
             {

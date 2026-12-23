@@ -71,7 +71,7 @@ iron_result_t icall_GC_SuppressFinalize(
 
     obj = args[0].value.obj;
     if (!obj) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "ArgumentNullException");
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "SuppressFinalize requires a non-null object (GC.cs checks it)");
     }
 
     if (!iron_domain_is_type_descriptor(ctx->domain, obj)) {
@@ -98,7 +98,7 @@ iron_result_t icall_GC_ReRegisterForFinalize(iron_exec_context_t *ctx,
 
     obj = args[0].value.obj;
     if (!obj) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "ArgumentNullException");
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ReRegisterForFinalize requires a non-null object (GC.cs checks it)");
     }
 
     if (!iron_domain_is_type_descriptor(ctx->domain, obj) && !iron_gc_reregister_finalize(&ctx->gc, obj)) {

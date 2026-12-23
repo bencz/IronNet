@@ -393,6 +393,44 @@ TEST(hashmap)
 
 /* Many keys through growth, then removal of every third one: backward-shift deletion must keep every probe run
  * reachable, and the slot iteration must see exactly the live entries. */
+/* The pointer set: members found, others not, removal keeps every other member of a probe run reachable (runs wrap
+ * around the end of the array once it is crowded), and growth keeps every member. */
+TEST(pointer_set)
+{
+    static iron_u64 storage[3000];
+    iron_pointer_set_t set;
+    iron_u32 i;
+
+    iron_pointer_set_init(&set, iron_system_allocator());
+    ASSERT(!iron_pointer_set_contains(&set, &storage[0]));
+    ASSERT(!iron_pointer_set_add(&set, NULL));
+    for (i = 0; i < 2000; i++) {
+        ASSERT(iron_pointer_set_add(&set, &storage[i]));
+    }
+    ASSERT(iron_pointer_set_add(&set, &storage[7]));
+    ASSERT_EQ(set.count, 2000u);
+    for (i = 0; i < 3000; i++) {
+        ASSERT_EQ(iron_pointer_set_contains(&set, &storage[i]), i < 2000);
+    }
+    for (i = 0; i < 2000; i += 2) {
+        iron_pointer_set_remove(&set, &storage[i]);
+    }
+    iron_pointer_set_remove(&set, &storage[2500]);
+    ASSERT_EQ(set.count, 1000u);
+    for (i = 0; i < 3000; i++) {
+        ASSERT_EQ(iron_pointer_set_contains(&set, &storage[i]), i < 2000 && (i % 2) == 1);
+    }
+    for (i = 0; i < 2000; i += 2) {
+        ASSERT(iron_pointer_set_add(&set, &storage[i]));
+    }
+    for (i = 0; i < 2000; i++) {
+        ASSERT(iron_pointer_set_contains(&set, &storage[i]));
+    }
+    iron_pointer_set_destroy(&set);
+    ASSERT_EQ(set.count, 0u);
+    ASSERT(!iron_pointer_set_contains(&set, &storage[1]));
+}
+
 TEST(hashmap_many_keys)
 {
     iron_hashmap_t map;
@@ -929,6 +967,106 @@ TEST(gc_handle_table)
     iron_domain_destroy(domain);
 }
 
+/* The roots a test reports through the root visitor (gc_root_visitor_reports). */
+typedef struct test_visitor_roots {
+    void *reference;
+    void *interior;
+    void *end_pointer;
+    void *outside;
+    void *value_storage;
+    iron_runtime_type_t *value_type;
+} test_visitor_roots_t;
+
+static void test_report_roots(const iron_gc_root_visitor_t *visitor, void *user_data)
+{
+    test_visitor_roots_t *roots = (test_visitor_roots_t *)user_data;
+
+    visitor->reference(visitor->context, &roots->reference);
+    visitor->interior(visitor->context, roots->interior);
+    visitor->interior(visitor->context, roots->end_pointer);
+    visitor->interior(visitor->context, roots->outside);
+    visitor->value(visitor->context, roots->value_storage, roots->value_type);
+}
+
+/* The three callbacks of the root visitor (docs/design/gc.md section 6.1), driven through the embedder's root scanner:
+ * a reference slot, a managed pointer into an object and one just past its end keep their objects, a managed pointer
+ * outside the heap is ignored, and value-type storage keeps what its reference field holds, through the field
+ * metadata and then through the descriptor. */
+TEST(gc_root_visitor_reports)
+{
+    static iron_runtime_type_t object_type, ref_struct;
+    static iron_runtime_field_t ref_field;
+    static iron_runtime_field_t *ref_fields[1];
+    static int outside_heap;
+    iron_domain_t *domain;
+    iron_domain_config_t domain_config;
+    iron_exec_context_t *ctx;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    test_visitor_roots_t roots;
+    iron_gc_handle_t *weak[5];
+    void *objects[5];
+    void *value_storage[2];
+    iron_u32 pass;
+    iron_u32 i;
+
+    memset(&object_type, 0, sizeof(object_type));
+    object_type.kind = IRON_KIND_CLASS;
+    memset(&ref_field, 0, sizeof(ref_field));
+    ref_field.field_type = &object_type;
+    ref_field.offset = sizeof(void *);
+    ref_fields[0] = &ref_field;
+    memset(&ref_struct, 0, sizeof(ref_struct));
+    ref_struct.kind = IRON_KIND_VALUETYPE;
+    ref_struct.fields = ref_fields;
+    ref_struct.field_count = 1;
+    ref_struct.layout_computed = IRON_TRUE;
+    ref_struct.load_level = IRON_LOAD_COMPLETE;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-visitor";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < 5; i++) {
+            objects[i] = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+            ASSERT(objects[i] != NULL);
+            weak[i] = iron_gc_handle_alloc(&ctx->gc, objects[i], IRON_GC_HANDLE_WEAK);
+            ASSERT(weak[i] != NULL);
+        }
+        value_storage[0] = objects[4];
+        value_storage[1] = objects[3];
+        roots.reference = objects[0];
+        roots.interior = (iron_u8 *)objects[1] + 8;
+        roots.end_pointer = (iron_u8 *)objects[2] + 32;
+        roots.outside = &outside_heap;
+        roots.value_storage = value_storage;
+        roots.value_type = &ref_struct;
+        iron_gc_set_root_scanner(&ctx->gc, test_report_roots, &roots);
+        iron_gc_collect(&ctx->gc);
+        for (i = 0; i < 4; i++) {
+            ASSERT(iron_gc_handle_get_target(weak[i]) == objects[i]);
+        }
+        ASSERT(iron_gc_handle_get_target(weak[4]) == NULL);
+        ASSERT_EQ(ctx->gc.stats.object_count, 4u);
+
+        iron_gc_set_root_scanner(&ctx->gc, NULL, NULL);
+        iron_gc_collect(&ctx->gc);
+        ASSERT_EQ(ctx->gc.stats.object_count, 0u);
+        for (i = 0; i < 5; i++) {
+            iron_gc_handle_free(&ctx->gc, weak[i]);
+        }
+        if (pass == 0) {
+            ASSERT(IRON_RESULT_OK(iron_gc_type_prepare(iron_system_allocator(), &ref_struct)));
+            ASSERT(ref_struct.gc_descriptor != NULL);
+        }
+    }
+    iron_gc_type_release(iron_system_allocator(), &ref_struct);
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
+}
+
 /* iron_gc_type_contains_references, CoreCLR's ContainsGCPointers rule behind Marshal.IsPinnable: true when an instance
  * field, inherited or inside an embedded struct, holds a reference, or an array's elements do; checked from field
  * metadata (no descriptor built) and from the descriptor iron_gc_type_prepare builds. */
@@ -1228,6 +1366,7 @@ int main(void)
     RUN_TEST(string_builder_caller_buffer);
     RUN_TEST(hashmap);
     RUN_TEST(hashmap_many_keys);
+    RUN_TEST(pointer_set);
     printf("\n");
     
     printf("Type Tests:\n");
@@ -1248,6 +1387,7 @@ int main(void)
     RUN_TEST(gc_marks_deep_chain);
     RUN_TEST(gc_handle_table);
     RUN_TEST(gc_type_contains_references);
+    RUN_TEST(gc_root_visitor_reports);
     RUN_TEST(leave_full_width_displacement);
     RUN_TEST(leave_operand_validation);
     RUN_TEST(endfinally_requires_active_handler);

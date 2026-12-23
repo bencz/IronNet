@@ -52,7 +52,14 @@ class GCHandleTest
         T("set pinned non-pinnable", () => { var h = GCHandle.Alloc(new int[1], GCHandleType.Pinned); try { h.Target = new R(); return "ok"; } finally { h.Free(); } });
         T("set pinned null", () => { var h = GCHandle.Alloc(new int[1], GCHandleType.Pinned); try { h.Target = null; return h.AddrOfPinnedObject() == IntPtr.Zero; } finally { h.Free(); } });
         T("set normal R", () => { var h = GCHandle.Alloc(null); try { h.Target = new R(); return h.Target.GetType().Name; } finally { h.Free(); } });
-        T("equality", () => { var h = GCHandle.Alloc(1); var g = GCHandle.FromIntPtr(GCHandle.ToIntPtr(h)); bool r = h == g && h.Equals(g) && h.Equals((object)g) && !(h != g) && h.GetHashCode() == g.GetHashCode() && !h.Equals(null) && !h.Equals(1); h.Free(); return r; });
+        T("equality", () =>
+        {
+            var h = GCHandle.Alloc(1);
+            var g = GCHandle.FromIntPtr(GCHandle.ToIntPtr(h));
+            bool r = h == g && h.Equals(g) && h.Equals((object)g) && !(h != g) && h.GetHashCode() == g.GetHashCode() && !h.Equals(null) && !h.Equals(1);
+            h.Free();
+            return r;
+        });
         T("default eq", () => default(GCHandle) == new GCHandle() && default(GCHandle).GetHashCode() == 0);
         T("normal target", () => { var h = GCHandle.Alloc("x"); var t = h.Target; h.Free(); return t; });
         T("weak alive target", () => { object o = "y"; var h = GCHandle.Alloc(o, GCHandleType.WeakTrackResurrection); var t = h.Target; h.Free(); return t; });

@@ -28,9 +28,9 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - **Monitors are fat-only.** Each locked object gets a malloc'd mutex plus two condvars, behind a global lookup lock,
   and the GIL is dropped and retaken even when uncontended. `Wait` reports "signaled" after a timeout; misuse errors
   kill the process instead of throwing.
-- **Absent from the area:** ThreadPool, Timer, `Volatile`, `SpinWait`, the `*Slim` primitives,
-  `WaitAny`/`WaitAll`, `Interrupt`, and safepoints. Finalizers run on a runtime finalizer thread
-  ([design/gc.md](../design/gc.md) section 8).
+- **Absent from the area:** `Volatile`, `SpinWait`, the `*Slim` primitives, `WaitAny`/`WaitAll`, `Interrupt`,
+  `TaskScheduler`, `ExecutionContext`, and safepoints (section 3). The thread pool and timers are managed corlib code;
+  finalizers run on a runtime finalizer thread ([design/gc.md](../design/gc.md) section 8).
 - **Platform layer is small and sound.** The build selects one OS backend (`src/platform/posix`, `windows`) and one
   compiler backend (`gnu`, `msvc`); the Windows backend compiles and runs with mingw for both word sizes. The LE readers
   are inline, byte-wise and correct on every byte order and alignment. Weak spots: every atomic is seq_cst, and timed
@@ -70,7 +70,8 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   object lives only while managed code references it, and the collector clears the context's pointer to it when it
   dies (`gc_forget_dead_threads`).
 - The native thread is joined by `Join` (`iron_thread_ctx_join`) or, once it has stopped, by the next
-  `iron_thread_ctx_start` (`join_stopped_native_threads`), so its stack is unmapped; both join under `thread_lock`.
+  `iron_thread_ctx_start` (`join_stopped_native_threads`, which walks only the list of stopped threads not joined yet,
+  `stopped_threads`), so its stack is unmapped; both join under `thread_lock`.
   `examples/ThreadUnjoinedChurnTest.cs` runs 500 threads nobody joins, then `Task.Run`, `ContinueWith` and
   `await Task.Yield()` churn; a `-m32` build used to fail it when thread creation ran out of address space.
 - Repro P18b (`examples/ThreadContextReleaseTest.cs`): 200 finished and joined threads each capturing a finalizable
@@ -113,8 +114,7 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - Category: correctness. Status: **CONFIRMED** by reading.
 - `Monitor.Exit` without `Enter` raises `SynchronizationLockException`, and `Thread.Start` on a finished thread or
   `Join` on an unstarted one raises `ThreadStateException`, as .NET does. Still wrong, checked against .NET 10:
-  - `Monitor.Enter(null)` and `GC.SuppressFinalize(null)` / `ReRegisterForFinalize(null)` raise
-    `NullReferenceException` (.NET: `ArgumentNullException`, parameter `obj`).
+  - `Monitor.Enter(null)` raises `NullReferenceException` (.NET: `ArgumentNullException`, parameter `obj`).
   - `Thread.Sleep(-2)` raises `ArgumentException` (.NET: `ArgumentOutOfRangeException` for `millisecondsTimeout`);
     `Sleep(TimeSpan)` and `Join(TimeSpan)` do not check their range. The corlib's argument exceptions also lack
     `ParamName`, `ActualValue` and the .NET message format (`managed-corlib.md`).
@@ -236,28 +236,46 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 
 ## 3. Missing features against ECMA-335 and .NET Standard 2.0
 
+Checked with `tools/ApiAudit` against .NET Standard 2.0. `ThreadPool` queueing, `Timer`, `Monitor` and
+`Interlocked` are complete.
+
 **Thread**
-- `Priority` has no effect; `ThreadState`, `Interrupt`, `Yield`, `SpinWait`, `MemoryBarrier`,
-  `VolatileRead`/`VolatileWrite`, `IsThreadPoolThread`, `maxStackSize` constructors,
-  `CurrentCulture`/`CurrentUICulture`, `ExecutionContext`, data slots, `Join(TimeSpan)`, apartment state,
-  `ThreadInterruptedException`, `ThreadStartException`, `ThreadAbortException` are absent.
+- `Priority` has no effect. Absent: `ThreadState` (and its enum), `Interrupt`, `ThreadInterruptedException`, `Yield`,
+  `SpinWait`, `MemoryBarrier`, `VolatileRead`/`VolatileWrite`, `IsThreadPoolThread`, the `maxStackSize` constructors,
+  `ExecutionContext`, data slots, apartment state, `Abort`/`ResetAbort`/`Suspend`/`Resume` (which throw
+  `PlatformNotSupportedException` on .NET), `ThreadAbortException`, `ThreadStartException`,
+  `ThreadExceptionEventArgs`/`Handler`, `Begin`/`EndCriticalRegion`, `Begin`/`EndThreadAffinity`, `CurrentPrincipal`,
+  `GetDomain`/`GetDomainID`.
 - Native thread name, CPU count and stack size are never applied.
 
-**Monitor, Interlocked, Volatile**
-- `Monitor.IsEntered`, `Wait(object, TimeSpan)`, `TryEnter(..., ref bool)` with timeouts, `lockTaken` validation.
-- `Interlocked` for `float`, `double`, `IntPtr` and generic `T`.
+**Volatile and prefixes**
 - The whole `Volatile` class.
 - `volatile.` and `unaligned.` prefixes on field and indirect access.
 
 **Wait handles and primitives**
-- `WaitHandle.WaitAny`, `WaitAll`, `SignalAndWait`, `SafeWaitHandle`, named handles, `AbandonedMutexException`,
-  `SemaphoreFullException`.
-- `SemaphoreSlim`, `ManualResetEventSlim`, `ReaderWriterLockSlim`, `CountdownEvent`, `Barrier`, `SpinLock`, `SpinWait`,
-  `Lazy<T>`, `LazyInitializer`, `ThreadLocal<T>`, `AsyncLocal<T>`.
+- `WaitHandle.WaitAny`, `WaitAll`, `SignalAndWait`, the `exitContext` overloads of `WaitOne`, `Handle`,
+  `SafeWaitHandle`, `InvalidHandle`; named `EventWaitHandle`, `Mutex` and `Semaphore` with `OpenExisting` and
+  `TryOpenExisting`; `AbandonedMutexException`, `SemaphoreFullException`, `WaitHandleCannotBeOpenedException`,
+  `WaitHandleExtensions`.
+- `SpinWait`, `SpinLock`, `SemaphoreSlim`, `ManualResetEventSlim`, `ReaderWriterLockSlim`, `ReaderWriterLock` (with
+  `LockCookie`), `LockRecursionPolicy`, `LockRecursionException`, `CountdownEvent`, `Barrier`,
+  `BarrierPostPhaseException`, `ThreadLocal<T>`, `LazyInitializer`.
 
 **Scheduling**
-- `ThreadPool` (including `RegisterWaitForSingleObject`), `Timer`, `TaskScheduler`, `TaskFactory`, `ExecutionContext`
-  flow.
+- `ThreadPool.RegisterWaitForSingleObject` and `UnsafeRegisterWaitForSingleObject` (with `RegisteredWaitHandle` and
+  `WaitOrTimerCallback`), `BindHandle`, `UnsafeQueueNativeOverlapped`, `ThreadPoolBoundHandle`, `Overlapped`,
+  `NativeOverlapped`, `PreAllocatedOverlapped`, `IOCompletionCallback`.
+- `TaskScheduler` (custom schedulers, `Current`, `Default`, `FromCurrentSynchronizationContext`,
+  `UnobservedTaskException`), `ConcurrentExclusiveSchedulerPair`, `TaskFactory`, `TaskFactory<T>`,
+  `TaskContinuationOptions`, `Parallel` and its option, state and result types. On `Task`: the constructors taking
+  `TaskCreationOptions`, `Start(TaskScheduler)`, `RunSynchronously(TaskScheduler)`, `Id`, `CurrentId`,
+  `CreationOptions`, `Factory`, `Dispose`, and the `ContinueWith` overloads with options or a scheduler; most of
+  `Task<T>`'s constructors and `ContinueWith` overloads.
+- `ExecutionContext`, `AsyncFlowControl`, `ContextCallback`, `AsyncLocal<T>`, `CompressedStack`,
+  `HostExecutionContext`.
+- `SynchronizationContext` wait notification (`Wait`, `WaitHelper`, `IsWaitNotificationRequired`,
+  `SetWaitNotificationRequired`); the `CancellationToken.Register` overloads taking
+  `Action<object, CancellationToken>`; `CancellationTokenSource.Dispose(bool)`.
 
 **Runtime**
 - Safepoints and thread suspension, unhandled-exception policy.

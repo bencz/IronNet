@@ -27,26 +27,6 @@ Reviewed at commit 435832d (branch v2). Host: Fedora 45 x86-64, GCC 16.2.1, Clan
 
 ## 2. Findings
 
-### [HIGH] Big-endian: byrefs to primitive locals/arguments read the wrong bytes for sub-int types
-- Category: portability/endianness. CONFIRMED by reading and by a freestanding BE model run under `qemu-m68k-static`
-  (reads 0 instead of 200).
-- `exec.c:1046-1055`: `ldloca`/`ldarga` on a primitive slot push `byref.ptr = &slot->value`, the address of the union.
-- Consumers that copy the first N bytes of that union:
-  - `ldind.i1/u1/i2/u2` (`exec.c:3410-3447`, via `read_storage_element` at `1889`).
-  - Boxing through a byref (`exec.c:2602`, then `iron_gc_box`).
-  - `store_storage_value` and `store_stack_slot_value` byref branches (`exec.c:2330-2333`, `2686-2692`).
-  - `iron_corlib_value_argument_data` (`src/corlib/value.c:45-49`).
-- bool/byte/sbyte/char/short/ushort and sub-int enums are stored in slots as a 32-bit `i32`. On BE the first byte is the
-  most significant one.
-- Scenario on s390x/ppc64/mips-be: `byte b = 200; Read(ref b)` gives 0. `b.ToString()`, `c.ToString()`,
-  `flag.ToString()` and `smallEnum.ToString()` go through the same path. `stind` is correct because it consults
-  `byref.stack_slot`.
-- The probe `RefSmall.cs` passes on LE and should become a regression test.
-- Fix: keep locals and arguments in a per-frame byte buffer with their true size and offset (the eval stack keeps
-  widened values). Then byrefs are plain pointers on every endianness and the `stack_slot` side channel disappears. This
-  is also the faster design. Stop-gap: make `ldind`, box and the byref copy paths consult `stack_value_addressed_slot`
-  as `stind` already does.
-
 ### [HIGH] Native-int arithmetic is wrong on all platforms; union members are read against the tag
 - Category: portability/word-size. CONFIRMED on x64 and i686.
 - Native ints have two representations: `IRON_VAL_PTR` when loaded from storage (`exec.c:1955`), and `I64`/`I32` after
@@ -171,7 +151,6 @@ Verdicts: OK = safe on BE and strict alignment. BE = wrong on big-endian. W = wo
 | corlib C# | Pointer reinterpretations between same-size types (`Math.cs`, `Double.cs`, `Single.cs`, `Interlocked.cs`), byte-order neutral | OK |
 | `exec.c:1889-1964`, `2151-2198` | Field, array and indirect access via `memcpy` of true-size values | OK |
 | `exec.c:5317-5489` | `ldelem.*`/`stelem.*` via `memcpy` | OK |
-| `exec.c:1046-1055` plus consumers | Byref to primitive slot is the union address | BE for sub-int types |
 | `exec.c:2351`, `2711`; `value.c:45-49` | Raw copy from `&value->value` | BE when the target is narrower than the tag (PLAUSIBLE) |
 | `exec.c:4552-4796` | Arithmetic on `PTR`-tagged native ints | W, wrong on all platforms |
 | `exec.c:5286`, `4745-4773` | `newarr` length and shift count read `.i32` | BE on 64-bit; LE truncates |
@@ -242,7 +221,7 @@ One build system:
   `IRON_SANITIZE=address;undefined` and `IRON_FUZZ`.
 
 Pass/fail criteria:
-- Turn this review's probes into tests: `NativeInt`, `FloatConv`, `RefSmall`, `RvaStatic`, `DeepRec`, `Wrap`.
+- Turn this review's probes into tests: `NativeInt`, `FloatConv`, `RvaStatic`, `DeepRec`, `Wrap`.
 - Split `tests/test_main.c` so each case is its own CTest.
 
 Warning flags, with unique diagnostic counts today (GCC 16, all POSIX sources):
@@ -305,8 +284,6 @@ compiled with `csc -nostdlib -r:corlib.dll -unsafe+ -runtimemetadataversion:v4.0
   `F|G`, `F^G`, `F>>1` for `0x100000001` and `0x100000003`.
 - `FloatConv`: a `static double D` / `static float S` assigned at run time, then `unchecked((int)D)`, `(long)D`,
   `(uint)D` for 1e20; `(byte)D`, `(ulong)D` for -1.0; `(int)D` for NaN; `(int)S`, `(short)S` for 3e10f.
-- `RefSmall`: locals `byte 200`, `short -2`, `char 'A'`, `bool true`, `enum : byte` passed by `ref` to methods that
-  return the value, plus `.ToString()` on each and `new int[(long)3].Length`.
 - `RvaStatic`: `byte* p = stackalloc byte[] { 1, ..., 12 };` and sum the twelve bytes (expect 78).
 - `DeepRec`: the `Depth` function quoted in the first finding, called with 200, 5000 and 200000.
 - `Wrap`: `Interlocked.Increment` on `int.MaxValue` and `long.MaxValue`, `Decrement` on `int.MinValue`, `Add(ref

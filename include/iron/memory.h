@@ -283,6 +283,48 @@ IRON_API iron_bool iron_hashmap_set(iron_hashmap_t *map, const void *key,
 IRON_API iron_bool iron_hashmap_remove(iron_hashmap_t *map, const void *key);
 IRON_API void iron_hashmap_clear(iron_hashmap_t *map);
 
+/* The hash of an address: Fibonacci hashing of the address without its alignment bits, folded to 32 bits. */
+static inline iron_u32 iron_pointer_hash(const void *pointer)
+{
+    iron_u64 mixed = ((iron_u64)(uintptr_t)pointer >> 3) * UINT64_C(0x9E3779B97F4A7C15);
+
+    return (iron_u32)(mixed >> 32) ^ (iron_u32)mixed;
+}
+
+/* A set of addresses (never NULL): open addressing with linear probing over a power-of-two array at most half full, so
+ * a lookup that misses (the common case of a membership test) probes about 2.5 slots on average; NULL marks an empty
+ * slot. Removal shifts the rest of the probe run back, so no tombstones exist and a lookup stops at the first empty
+ * slot. */
+typedef struct iron_pointer_set {
+    iron_allocator_t *allocator;
+    const void **slots;
+    iron_size capacity;
+    iron_size count;
+} iron_pointer_set_t;
+
+static inline iron_bool iron_pointer_set_contains(const iron_pointer_set_t *set, const void *pointer)
+{
+    iron_size mask;
+    iron_size index;
+
+    if (set->count == 0 || !pointer) {
+        return IRON_FALSE;
+    }
+    mask = set->capacity - 1;
+    for (index = iron_pointer_hash(pointer) & mask; set->slots[index]; index = (index + 1) & mask) {
+        if (set->slots[index] == pointer) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+IRON_API void iron_pointer_set_init(iron_pointer_set_t *set, iron_allocator_t *allocator);
+IRON_API void iron_pointer_set_destroy(iron_pointer_set_t *set);
+/* Adds pointer (present already: nothing changes); IRON_FALSE when the set cannot grow or pointer is NULL. */
+IRON_API iron_bool iron_pointer_set_add(iron_pointer_set_t *set, const void *pointer);
+IRON_API void iron_pointer_set_remove(iron_pointer_set_t *set, const void *pointer);
+
 /* Common hash functions */
 IRON_API iron_u32 iron_hash_bytes(const void *data, iron_size size);
 IRON_API iron_u32 iron_hash_string(const void *key, iron_size key_size);

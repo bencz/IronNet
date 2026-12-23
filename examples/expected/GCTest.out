@@ -4,4 +4,8 @@ Allocating objects...
 Memory after allocation is non-negative: True
 Forcing GC collection...
 Memory after GC is non-negative: True
+SuppressFinalize(null): ArgumentNullException obj
+ReRegisterForFinalize(null): ArgumentNullException obj
+GetGeneration(object)(null): ArgumentNullException obj
+KeepAlive(null): no exception
 === GC Test Complete ===

@@ -1,3 +1,12 @@
+dog into Dog[]: stored Dog
+puppy into Dog[]: stored Puppy
+animal into Dog[]: ArrayTypeMismatchException
+dog into Puppy[]: ArrayTypeMismatchException
+null into Puppy[]: stored null
+dog into Animal[]: stored Dog
+type into string[]: ArrayTypeMismatchException
+type into Type[]: stored System.Int32
+type into object[]: stored System.String
 string[] is IList<object>: True
 string[] is ICollection<IComparable>: True
 int[] is IList<object>: False

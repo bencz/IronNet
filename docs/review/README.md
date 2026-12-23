@@ -51,4 +51,3 @@ Most severe findings, grouped by the defect they share (CONFIRMED unless marked 
 | No method preparation: IL decoded and dispatched per instruction | Hundreds of native instructions per IL op | perf-interpreter, type-system |
 | Value types are separate GC objects on the evaluation stack | 7 allocations per struct copy chain; async state machines pay it | perf-interpreter, gc-memory |
 | Native-int arithmetic | Wrong values on every platform | portability, interpreter-semantics |
-| Byrefs to sub-int32 locals point at the start of a 32-bit slot (PLAUSIBLE: code reading and a freestanding model only) | Wrong byte read on big-endian | portability, interpreter-semantics, perf-interpreter |

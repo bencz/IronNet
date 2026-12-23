@@ -91,11 +91,11 @@ Reports: [type-system](review/type-system.md), [pe-metadata](review/pe-metadata.
 
 Reports: [perf-interpreter](review/perf-interpreter.md), sections 4 and 5;
 [interpreter-semantics](review/interpreter-semantics.md), section 4. Design: [design/ironir.md](design/ironir.md),
-which also gives the migration order. State: migration steps 1 and 2 and the object-reference part of step 3 are in
-(the front end, the translator, the loop, the frame stack and the precise root maps, for static and instance methods
-over numbers and object references without exception clauses, beside the old interpreter, selected with `--engine`);
-items 1 to 3 below are done for that subset only. Next is the rest of step 3 (managed pointers and value types in
-frames, delegates, thread statics), then step 4 (exception clauses).
+which also gives the migration order. State: migration steps 1 and 2 and the object-reference and managed-pointer
+parts of step 3 are in (the front end, the translator, the loop, the frame stack and the precise root maps, for static
+and instance methods over numbers, object references and managed pointers without exception clauses, beside the old
+interpreter, selected with `--engine`); items 1 to 3 below are done for that subset only. Next is the rest of step 3
+(value types in frames, delegates, thread statics), then step 4 (exception clauses).
 
 1. Preparation pass: basic blocks, abstract stack typing, validation (operands, branch targets, stack depth, value
    categories, entry into exception regions, prefix combinations, `InvalidProgramException`), resolved operands
@@ -118,13 +118,13 @@ token resolution leaves the hot path.
 ## Stage 3: memory manager
 
 Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.md](design/gc.md) (reviewed;
-steps 1 to 3 implemented), which also gives the migration order.
+steps 1 to 4 implemented), which also gives the migration order.
 
 1. Two-word object header (method table, sync word with thin lock, hash or monitor index); precomputed GC descriptors.
 2. Size-class heap in aligned chunks, thread-local allocation, O(1) address-to-object lookup, large-object space,
    explicit mark stack, lazy sweep, adaptive pacing, catchable `OutOfMemoryException`.
 3. Precise roots from the Stage 2 frame maps; statics registry; handle table with `GCHandle`, `WeakReference`,
-   `ConditionalWeakTable`.
+   `ConditionalWeakTable`. The statics registry, the handle table, `GCHandle` and `WeakReference` are implemented.
 4. Finalizer thread with a ready queue and `GC.WaitForPendingFinalizers`; no managed code inside the collector.
 5. Sticky-mark generational collection with a card-marking barrier; parallel marking.
 

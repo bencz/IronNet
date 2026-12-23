@@ -1,3 +1,9 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/coreclr/System.Private.CoreLib/src/System/GC.CoreCLR.cs
+// (the argument checks of GetGeneration, SuppressFinalize and ReRegisterForFinalize, and GetGeneration(WeakReference));
+// the rest is IronNet's own, over internal calls to its collector.
+
 using System.Runtime.CompilerServices;
 
 namespace System
@@ -72,14 +78,26 @@ namespace System
         /// <summary>
         /// Requests that the system not call the finalizer for the specified object
         /// </summary>
+        public static void SuppressFinalize(object obj)
+        {
+            ArgumentNullException.ThrowIfNull(obj);
+            SuppressFinalizeInternal(obj);
+        }
+
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public static extern void SuppressFinalize(object obj);
+        private static extern void SuppressFinalizeInternal(object obj);
 
         /// <summary>
         /// Requests that the system call the finalizer for the specified object
         /// </summary>
+        public static void ReRegisterForFinalize(object obj)
+        {
+            ArgumentNullException.ThrowIfNull(obj);
+            ReRegisterForFinalizeInternal(obj);
+        }
+
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public static extern void ReRegisterForFinalize(object obj);
+        private static extern void ReRegisterForFinalizeInternal(object obj);
 
         /// <summary>
         /// Suspends the current thread until the thread that is processing the queue of finalizers has emptied that queue

@@ -1,0 +1,77 @@
+"0" Integer: 0 0 0 0 0 0 0 0 try 0 0
+"7" Integer: 7 7 7 7 7 7 7 7 try 7 7
+"-0" Integer: 0 0 0 0 0 0 0 0 try 0 0
+"+0" Integer: 0 0 0 0 0 0 0 0 try 0 0
+"-00" Integer: 0 0 0 0 0 0 0 0 try 0 0
+"000000000000000000000000000000042" Integer: 42 42 42 42 42 42 42 42 try 42 42
+"-1" Integer: -1 OverflowException -1 OverflowException -1 OverflowException -1 OverflowException try -1 no
+"+1" Integer: 1 1 1 1 1 1 1 1 try 1 1
+"127" Integer: 127 127 127 127 127 127 127 127 try 127 127
+"128" Integer: OverflowException 128 128 128 128 128 128 128 try 128 128
+"-128" Integer: -128 OverflowException -128 OverflowException -128 OverflowException -128 OverflowException try -128 no
+"-129" Integer: OverflowException OverflowException -129 OverflowException -129 OverflowException -129 OverflowException try -129 no
+"255" Integer: OverflowException 255 255 255 255 255 255 255 try 255 255
+"256" Integer: OverflowException OverflowException 256 256 256 256 256 256 try 256 256
+"32767" Integer: OverflowException OverflowException 32767 32767 32767 32767 32767 32767 try 32767 32767
+"32768" Integer: OverflowException OverflowException OverflowException 32768 32768 32768 32768 32768 try 32768 32768
+"-32768" Integer: OverflowException OverflowException -32768 OverflowException -32768 OverflowException -32768 OverflowException try -32768 no
+"-32769" Integer: OverflowException OverflowException OverflowException OverflowException -32769 OverflowException -32769 OverflowException try -32769 no
+"65535" Integer: OverflowException OverflowException OverflowException 65535 65535 65535 65535 65535 try 65535 65535
+"65536" Integer: OverflowException OverflowException OverflowException OverflowException 65536 65536 65536 65536 try 65536 65536
+"2147483647" Integer: OverflowException OverflowException OverflowException OverflowException 2147483647 2147483647 2147483647 2147483647 try 2147483647 2147483647
+"2147483648" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException 2147483648 2147483648 2147483648 try no 2147483648
+"-2147483648" Integer: OverflowException OverflowException OverflowException OverflowException -2147483648 OverflowException -2147483648 OverflowException try -2147483648 no
+"-2147483649" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException -2147483649 OverflowException try no no
+"4294967295" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException 4294967295 4294967295 4294967295 try no 4294967295
+"4294967296" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException 4294967296 4294967296 try no 4294967296
+"9223372036854775807" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException 9223372036854775807 9223372036854775807 try no 9223372036854775807
+"9223372036854775808" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException 9223372036854775808 try no 9223372036854775808
+"-9223372036854775808" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException -9223372036854775808 OverflowException try no no
+"-9223372036854775809" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException try no no
+"18446744073709551615" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException 18446744073709551615 try no 18446744073709551615
+"18446744073709551616" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException try no no
+"99999999999999999999999" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException try no no
+"99999999999999999999999x" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"99999999999999999999999 " Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException try no no
+"99999999999999999999999\u0000" Integer: OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException OverflowException try no no
+"12\u0000\u0000" Integer: 12 12 12 12 12 12 12 12 try 12 12
+"12\u0000x" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"12 \u0000" Integer: 12 12 12 12 12 12 12 12 try 12 12
+" \u0009\u000A\u000B\u000C\u000D12\u000D\u000A" Integer: 12 12 12 12 12 12 12 12 try 12 12
+"\u00A012" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"12\u00A0" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+" " Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"-" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"+" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"--1" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"+-1" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"- 1" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"1 2" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"1-" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"\u0661\u0662" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"\uFF11" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+" 12" None: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"12 " AllowLeadingWhite: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+" -12 " AllowTrailingWhite, AllowLeadingSign: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+" -12" AllowLeadingWhite, AllowLeadingSign: -12 OverflowException -12 OverflowException -12 OverflowException -12 OverflowException try -12 no
+"-12" None: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"neg12" Integer: -12 OverflowException -12 OverflowException -12 OverflowException -12 OverflowException try -12 no
+"pos12" Integer: 12 12 12 12 12 12 12 12 try 12 12
+"-12" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"+12" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"ne12" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"neg" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+" neg 12" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+" neg12 " Integer: -12 OverflowException -12 OverflowException -12 OverflowException -12 OverflowException try -12 no
+"negneg1" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"neg2147483648" Integer: OverflowException OverflowException OverflowException OverflowException -2147483648 OverflowException -2147483648 OverflowException try -2147483648 no
+"neg0" Integer: 0 0 0 0 0 0 0 0 try 0 0
+"\u221212" Integer: -12 OverflowException -12 OverflowException -12 OverflowException -12 OverflowException try -12 no
+"-12" Integer: -12 OverflowException -12 OverflowException -12 OverflowException -12 OverflowException try -12 no
+"+12" Integer: 12 12 12 12 12 12 12 12 try 12 12
+"\u2212" Integer: FormatException FormatException FormatException FormatException FormatException FormatException FormatException FormatException try no no
+"-5" Integer: 5 5 5 5 5 5 5 5 try 5 5
+"+5" Integer: -5 OverflowException -5 OverflowException -5 OverflowException -5 OverflowException try -5 no
+default culture: -42 9000000000 18446744073709551615
+enum: Wednesday -1 OverflowException

@@ -74,6 +74,15 @@ namespace System.Globalization
         // pairs as whole code points).
         private static bool MatchesIgnoreCase(string source, int position, string value)
         {
+            // Two ASCII code units are equal ignoring case only when equal or the same letter in both cases; rejecting
+            // here keeps the native call off the positions of a search that fail at the first code unit.
+            char first = value[0];
+            char at = source[position];
+            if (first != at && (first | at) < 0x80 && ((first | 0x20) != (at | 0x20) || (uint)((first | 0x20) - 'a') > 'z' - 'a'))
+            {
+                return false;
+            }
+
             int valueIndex = EqualsIgnoreCaseAsciiPrefix(value, 0, source, position, value.Length);
             int sourceIndex = position + valueIndex;
             while (valueIndex < value.Length)
@@ -152,9 +161,12 @@ namespace System.Globalization
             int first = 0;
             fixed (char* source = s)
             {
-                while (true)
+                while (first < length)
                 {
-                    first += SpanHelpers.IndexOfAsciiCaseChange(source + first, length - first, toUpper);
+                    if (source[first] < 0x80)
+                    {
+                        first += SpanHelpers.IndexOfAsciiCaseChange(source + first, length - first, toUpper);
+                    }
                     if (first == length)
                     {
                         break;
@@ -183,7 +195,10 @@ namespace System.Globalization
                 int index = first;
                 while (index < length)
                 {
-                    index += SpanHelpers.ChangeCaseAscii(source + index, destination + index, length - index, toUpper);
+                    if (source[index] < 0x80)
+                    {
+                        index += SpanHelpers.ChangeCaseAscii(source + index, destination + index, length - index, toUpper);
+                    }
                     if (index == length)
                     {
                         break;

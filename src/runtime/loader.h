@@ -16,6 +16,9 @@ iron_runtime_type_t *iron_assembly_find_type_counted(iron_assembly_t *assembly, 
 iron_assembly_t *iron_assembly_bind_reference(iron_assembly_t *assembly, iron_token_t token);
 iron_runtime_type_t *iron_assembly_resolve_type(iron_assembly_t *assembly, const char *namespace_, const char *name, iron_u32 hops);
 
+/* domain.c: makes room for one more type in the domain list *types of *capacity entries, count of them used. */
+iron_result_t iron_domain_reserve_type_list(iron_domain_t *domain, iron_runtime_type_t ***types, iron_u32 count, iron_u32 *capacity);
+
 /* domain.c: the set of live type descriptors, which tells a System.Type handle from other pointers. */
 iron_bool iron_domain_register_descriptor(iron_domain_t *domain, iron_runtime_type_t *type);
 void iron_domain_unregister_descriptor(iron_domain_t *domain, iron_runtime_type_t *type);

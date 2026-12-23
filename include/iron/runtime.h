@@ -133,7 +133,7 @@ struct iron_domain {
     /* Type caches */
     iron_hashmap_t type_cache;        /* Full name -> TypeDef, for iron_domain_find_type */
     iron_hashmap_t constructed_types; /* Structural key -> generic instance, array, pointer or byref (constructed_types.c) */
-    iron_hashmap_t type_descriptors;  /* Descriptor address -> membership */
+    iron_pointer_set_t type_descriptors;  /* the live type descriptors, the System.Type objects (H10) */
     iron_hashmap_t generic_method_cache; /* Generic method instantiation cache */
     
     /* String interner */
@@ -172,6 +172,12 @@ struct iron_domain {
     iron_runtime_type_t **static_root_types;
     iron_u32 static_root_type_count;
     iron_u32 static_root_type_capacity;
+
+    /* The types whose descriptor, used as their System.Type object, has a monitor (lock (typeof(T))): the monitors are
+     * destroyed with the execution context (monitor.c). Grown under the context's thread_lock. */
+    iron_runtime_type_t **monitored_types;
+    iron_u32 monitored_type_count;
+    iron_u32 monitored_type_capacity;
 };
 
 /* Domain API */
@@ -192,7 +198,12 @@ IRON_API iron_assembly_t *iron_domain_find_assembly(iron_domain_t *domain,
                                                      const char *name);
 IRON_API iron_runtime_type_t *iron_domain_find_type(iron_domain_t *domain,
                                                      const char *full_name);
-IRON_API iron_bool iron_domain_is_type_descriptor(const iron_domain_t *domain, const void *pointer);
+/* Whether pointer is a live type descriptor of domain, that is a System.Type object (review/gc-memory.md H10). Inline:
+ * callvirt, casts and monitors test managed references with it. */
+static inline iron_bool iron_domain_is_type_descriptor(const iron_domain_t *domain, const void *pointer)
+{
+    return domain && iron_pointer_set_contains(&domain->type_descriptors, pointer);
+}
 /* Binds ctx as the domain's execution context; IRON_FALSE when another context is bound already. */
 IRON_API iron_bool iron_domain_bind_context(iron_domain_t *domain, iron_exec_context_t *ctx);
 /* Releases the binding of ctx, when it is the bound context. */
@@ -476,6 +487,10 @@ struct iron_runtime_type {
     
     /* Type initializer (.cctor) */
     iron_runtime_method_t *type_initializer;
+
+    /* The monitor of lock (typeof(T)): a descriptor used as its System.Type object has no object header to hold it
+     * (monitor.c; review/gc-memory.md H10). Read and written under the context's thread_lock. */
+    void *monitor;
 };
 
 /* Type API */

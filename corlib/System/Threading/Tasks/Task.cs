@@ -862,6 +862,26 @@ namespace System.Threading.Tasks
             _action();
         }
 
+        // Moves a queued task to Running, as .NET's TrySetStarted; false when it already completed, so it never runs.
+        private bool TrySetRunning()
+        {
+            Monitor.Enter(_gate);
+            try
+            {
+                if (_status != TaskStatus.WaitingToRun)
+                {
+                    return false;
+                }
+
+                _status = TaskStatus.Running;
+                return true;
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+        }
+
         private void ExecuteEntry()
         {
             if (_cancellationToken.IsCancellationRequested)
@@ -870,7 +890,11 @@ namespace System.Threading.Tasks
                 return;
             }
 
-            _status = TaskStatus.Running;
+            if (!TrySetRunning())
+            {
+                return;
+            }
+
             FlowedCultures previousCultures = _cultures.Apply();
             try
             {

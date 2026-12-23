@@ -353,13 +353,19 @@ namespace System
         private static void UInt64ToNumber(ulong value, bool isNegative, NumberBuffer number)
         {
             number.IsNegative = isNegative;
-            string text = UInt64ToDecStr(value);
-            int count = value == 0 ? 0 : text.Length;
-            for (int i = 0; i < count; i++)
+            byte[] digits = number.Digits;
+            int count = 0;
+            for (ulong rest = value; rest != 0; rest /= 10)
             {
-                number.Digits[i] = (byte)text[i];
+                count++;
             }
-            number.Digits[count] = (byte)'\0';
+            int index = count;
+            digits[index] = (byte)'\0';
+            while (value != 0)
+            {
+                digits[--index] = (byte)('0' + (int)(value % 10));
+                value /= 10;
+            }
             number.DigitsCount = count;
             number.Scale = count;
         }

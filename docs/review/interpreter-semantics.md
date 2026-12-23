@@ -117,18 +117,6 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
   segmented frame stack (64 MB per thread on 64-bit targets) and do not recurse in C, so a one-argument recursive
   method reaches 100,000 frames (`examples/IrCallTest.cs`). Every other call still recurses as described.
 
-### [high] Sub-int32 locals and arguments break on big-endian when their address is taken
-- Category: portability/endianness. Status: PLAUSIBLE (code reading; no BE target here).
-- Locals are stored as widened 32-bit stack values. `ldloca` yields `&slot->value` (`iron_stack_push_slot_byref`,
-  `exec.c`). Stores through the byref use the slot (`store_stack_slot_element`), but loads read raw bytes at that
-  address: the `ldind.*` cases, value-type receivers for icalls (`call_method`), `mkrefany`.
-- Scenario on BE: `static void Bump(ref short s) { s++; }` reads the two most significant bytes of the int32 slot; `bool
-  b; b.ToString()` reads the top byte and reports `False`.
-- Related, same cause: generic `ldelem/stelem/ldelema` and `newarr` take the index/length as `value.i32` (their cases in
-  `exec.c`) even when it is a 64-bit native int; on BE that is the high half.
-- Fix: keep locals/arguments in their in-memory layout (typed homes) so a byref is an ordinary pointer; widen on
-  `ldloc`, narrow on `stloc`. This also removes the `byref.stack_slot` side channel and its special cases.
-
 ### [medium] 64-bit array index or length is truncated to 32 bits
 - Category: correctness. Status: CONFIRMED.
 - The `newarr` case, `iron_stack_pop_i32` (`exec.c`) used by `ldelem.*`/`stelem.*`, and the `value.i32` reads listed

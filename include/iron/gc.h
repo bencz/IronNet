@@ -20,7 +20,9 @@ typedef enum iron_gc_flags {
     IRON_GC_NO_FINALIZE  = 0x10        /* GC.SuppressFinalize (gc.c) */
 } iron_gc_flags_t;
 
-/* Header in front of every managed object; IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. */
+/* Header in front of every managed object; IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. Only src/gc
+ * reads it; other code uses the accessors below (iron_gc_get_type, iron_gc_get_size, iron_gc_get_sync_block), so the
+ * header can change (docs/design/gc.md section 3.1). */
 typedef struct iron_gc_header {
     iron_runtime_type_t *type;
     iron_u32 flags;
@@ -32,6 +34,29 @@ typedef struct iron_gc_header {
 
 #define IRON_GC_HEADER(obj) (((iron_gc_header_t *)(obj)) - 1)
 #define IRON_GC_OBJECT(header) ((void *)((header) + 1))
+
+/* The type of a managed object, or NULL for NULL. Inline: the interpreters read it on hot paths. */
+static inline iron_runtime_type_t *iron_gc_get_type(const void *obj)
+{
+    return obj ? IRON_GC_HEADER(obj)->type : NULL;
+}
+
+/* The payload size of a managed object in bytes (the header excluded), or 0 for NULL. */
+static inline iron_size iron_gc_get_size(const void *obj)
+{
+    return obj ? IRON_GC_HEADER(obj)->size : 0;
+}
+
+/* The monitor of obj (monitor.c), NULL before it is first locked; read and written under the context's thread_lock. */
+static inline void *iron_gc_get_sync_block(const void *obj)
+{
+    return IRON_GC_HEADER(obj)->sync_block;
+}
+
+static inline void iron_gc_set_sync_block(void *obj, void *monitor)
+{
+    IRON_GC_HEADER(obj)->sync_block = monitor;
+}
 
 /* ============================================================================
  * GC Configuration
@@ -97,6 +122,25 @@ typedef struct iron_gc_mark_entry {
     iron_u32 next_element;
 } iron_gc_mark_entry_t;
 
+/* What a root enumerator reports to the collector (docs/design/gc.md section 6.1), called only during a collection,
+ * under the execution lock, by the collecting thread; none of the callbacks allocates or runs managed code.
+ * - reference: slot holds an object reference or NULL; the slot's address is passed so a moving collector can update
+ *   it.
+ * - interior: a managed pointer: the object containing address (or ending at it) is kept; an address outside the heap
+ *   (a frame slot, static data, native memory) is ignored. Until the new heap this is a walk of every object, so a
+ *   reference to the owner is cheaper when it is known.
+ * - value: unboxed value-type storage (its first field byte) whose type holds references: marked through the type's
+ *   descriptor (iron_gc_type_prepare it beforehand), else through its field metadata. */
+typedef struct iron_gc_root_visitor {
+    void (*reference)(void *context, void **slot);
+    void (*interior)(void *context, void *address);
+    void (*value)(void *context, void *storage, iron_runtime_type_t *type);
+    void *context;
+} iron_gc_root_visitor_t;
+
+/* An embedder's own roots: scanner reports them through visitor in every collection, after the runtime's roots. */
+typedef void (*iron_gc_root_scanner_fn)(const iron_gc_root_visitor_t *visitor, void *user_data);
+
 typedef struct iron_gc {
     iron_allocator_t *allocator;
     iron_exec_context_t *exec_ctx;
@@ -121,7 +165,7 @@ typedef struct iron_gc {
     iron_bool collection_in_progress;
     iron_u32 collection_generation;
     iron_gc_copy_source_t *copy_sources;    /* copies in progress, under the execution lock */
-    iron_hashmap_t live_objects;            /* the address of every live object: validates references in O(1) */
+    iron_pointer_set_t live_objects;        /* the address of every live object: validates references in O(1) */
     iron_size next_collection_heap;         /* heap size that starts the next collection (adaptive trigger) */
     iron_bool allocation_failed;            /* an allocation ran out of memory; cleared by whoever reports it */
 
@@ -136,7 +180,7 @@ typedef struct iron_gc {
     iron_u8 finalize_slot_state;
     
     /* Root scanning callback */
-    void (*scan_roots)(struct iron_gc *gc, void *user_data);
+    iron_gc_root_scanner_fn scan_roots;
     void *scan_roots_data;
 } iron_gc_t;
 
@@ -245,12 +289,6 @@ IRON_API iron_gc_handle_t *iron_gc_handle_from_value(const iron_gc_t *gc, uintpt
  * Object Operations
  * ============================================================================ */
 
-/* Get object type */
-IRON_API iron_runtime_type_t *iron_gc_get_type(void *obj);
-
-/* Get object size */
-IRON_API iron_size iron_gc_get_size(void *obj);
-
 /* Resolve an exact or interior managed address to its owning object (a walk of every object). */
 IRON_API void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *address);
 
@@ -268,11 +306,11 @@ IRON_API iron_bool iron_gc_reregister_finalize(iron_gc_t *gc, void *obj);
  * and found the queue empty; returns at once on the finalizer thread, as .NET does. Called under the execution lock. */
 IRON_API void iron_gc_wait_for_pending_finalizers(iron_gc_t *gc);
 
-/* Stops the finalizer thread for good; finalizers still queued do not run, as on .NET at exit. Waits for the thread
- * to end unless a finalizer is running and wait is IRON_FALSE: then it returns IRON_FALSE at once, and the host must
- * abandon the context (iron_exec_abandon) instead of destroying it. Called without the execution lock: by the host
- * after iron_exec_wait_foreground_threads, and by iron_exec_destroy (wait IRON_TRUE). */
-IRON_API iron_bool iron_gc_finalizer_stop(iron_gc_t *gc, iron_bool wait);
+/* Stops the finalizer thread for good and joins it, as .NET does at exit: the finalizer running completes (one that
+ * never returns blocks the caller, as it blocks the exit of a .NET process), finalizers still queued do not run.
+ * Called without the execution lock: by the host on every exit path of iron_host_run, and by iron_exec_destroy (a
+ * no-op once stopped). */
+IRON_API void iron_gc_finalizer_stop(iron_gc_t *gc);
 
 /* ============================================================================
  * Write Barriers (for future generational GC)
@@ -319,9 +357,7 @@ IRON_API iron_bool iron_gc_statics_have_references(const iron_runtime_type_t *ty
  * the domain's allocator. */
 IRON_API void iron_gc_type_release(iron_allocator_t *allocator, iron_runtime_type_t *type);
 
-/* Set root scanner callback */
-IRON_API void iron_gc_set_root_scanner(iron_gc_t *gc,
-                                        void (*scanner)(iron_gc_t *gc, void *data),
-                                        void *user_data);
+/* Sets the embedder's root scanner (iron_gc_root_scanner_fn). */
+IRON_API void iron_gc_set_root_scanner(iron_gc_t *gc, iron_gc_root_scanner_fn scanner, void *user_data);
 
 #endif /* IRON_GC_H */

@@ -394,17 +394,6 @@ pays on every iteration. With the `switch` dispatch (`IRON_ENABLE_COMPUTED_GOTO=
 - Fix: with frames on one managed stack, implement the two-pass model directly; preparation pre-resolves catch types and
   sorts clauses by IR offset.
 
-### [MEDIUM] Byrefs to small-integer locals read the wrong bytes on big-endian targets
-- Category: correctness (portability)
-- `src/runtime/exec.c` (`iron_stack_push_slot_byref` hands out `&slot->value`; the `ldind.*` cases read 1 or 2 bytes
-  at that address)
-- PLAUSIBLE (not testable here): a `bool`/`byte`/`short`/`char` local is stored as a 4-byte `i32` in the union;
-  `ldind.u1` through a byref to it reads the first byte, which is the most significant on big-endian. `stind` is
-  special-cased through `byref.stack_slot`, `ldind` is not. Internal calls that write through such a pointer have the
-  same problem.
-- Fix: in the prepared IR, address-taken locals are stored at their exact declared width and loaded with width-specific
-  moves (`mov.i4.u1`, `mov.i4.i2`).
-
 ### [LOW] IL operands read without a bounds check
 - Category: correctness-noticed-in-passing
 - `src/runtime/exec.c`: the `ldc.*` and branch cases and most token-reading cases read 1-8 bytes at `code + ip` after

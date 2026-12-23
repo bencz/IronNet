@@ -249,6 +249,15 @@ typedef struct iron_ir_frame {
 /* The record that started an activation (iron_ir_execute): its RET leaves the loop. */
 #define IR_FRAME_ENTRY 0x01u
 
+/* A chunk of a thread's frame stack: slots or frame records. Chunks never move, so a managed pointer to a slot stays
+ * valid while its frame lives. */
+struct iron_ir_chunk {
+    struct iron_ir_chunk *next;
+    iron_ir_block_t memory;        /* this header and the chunk's data */
+    iron_u8 *base;                 /* 8-aligned */
+    iron_u8 *end;
+};
+
 /* The IronIR state of a thread: its frame stack. */
 struct iron_ir_thread {
     iron_ir_frame_t *top;          /* the innermost record while the loop runs code outside IronIR, else stale */
@@ -280,11 +289,15 @@ static inline iron_bool iron_ir_is_call(iron_u32 op)
 const iron_ir_shape_t *iron_ir_find_shape(const struct iron_ir_method *ir, iron_u32 unit);
 
 /* The representation of a value of type in a frame, small integers and enums travelling as int32; IR_REP_VOID for
- * void and for every type IronIR does not translate yet (managed pointers, value types other than numbers). */
+ * void and for every type IronIR does not translate yet (value types other than numbers). */
 iron_ir_rep_t iron_ir_type_rep(const iron_runtime_type_t *type);
 
-/* Whether method's signature alone rules out IronIR today (exception clauses, synchronized or vararg, a value-type
- * `this`, an argument or return value that is neither a number nor an object reference); checked before the front end
+/* The representation of argument index of method in a frame, `this` first; IR_REP_VOID when IronIR does not translate
+ * it. */
+iron_ir_rep_t iron_ir_argument_rep(const iron_runtime_method_t *method, iron_u32 index);
+
+/* Whether method's signature alone rules out IronIR today (exception clauses, synchronized or vararg, an argument or
+ * return value that is neither a number, an object reference nor a managed pointer); checked before the front end
  * runs. NULL when not, else the reason. */
 const char *iron_ir_unsupported_signature(iron_runtime_method_t *method);
 

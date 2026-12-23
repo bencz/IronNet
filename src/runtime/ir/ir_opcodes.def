@@ -316,11 +316,17 @@ IR_STORE(REF, void *, p, IR_STORE_REF)
  * arguments at slot A up one slot, stores the object at slot A and in the hidden slot B, and calls the constructor; the
  * emitter follows it with MOV A, B and LDNULL B (design 7.1).
  * LDNULL A; LDSTR A [string]: the interned literal, rooted by the intern table; LDSTR_INIT A, token: the user string
- * token of the method's assembly, interned at the first execution, which rewrites it into LDSTR (III.4.16). LDLEN A, B: S(A) = length of the vector
- * S(B) as a native int. NEWARR A, B [element type]: a vector of S(B).i4 elements. CASTCLASS A, B, C [type site] and
+ * token of the method's assembly, interned at the first execution, which rewrites it into LDSTR (III.4.16). LDLEN A,
+ * B: S(A) = length of the vector S(B) as a native int. NEWARR A, B [element type]: a vector of S(B).i4 elements. CASTCLASS A, B, C [type site] and
  * ISINST A, B, C: the tests of III.4.3 and III.4.6 of S(B), C holding IR_MAYBE_DESCRIPTOR. BOX A, B [type]: a box of
  * the number in S(B). UNBOX_ANY A, B, C [type]: the number in the box S(B), read as access kind C, after the type test
- * of III.4.33. THROW A: throws S(A) (III.4.34). */
+ * of III.4.33. THROW A: throws S(A) (III.4.34).
+ * Managed pointers: LDA A, B: S(A) = the address of slot B (ldloca, ldarga). LDFLDA A, B, C: S(A) = S(B) + C after a
+ * null check of S(B), an object or a pointer (III.4.11). LDSFLDA A [address], and LDSFLDA_INIT A [field] guarded like
+ * the static loads (III.4.29). LDELEMA A, B, C [type site]: the address of element S(C).i4 of the vector S(B) after
+ * the checks of III.4.10, the element type compared with the type in the second unit when it is not null (a reference
+ * type; .NET checks no value type). STELEM_REF_HEAP A, B, C: STELEM_REF of a value whose static type admits no runtime
+ * type descriptor, so its object header can be read for the exact-type check before the assignability walk. */
 IR_SPECIAL(MOV, 1)
 IR_SPECIAL(LDC_I4, 1)
 IR_SPECIAL(LDC_I8, 2)
@@ -345,3 +351,9 @@ IR_SPECIAL(ISINST, 2)
 IR_SPECIAL(BOX, 2)
 IR_SPECIAL(UNBOX_ANY, 2)
 IR_SPECIAL(THROW, 1)
+IR_SPECIAL(LDA, 1)
+IR_SPECIAL(LDFLDA, 1)
+IR_SPECIAL(LDSFLDA, 2)
+IR_SPECIAL(LDSFLDA_INIT, 2)
+IR_SPECIAL(LDELEMA, 2)
+IR_SPECIAL(STELEM_REF_HEAP, 1)

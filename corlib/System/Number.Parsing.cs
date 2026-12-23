@@ -1,9 +1,9 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 // Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Number.Parsing.cs
-// (adapted for IronNet: integers go through the general NumberBuffer path for every style, which yields the same
-// results and errors as .NET's fast paths; the binary value of a decimal float string comes from the native
-// DigitsToDouble, which rounds correctly as .NET's NumberToFloatingPointBits does).
+// (adapted for IronNet: integers in the styles of NumberStyles.Integer take .NET's TryParseBinaryIntegerStyle path over
+// a ulong magnitude, and every other style goes through the general NumberBuffer path; the binary value of a decimal
+// float string comes from the native DigitsToDouble, which rounds correctly as .NET's NumberToFloatingPointBits does).
 
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -38,6 +38,11 @@ namespace System
             if ((styles & NumberStyles.AllowBinarySpecifier) != 0)
             {
                 return TryParseHexOrBinary(value, styles, 1, bitCount, out magnitude);
+            }
+
+            if ((styles & ~NumberStyles.Integer) == 0)
+            {
+                return TryParseIntegerStyle(value, styles, info, out magnitude, out isNegative);
             }
 
             NumberBuffer number = new NumberBuffer(NumberBufferKind.Integer, maxDigitCount + 1);
@@ -76,6 +81,139 @@ namespace System
             magnitude = n;
             isNegative = number.IsNegative && n != 0;
             return ParsingStatus.OK;
+        }
+
+        // Leading white space, a sign, decimal digits and trailing white space, as allowed by styles (a subset of
+        // NumberStyles.Integer), then only zero characters. A format error takes precedence over an overflow.
+        private static ParsingStatus TryParseIntegerStyle(string value, NumberStyles styles, NumberFormatInfo info, out ulong magnitude, out bool isNegative)
+        {
+            magnitude = 0;
+            isNegative = false;
+
+            int length = value.Length;
+            if (length == 0)
+            {
+                return ParsingStatus.Failed;
+            }
+
+            int index = 0;
+            char ch = value[0];
+            if ((styles & NumberStyles.AllowLeadingWhite) != 0 && IsWhite(ch))
+            {
+                do
+                {
+                    if (++index >= length)
+                    {
+                        return ParsingStatus.Failed;
+                    }
+                    ch = value[index];
+                }
+                while (IsWhite(ch));
+            }
+
+            bool negative = false;
+            if ((styles & NumberStyles.AllowLeadingSign) != 0)
+            {
+                int signLength = 0;
+                if (info.HasInvariantNumberSigns)
+                {
+                    if (ch == '-' || ch == '+')
+                    {
+                        negative = ch == '-';
+                        signLength = 1;
+                    }
+                }
+                else if (info.AllowHyphenDuringParsing() && ch == '-')
+                {
+                    negative = true;
+                    signLength = 1;
+                }
+                else
+                {
+                    string positiveSign = info.PositiveSign;
+                    string negativeSign = info.NegativeSign;
+                    if (StartsWithAt(value, index, positiveSign))
+                    {
+                        signLength = positiveSign.Length;
+                    }
+                    else if (StartsWithAt(value, index, negativeSign))
+                    {
+                        negative = true;
+                        signLength = negativeSign.Length;
+                    }
+                }
+
+                if (signLength != 0)
+                {
+                    index += signLength;
+                    if (index >= length)
+                    {
+                        return ParsingStatus.Failed;
+                    }
+                    ch = value[index];
+                }
+            }
+
+            if (!IsDigit(ch))
+            {
+                return ParsingStatus.Failed;
+            }
+
+            ulong answer = 0;
+            bool overflow = false;
+            while (index < length)
+            {
+                uint digit = (uint)(value[index] - '0');
+                if (digit > 9)
+                {
+                    break;
+                }
+                if (answer > (ulong.MaxValue - digit) / 10)
+                {
+                    overflow = true;
+                }
+                else
+                {
+                    answer = answer * 10 + digit;
+                }
+                index++;
+            }
+
+            if (index < length)
+            {
+                if (IsWhite(value[index]))
+                {
+                    if ((styles & NumberStyles.AllowTrailingWhite) == 0)
+                    {
+                        return ParsingStatus.Failed;
+                    }
+                    do
+                    {
+                        index++;
+                    }
+                    while (index < length && IsWhite(value[index]));
+                }
+
+                if (!TrailingZeros(value, index))
+                {
+                    return ParsingStatus.Failed;
+                }
+            }
+
+            if (overflow)
+            {
+                return ParsingStatus.Overflow;
+            }
+
+            magnitude = answer;
+            isNegative = negative && answer != 0;
+            return ParsingStatus.OK;
+        }
+
+        // Whether the non-empty sign occurs in value at index (ordinal).
+        private static bool StartsWithAt(string value, int index, string sign)
+        {
+            return sign.Length != 0 && value.Length - index >= sign.Length && string.CompareOrdinal(value, index, sign, 0, sign.Length) == 0;
         }
 
         // Hexadecimal (4 bits per digit) or binary (1 bit) digits, with optional surrounding white space and trailing

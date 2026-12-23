@@ -9,7 +9,7 @@ KB static array alive; above the 512 KB threshold, which did not adapt then, eve
 
 ## 1. Summary
 
-The native corlib is small (about 8.7K lines, 246 registered icalls) and defensively written against overflow, alignment
+The native corlib is small (about 8.8K lines, 246 registered icalls) and defensively written against overflow, alignment
 and endianness at the local level (memcpy field access, LE decoding in `InitializeArray` and metadata strings). I found
 no big-endian or strict-alignment bug in these files.
 

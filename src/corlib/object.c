@@ -84,7 +84,6 @@ iron_result_t icall_Object_MemberwiseClone(
 {
     void *obj;
     void *clone;
-    iron_gc_header_t *header;
     iron_size obj_size;
 
     if (arg_count < 1 || !result) {
@@ -96,12 +95,8 @@ iron_result_t icall_Object_MemberwiseClone(
         return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "NullReferenceException");
     }
 
-    /* Get the GC header to find type and size */
-    header = IRON_GC_HEADER(obj);
-    obj_size = header->size;
-
-    /* Allocate new object with same type and size */
-    clone = iron_gc_alloc_object(&ctx->gc, header->type, obj_size);
+    obj_size = iron_gc_get_size(obj);
+    clone = iron_gc_alloc_object(&ctx->gc, iron_gc_get_type(obj), obj_size);
     if (!clone) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate clone");
     }

@@ -244,6 +244,34 @@ namespace System.Text
             return this;
         }
 
+        // Appends count characters for System.Number: the ASCII digits of digits from start up to its zero byte, then '0';
+        // returns the number of digits taken.
+        internal int AppendDigits(byte[] digits, int start, int count)
+        {
+            if (count > _chars.Length - _length)
+            {
+                Grow(count, "valueCount");
+            }
+            char[] chars = _chars;
+            int position = _length;
+            int next = start;
+            for (int i = 0; i < count; i++)
+            {
+                byte digit = digits[next];
+                if (digit != 0)
+                {
+                    chars[position + i] = (char)digit;
+                    next++;
+                }
+                else
+                {
+                    chars[position + i] = '0';
+                }
+            }
+            _length = position + count;
+            return next - start;
+        }
+
         public StringBuilder Append(string value)
         {
             if (value != null && value.Length != 0)
@@ -543,15 +571,18 @@ namespace System.Text
                         return this;
                     }
 
-                    int countUntilNextBrace = format.IndexOfAny(s_braces, pos);
+                    int countUntilNextBrace = IndexOfBrace(format, pos);
                     if (countUntilNextBrace < 0)
                     {
-                        Append(format, pos, format.Length - pos);
+                        AppendRange(format, pos, format.Length - pos);
                         return this;
                     }
 
-                    Append(format, pos, countUntilNextBrace - pos);
-                    pos = countUntilNextBrace;
+                    if (countUntilNextBrace != pos)
+                    {
+                        AppendRange(format, pos, countUntilNextBrace - pos);
+                        pos = countUntilNextBrace;
+                    }
 
                     char brace = format[pos];
                     ch = MoveNext(format, ref pos);
@@ -674,7 +705,11 @@ namespace System.Text
 
                 if (s == null)
                 {
-                    if (arg is IFormattable formattableArg)
+                    if (arg is string text)
+                    {
+                        s = text;
+                    }
+                    else if (arg is IFormattable formattableArg)
                     {
                         s = formattableArg.ToString(itemFormat, provider);
                     }
@@ -704,6 +739,28 @@ namespace System.Text
         }
 
         private static readonly char[] s_braces = new char[] { '{', '}' };
+
+        // The index of the first brace of format at or after start, or -1.
+        private static unsafe int IndexOfBrace(string format, int start)
+        {
+            fixed (char* chars = format)
+            fixed (char* braces = s_braces)
+            {
+                int index = SpanHelpers.IndexOfAnyChar(chars + start, format.Length - start, braces, 2);
+                return index < 0 ? -1 : start + index;
+            }
+        }
+
+        // Appends value[startIndex, startIndex + count), a range the caller has validated.
+        private void AppendRange(string value, int startIndex, int count)
+        {
+            if (count > _chars.Length - _length)
+            {
+                Grow(count, "valueCount");
+            }
+            CopyFromString(value, startIndex, _length, count);
+            _length += count;
+        }
 
         private static bool IsAsciiDigit(char c)
         {

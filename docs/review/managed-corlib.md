@@ -30,13 +30,18 @@ are the examples named in section 2. Paths are relative to the repository root.
   starvation-driven injection) and a timer queue (`TimerQueue.cs`: one background thread over a min-heap of due times).
   `Task.Start`/`Run`, await continuations without a custom SynchronizationContext, `Task.Yield`, `ContinueWith`,
   `SynchronizationContext.Post` and `ThrowAsync` queue to the pool; `Task.Delay`, `CancelAfter` and `Timer` are timers
-  of the queue (`examples/ThreadPoolTimerTest.cs`).
+  of the queue (`examples/ThreadPoolTimerTest.cs`). Queuing throws only when the item could not be queued (`Task.Start`
+  then faults the task); a worker or timer thread that cannot start once it is queued is retried by the starvation check
+  or the next queued item, and a task runs only from `WaitingToRun`, so it never runs after completing. CTest cannot
+  make thread creation fail, so this path is covered by review and by a manual run under an `RLIMIT_NPROC` of 1.
 - `GCHandle`, `WeakReference` and `WeakReference<T>` hold handles of the collector's handle table (`src/gc/handles.c`)
   through the internal calls of `src/corlib/marshal.c`. Pinning follows .NET's rule (an object that holds references,
   a `Type` included, is refused), and `AddrOfPinnedObject` gives the first element, character or field. A handle
-  value that is not a live managed handle (freed, stale after reuse, forged) makes `Target`, `Free` and
-  `AddrOfPinnedObject` throw `InvalidOperationException`; .NET's behavior is undefined there (it returns null or
-  reads freed memory). A `WeakReference` or `WeakReference<T>` frees its handle in its finalizer; the serialization
+  value that is not a live managed handle (freed, stale after reuse until the slot's generation counter wraps, which
+  takes 256 reuses on 32-bit targets, or forged) makes `Target`, `Free` and `AddrOfPinnedObject` throw
+  `InvalidOperationException`; .NET's behavior is undefined there (it returns null or reads freed memory). A
+  `WeakReference` or `WeakReference<T>` frees its handle in its finalizer, so an embedder that turns
+  `enable_finalization` off keeps one handle-table slot per weak reference ever created; the serialization
   members are absent with the rest of `System.Runtime.Serialization` (`examples/GCHandleTest.cs`,
   `examples/WeakReferenceTest.cs`).
 - Top risk 1, async: the Task implementation and its builders still allocate heavily (section 2).
@@ -297,7 +302,9 @@ P5, the remaining 1,300+ types (`System.Xml*`, `System.Data*`, `System.Net*`, `S
 CoreCLR's rule "write it in C#" assumes a JIT. At about 1 µs per interpreted loop iteration, IronNet needs the opposite
 split:
 - Managed: argument validation, exceptions, object model, policy, anything O(1) per call.
-- Native internal calls: every loop over raw memory. In place: `SpanHelpers` (`Memmove`, `Fill`, char search,
+- Native internal calls: loops over raw memory long enough to repay the call (an internal call with pinned
+  arguments costs more than a short loop that IronIR runs: a native digit scan made `int.Parse` 4.8 µs, the managed
+  loop 2.3 µs, so per-number digit loops stay managed). In place: `SpanHelpers` (`Memmove`, `Fill`, char search,
   sequence search and compare, hash, ASCII case mapping and ignore-case prefix), `String.FastAllocateString`,
   integer-to-decimal digits, floating-point digit generation and parsing (`Number.FormatDigits`,
   `Number.DigitsToDouble`), console byte I/O. Still to add: `Array.Copy/Clear/Fill/Reverse/IndexOf` fast paths for
@@ -364,11 +371,17 @@ split:
   for Dictionary and HashSet: `_comparer == null` means default; string keys with a native ordinal hash and equals;
   a multiplicative fast-mod. In this interpreter the dominant cost is the number of calls per probe, so the comparer
   path must be one direct call.
-- Default comparers do not box: the enum comparers read the value in place as its underlying type (`Enum.ToRawValue`,
-  as CoreCLR's `EnumCompareTo` intrinsic reinterprets it), and the value-type instances of the generic comparers skip
-  the null tests that would box. `Array.Sort`, `List<T>.Sort` and `BinarySearch` with the default comparer of an
-  `IComparable<T>` type go to `GenericArraySortHelper` (direct `CompareTo`, the NaN pre-pass of floating-point keys,
-  the bounded scans of the keys-alone sort), as .NET does (`examples/SortDefaultComparerTest.cs`).
+- Default comparers avoid boxing: the enum comparers read the value in place as its underlying type
+  (`Enum.ToRawValue`, as CoreCLR's `EnumCompareTo` intrinsic reinterprets it), and the value-type instances of the
+  generic comparers skip the null tests that would box. `ObjectEqualityComparer<T>` still boxes a value-type argument
+  for `Equals(object)`, as on .NET. `Enum.ToRawValue` reads a byte- or short-backed enum through a byref to its
+  argument; byrefs to narrow slots address the value's own bytes on both byte orders (`examples/SmallRefTest.cs`).
+  Enums backed by `char` or `bool` (IL only) are not supported by any `Enum` operation, the comparers included.
+- `Array.Sort`, `List<T>.Sort` and `BinarySearch` with the default comparer of an `IComparable<T>` type go to
+  `GenericArraySortHelper` (direct `CompareTo`, the NaN pre-pass of floating-point keys, the bounded scans of the
+  keys-alone sort), as .NET does. A comparer whose results are inconsistent gets .NET's `ArgumentException` where .NET's
+  partition scan would leave its span, and never moves elements outside the sorted range
+  (`examples/SortDefaultComparerTest.cs`).
 - String: cache the hash (in the object header) once profiles show repeated hashing of the same strings.
 - Async: lazy Task creation and cached completed tasks (`Task.CompletedTask`, `Task<bool>`, small ints); the state
   machine box is the Task itself (`AsyncStateMachineBox<TStateMachine> : Task<TResult>`), allocated once on first
@@ -398,8 +411,11 @@ split:
 2. `Decimal` (import), `IConvertible`/`TypeCode`/`Convert`/`BitConverter`, and the `decimal` members of `Console`,
    `TextWriter`, `StringBuilder` and `Math`.
 3. Enum parsing and formatting over a cached names-and-values primitive; `Tuple`/`Lazy<T>`.
-4. Integer parsing and composite formatting without the general `NumberBuffer` path (`int.Parse` of five digits
-   costs about 30 µs, `string.Format` with two arguments about 25 µs on a Release build).
+4. Composite formatting and the general number paths. Integer parsing in the `NumberStyles.Integer` styles takes
+   .NET's fast path (`int.Parse` of five digits about 2.3 µs on a Release build), and floating-point digits are cheap
+   (`double.ToString()` about 7 µs). What remains is the number of managed calls per format item (`string.Format`
+   with two arguments about 17 µs), the grouped layouts (`ToString("N2")`) and the general parse path of the other
+   styles and of `double.Parse` (about 6 µs).
 5. With VM support: `Type : MemberInfo` (managed `RuntimeType`), stack traces, string NUL terminator; with platform
    support: time zones, `Environment.NewLine`, `ProcessorCount`, `ExitCode`, a high-resolution clock.
 6. Assembly split, facade generator, ApiAudit extensions (reverse diff, base types, interfaces, flags), netstandard leg

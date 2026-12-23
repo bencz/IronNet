@@ -109,6 +109,8 @@ namespace System.Threading
             }
         }
 
+        // Throws only when workItem could not be queued; once it is, failures to start a worker or the starvation check are
+        // retried later, never reported, so a caller that sees an exception knows the item will not run.
         internal static void UnsafeQueueUserWorkItemInternal(IThreadPoolWorkItem workItem)
         {
             bool startWorker = false;
@@ -176,17 +178,24 @@ namespace System.Threading
             }
         }
 
-        // Called with s_lock held.
+        // Called with s_lock held, after an item is queued, so it never throws: a check that cannot be scheduled (the
+        // timer thread cannot start) stays unscheduled and the next queued item or failed worker start tries again.
         private static void ScheduleStarvationCheck()
         {
             if (s_starvationCheckScheduled)
             {
                 return;
             }
-            s_starvationCheckScheduled = true;
             s_dequeuedAtStarvationCheck = s_dequeued;
-            s_starvationTimer ??= new TimerQueueTimer(CheckStarvation, null, fireOnTimerThread: true);
-            s_starvationTimer.Change(StarvationDelayMs, Timeout.UnsignedInfinite);
+            try
+            {
+                s_starvationTimer ??= new TimerQueueTimer(CheckStarvation, null, fireOnTimerThread: true);
+                s_starvationTimer.Change(StarvationDelayMs, Timeout.UnsignedInfinite);
+                s_starvationCheckScheduled = true;
+            }
+            catch (Exception)
+            {
+            }
         }
 
         // Runs on the timer thread: when queued work made no progress since the check was scheduled, one more worker.

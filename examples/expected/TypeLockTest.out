@@ -1,0 +1,8 @@
+Holding typeof(Locked): True
+Holding typeof(List<int>) inside it: True
+Released: False False
+Before's static constructor runs
+Before.Value: 42
+Before.Value again: 42
+Waiter woken: True
+Counter under lock (typeof(Locked)): 4000

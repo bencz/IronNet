@@ -5,6 +5,7 @@
 
 #include "iron/exec.h"
 #include "iron/thread.h"
+#include "loader.h"
 #include <string.h>
 
 typedef struct iron_object_monitor {
@@ -31,19 +32,47 @@ static iron_u32 remaining_timeout(iron_u64 deadline)
     return remaining > UINT32_MAX ? UINT32_MAX : (iron_u32)remaining;
 }
 
+static void destroy_monitor(iron_exec_context_t *ctx, iron_object_monitor_t *monitor)
+{
+    iron_cond_destroy(&monitor->pulse_received);
+    iron_cond_destroy(&monitor->ownership_changed);
+    iron_mutex_destroy(&monitor->mutex);
+    iron_free(ctx->allocator, monitor, sizeof(*monitor));
+}
+
+/* Stores a new monitor for obj, under thread_lock. A type descriptor used as its System.Type object has no object
+ * header, so its monitor is a field of the descriptor, and the type joins the domain's monitored_types so the
+ * monitor is destroyed with the context (review/gc-memory.md H10). IRON_FALSE when that list cannot grow. */
+static iron_bool attach_monitor(iron_exec_context_t *ctx, void *obj, iron_bool is_type, iron_object_monitor_t *monitor)
+{
+    iron_domain_t *domain = ctx->domain;
+
+    if (!is_type) {
+        iron_gc_set_sync_block(obj, monitor);
+        return IRON_TRUE;
+    }
+    if (!IRON_RESULT_OK(iron_domain_reserve_type_list(domain, &domain->monitored_types, domain->monitored_type_count,
+                                                      &domain->monitored_type_capacity))) {
+        return IRON_FALSE;
+    }
+    domain->monitored_types[domain->monitored_type_count++] = (iron_runtime_type_t *)obj;
+    ((iron_runtime_type_t *)obj)->monitor = monitor;
+    return IRON_TRUE;
+}
+
 static iron_object_monitor_t *get_object_monitor(iron_exec_context_t *ctx, void *obj, iron_bool create)
 {
-    iron_gc_header_t *header;
     iron_object_monitor_t *monitor;
     iron_result_t result;
+    iron_bool is_type;
 
     if (!ctx || !obj || !ctx->thread_lock) {
         return NULL;
     }
 
-    header = IRON_GC_HEADER(obj);
+    is_type = iron_domain_is_type_descriptor(ctx->domain, obj);
     iron_mutex_lock((iron_mutex_t *)ctx->thread_lock);
-    monitor = (iron_object_monitor_t *)header->sync_block;
+    monitor = (iron_object_monitor_t *)(is_type ? ((iron_runtime_type_t *)obj)->monitor : iron_gc_get_sync_block(obj));
     if (!monitor && create) {
         monitor = (iron_object_monitor_t *)iron_alloc(ctx->allocator, sizeof(*monitor));
         if (monitor) {
@@ -63,10 +92,11 @@ static iron_object_monitor_t *get_object_monitor(iron_exec_context_t *ctx, void 
                 }
             }
 
-            if (IRON_RESULT_OK(result)) {
-                header->sync_block = monitor;
-            } else {
+            if (!IRON_RESULT_OK(result)) {
                 iron_free(ctx->allocator, monitor, sizeof(*monitor));
+                monitor = NULL;
+            } else if (!attach_monitor(ctx, obj, is_type, monitor)) {
+                destroy_monitor(ctx, monitor);
                 monitor = NULL;
             }
         }
@@ -343,24 +373,34 @@ iron_result_t iron_monitor_pulse_all(iron_exec_context_t *ctx, void *obj)
 
 void iron_monitor_destroy_object(iron_exec_context_t *ctx, void *obj)
 {
-    iron_gc_header_t *header;
     iron_object_monitor_t *monitor;
 
     if (!ctx || !obj || !ctx->thread_lock) {
         return;
     }
 
-    header = IRON_GC_HEADER(obj);
     iron_mutex_lock((iron_mutex_t *)ctx->thread_lock);
-    monitor = (iron_object_monitor_t *)header->sync_block;
-    header->sync_block = NULL;
+    monitor = (iron_object_monitor_t *)iron_gc_get_sync_block(obj);
+    iron_gc_set_sync_block(obj, NULL);
     iron_mutex_unlock((iron_mutex_t *)ctx->thread_lock);
-    if (!monitor) {
+    if (monitor) {
+        destroy_monitor(ctx, monitor);
+    }
+}
+
+void iron_monitor_destroy_types(iron_exec_context_t *ctx)
+{
+    iron_domain_t *domain;
+    iron_u32 index;
+
+    if (!ctx || !(domain = ctx->domain)) {
         return;
     }
+    for (index = 0; index < domain->monitored_type_count; index++) {
+        iron_runtime_type_t *type = domain->monitored_types[index];
 
-    iron_cond_destroy(&monitor->pulse_received);
-    iron_cond_destroy(&monitor->ownership_changed);
-    iron_mutex_destroy(&monitor->mutex);
-    iron_free(ctx->allocator, monitor, sizeof(*monitor));
+        destroy_monitor(ctx, (iron_object_monitor_t *)type->monitor);
+        type->monitor = NULL;
+    }
+    domain->monitored_type_count = 0;
 }

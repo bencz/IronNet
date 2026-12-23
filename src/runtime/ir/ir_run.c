@@ -25,12 +25,7 @@
 #define IR_SLOT_CHUNK_BYTES ((iron_size)256u * 1024u)
 #define IR_RECORD_CHUNK_RECORDS 4096u
 
-typedef struct iron_ir_chunk {
-    struct iron_ir_chunk *next;
-    iron_ir_block_t memory;        /* this header and the chunk's data */
-    iron_u8 *base;                 /* 8-aligned */
-    iron_u8 *end;
-} ir_chunk_t;
+typedef struct iron_ir_chunk ir_chunk_t;
 
 /* Markers in method->ir: the method is being translated (a request for it then runs it on the old interpreter), or
  * IronIR does not run it. */
@@ -170,6 +165,11 @@ static iron_bool tagged_to_slot(iron_exec_context_t *ctx, const iron_stack_value
         slot->v.p = value->value.obj;
         return value->type == IRON_VAL_OBJ;
     }
+    if (rep == IR_REP_BYREF) {
+        /* IRON_VAL_PTR: an address with its owner (ldflda, ldelema), whose ptr member is the address. */
+        slot->v.p = value->type == IRON_VAL_BYREF ? value->value.byref.ptr : value->value.interior.ptr;
+        return value->type == IRON_VAL_BYREF || value->type == IRON_VAL_PTR;
+    }
     if ((value->type == IRON_VAL_VALUETYPE || value->type == IRON_VAL_OBJ) && value->value.obj && type) {
         if (!iron_stack_value_load_from_storage(ctx, &unboxed, value->value.obj, type) || unboxed.type == IRON_VAL_VALUETYPE ||
             unboxed.type == IRON_VAL_OBJ) {
@@ -201,6 +201,11 @@ static void slot_to_tagged(const iron_ir_slot_t *slot, const iron_runtime_type_t
     if (rep == IR_REP_REF) {
         value->type = IRON_VAL_OBJ;
         value->value.obj = slot->v.p;
+        return;
+    }
+    if (rep == IR_REP_BYREF) {
+        value->type = IRON_VAL_BYREF;
+        value->value.byref.ptr = slot->v.p;
         return;
     }
     if (type && iron_ir_is_native_int(type->element_type)) {
@@ -260,10 +265,12 @@ static int call_slow(iron_thread_context_t *thread, struct iron_ir_thread *state
         first = 1;
     }
     for (index = first; index < site->arg_slots; index++) {
-        iron_runtime_type_t *type = iron_ir_argument_type(method, index);
-        iron_u8 rep = index == 0 && (method->attrs & IRON_METHOD_STATIC) == 0 ? (iron_u8)IR_REP_REF : (iron_u8)iron_ir_type_rep(type);
+        /* The receiver is what the caller passed for the declared method: an object for a virtual call, even when the
+         * implementation is a value type's method (the old interpreter unboxes it). */
+        iron_runtime_method_t *declared = index == 0 && site->declared ? site->declared : method;
 
-        slot_to_tagged(&args[index - first], type, rep, &stack->data[stack->size++]);
+        slot_to_tagged(&args[index - first], iron_ir_argument_type(declared, index), (iron_u8)iron_ir_argument_rep(declared, index),
+                       &stack->data[stack->size++]);
     }
     result = iron_exec_call(thread, method, site->arg_slots);
     if (!IRON_RESULT_OK(result)) {
@@ -338,9 +345,10 @@ static iron_size primitive_element_size(const iron_runtime_type_t *element)
  * *fault set: null array, index outside the bounds (compared unsigned), an element type the access does not match
  * (a reference access needs reference elements and a primitive one primitive elements of its size, so no IL can read
  * a reference as a number or write a number over one), or for a reference store (value not NULL) an object the
- * element type does not admit (ArrayTypeMismatchException). */
+ * element type does not admit (ArrayTypeMismatchException). A value that may be a runtime type descriptor has no
+ * object header, so only a value known to be a heap object (heap_value) takes the exact-type shortcut. */
 static inline void *vector_element(iron_exec_context_t *ctx, void *array, int32_t index, iron_size size, iron_bool reference, void *value,
-                            int *fault)
+                                   iron_bool heap_value, int *fault)
 {
     iron_runtime_type_t *type;
     iron_runtime_type_t *element;
@@ -349,7 +357,7 @@ static inline void *vector_element(iron_exec_context_t *ctx, void *array, int32_
         *fault = IR_FAULT_NULL;
         return NULL;
     }
-    type = IRON_GC_HEADER(array)->type;
+    type = iron_gc_get_type(array);
     element = type && type->kind == IRON_KIND_ARRAY && type->array_rank == 1 ? type->element : NULL;
     if (!element || (reference ? !iron_type_is_managed_reference(element) : primitive_element_size(element) != size)) {
         *fault = IR_FAULT_INVALID_PROGRAM;
@@ -359,9 +367,8 @@ static inline void *vector_element(iron_exec_context_t *ctx, void *array, int32_
         *fault = IR_FAULT_INDEX;
         return NULL;
     }
-    /* The value may be a runtime type descriptor, which has no object header: its type comes from
-     * iron_managed_reference_is_assignable. */
-    if (value && !iron_type_is_well_known(element, IRON_WELL_KNOWN_OBJECT) && !iron_managed_reference_is_assignable(ctx->domain, value, element)) {
+    if (value && !iron_type_is_well_known(element, IRON_WELL_KNOWN_OBJECT) && !(heap_value && iron_gc_get_type(value) == element) &&
+        !iron_managed_reference_is_assignable(ctx->domain, value, element)) {
         *fault = IR_FAULT_ARRAY_TYPE;
         return NULL;
     }
@@ -447,7 +454,7 @@ static iron_bool type_test(iron_exec_context_t *ctx, iron_ir_type_site_t *site, 
  * heap object (IR_MAYBE_DESCRIPTOR), through iron_managed_reference_get_type. */
 static inline iron_runtime_type_t *object_type(iron_exec_context_t *ctx, void *object, iron_u32 maybe_descriptor)
 {
-    return maybe_descriptor ? iron_managed_reference_get_type(ctx->domain, object) : IRON_GC_HEADER(object)->type;
+    return maybe_descriptor ? iron_managed_reference_get_type(ctx->domain, object) : iron_gc_get_type(object);
 }
 
 /* Reads a value of access kind from address into slot (unbox.any). */
@@ -694,7 +701,8 @@ ir_dispatch:
         IR_NEXT(2);                                                                                                    \
     }                                                                                                                  \
     IR_CASE(LDELEM_##kind) {                                                                                           \
-        const void *element_ = vector_element(ctx, S(IR_B).p, S(IR_C).i4, sizeof(ctype), IR_ACCESS_##kind == IR_ACCESS_P, NULL, &fault); \
+        const void *element_ = vector_element(ctx, S(IR_B).p, S(IR_C).i4, sizeof(ctype), IR_ACCESS_##kind == IR_ACCESS_P, NULL, IRON_FALSE, \
+                                             &fault);                                                                  \
         ctype value_;                                                                                                  \
                                                                                                                        \
         if (!element_) {                                                                                               \
@@ -736,7 +744,8 @@ ir_dispatch:
     }                                                                                                                  \
     IR_CASE(STELEM_##kind) {                                                                                           \
         iron_bool reference_ = IR_ACCESS_##kind == IR_ACCESS_REF;                                                      \
-        void *element_ = vector_element(ctx, S(IR_A).p, S(IR_B).i4, sizeof(ctype), reference_, reference_ ? S(IR_C).p : NULL, &fault); \
+        void *element_ = vector_element(ctx, S(IR_A).p, S(IR_B).i4, sizeof(ctype), reference_, reference_ ? S(IR_C).p : NULL,     \
+                                        IRON_FALSE, &fault);                                                           \
         ctype value_ = (ctype)S(IR_C).member;                                                                          \
                                                                                                                        \
         if (!element_) {                                                                                               \
@@ -790,12 +799,13 @@ ir_dispatch:
             IR_NEXT(2);
         }
         IR_CASE(LDSTR_INIT) {
-            void *literal;
+            void *literal = NULL;
+            iron_result_t loaded;
 
             IR_SAVE_PC();
-            literal = iron_exec_load_literal(thread, record->ir->method, (iron_token_t)(uint32_t)pc->u.ri.i);
-            if (!literal) {
-                IR_THROW(ctx->gc.allocation_failed ? IR_FAULT_OUT_OF_MEMORY : IR_FAULT_INVALID_PROGRAM);
+            loaded = iron_exec_load_literal(thread, record->ir->method, (iron_token_t)(uint32_t)pc->u.ri.i, &literal);
+            if (!IRON_RESULT_OK(loaded)) {
+                IR_THROW(loaded.error == IRON_ERR_OUT_OF_MEMORY ? IR_FAULT_OUT_OF_MEMORY : IR_FAULT_INVALID_PROGRAM);
             }
             /* Only an interned literal is kept alive by the intern table, and only it may be embedded in the code. */
             if (iron_exec_find_interned_string(ctx, literal) == literal) {
@@ -916,6 +926,68 @@ ir_dispatch:
             IR_SAVE_PC();
             iron_throw(thread, (iron_exception_t *)exception);
             goto ir_exception;
+        }
+        IR_CASE(LDA) {
+            S(IR_A).p = &fp[IR_B];
+            IR_NEXT(1);
+        }
+        IR_CASE(LDFLDA) {
+            iron_u8 *base = (iron_u8 *)S(IR_B).p;
+
+            if (!base) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            S(IR_A).p = base + IR_C;
+            IR_NEXT(1);
+        }
+        IR_CASE(LDSFLDA) {
+            S(IR_A).p = pc[1].u.p;
+            IR_NEXT(2);
+        }
+        IR_CASE(LDSFLDA_INIT) {
+            void *address;
+
+            IR_SAVE_PC();
+            address = static_guard(thread, pc, IR_OP_LDSFLDA, &failure);
+            if (!address) {
+                goto ir_exception;
+            }
+            S(IR_A).p = address;
+            IR_NEXT(2);
+        }
+        IR_CASE(LDELEMA) {
+            void *array = S(IR_B).p;
+            iron_runtime_type_t *expected = (iron_runtime_type_t *)pc[1].u.p;
+            iron_runtime_type_t *type;
+            const iron_array_payload_t *payload;
+
+            if (!array) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            type = iron_gc_get_type(array);
+            if (!type || type->kind != IRON_KIND_ARRAY || type->array_rank != 1) {
+                IR_THROW(IR_FAULT_INVALID_PROGRAM);
+            }
+            payload = (const iron_array_payload_t *)array;
+            if ((uint32_t)S(IR_C).i4 >= payload->length) {
+                IR_THROW(IR_FAULT_INDEX);
+            }
+            /* III.4.10: the element type must be the class exactly (checked for reference types, as .NET does). */
+            if (expected && type->element != expected) {
+                IR_THROW(IR_FAULT_ARRAY_TYPE);
+            }
+            S(IR_A).p = (iron_u8 *)iron_vector_data_inline(array) + (iron_size)(uint32_t)S(IR_C).i4 * payload->element_size;
+            IR_NEXT(2);
+        }
+        IR_CASE(STELEM_REF_HEAP) {
+            void *value = S(IR_C).p;
+            void *element = vector_element(ctx, S(IR_A).p, S(IR_B).i4, sizeof(void *), IRON_TRUE, value, IRON_TRUE, &fault);
+
+            if (!element) {
+                goto ir_fault;
+            }
+            IR_STORE_REF(S(IR_A).p, element, value);
+            IR_NEXT(1);
         }
         IR_CASE(CALL_INIT) {
             site = (iron_ir_call_site_t *)pc[1].u.p;
@@ -1085,6 +1157,11 @@ iron_bool iron_ir_arguments_supported(const struct iron_ir_method *ir, const iro
         switch (ir->arg_reps[index]) {
             case IR_REP_REF:
                 if (type != IRON_VAL_OBJ) {
+                    return IRON_FALSE;
+                }
+                break;
+            case IR_REP_BYREF:
+                if (type != IRON_VAL_BYREF && type != IRON_VAL_PTR) {
                     return IRON_FALSE;
                 }
                 break;

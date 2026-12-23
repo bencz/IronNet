@@ -50,28 +50,14 @@ static iron_bool generic_method_inst_equals(const void *left, const void *right,
 
 iron_bool iron_domain_register_descriptor(iron_domain_t *domain, iron_runtime_type_t *type)
 {
-    void *key;
-    iron_u8 present;
-
-    if (!domain || !type) {
-        return IRON_FALSE;
-    }
-
-    key = type;
-    present = 1;
-    return iron_hashmap_set(&domain->type_descriptors, &key, &present);
+    return domain && type && iron_pointer_set_add(&domain->type_descriptors, type);
 }
 
 void iron_domain_unregister_descriptor(iron_domain_t *domain, iron_runtime_type_t *type)
 {
-    void *key;
-
-    if (!domain || !type) {
-        return;
+    if (domain && type) {
+        iron_pointer_set_remove(&domain->type_descriptors, type);
     }
-
-    key = type;
-    iron_hashmap_remove(&domain->type_descriptors, &key);
 }
 
 iron_result_t iron_domain_create(iron_domain_t **out_domain,
@@ -145,9 +131,7 @@ iron_result_t iron_domain_create(iron_domain_t **out_domain,
 
     iron_constructed_types_init(domain);
 
-    iron_hashmap_init(&domain->type_descriptors, alloc,
-                      sizeof(void *), sizeof(iron_u8),
-                      iron_hash_ptr, iron_ptr_eq);
+    iron_pointer_set_init(&domain->type_descriptors, alloc);
     
     iron_hashmap_init(&domain->generic_method_cache, alloc,
                       sizeof(struct iron_generic_method_inst), sizeof(iron_runtime_method_t *),
@@ -198,10 +182,13 @@ void iron_domain_destroy(iron_domain_t *domain)
     if (domain->static_root_types) {
         iron_free(domain->allocator, domain->static_root_types, domain->static_root_type_capacity * sizeof(iron_runtime_type_t *));
     }
+    if (domain->monitored_types) {
+        iron_free(domain->allocator, domain->monitored_types, domain->monitored_type_capacity * sizeof(iron_runtime_type_t *));
+    }
 
     /* Free caches */
     iron_hashmap_destroy(&domain->type_cache);
-    iron_hashmap_destroy(&domain->type_descriptors);
+    iron_pointer_set_destroy(&domain->type_descriptors);
     iron_hashmap_destroy(&domain->generic_method_cache);
     iron_interner_destroy(&domain->interner);
     iron_cond_destroy(&domain->type_init_done);
@@ -393,16 +380,28 @@ void iron_domain_unbind_context(iron_domain_t *domain, iron_exec_context_t *ctx)
     }
 }
 
-iron_bool iron_domain_is_type_descriptor(const iron_domain_t *domain, const void *pointer)
+/* The first size of the domain's lists of types (thread_static_types, static_root_types, monitored_types); they double
+ * when full. */
+#define DOMAIN_TYPE_LIST_FIRST_CAPACITY 16u
+
+iron_result_t iron_domain_reserve_type_list(iron_domain_t *domain, iron_runtime_type_t ***types, iron_u32 count, iron_u32 *capacity)
 {
-    void *key;
-    iron_u8 present;
+    iron_u32 grown;
+    iron_runtime_type_t **list;
+    iron_size bytes;
 
-    if (!domain || !pointer) {
-        return IRON_FALSE;
+    if (count < *capacity) {
+        return IRON_SUCCESS;
     }
-
-    key = (void *)pointer;
-    present = 0;
-    return iron_hashmap_get(&domain->type_descriptors, &key, &present) && present != 0;
+    grown = *capacity != 0 ? *capacity * 2 : DOMAIN_TYPE_LIST_FIRST_CAPACITY;
+    if (grown <= *capacity || !iron_size_mul_add(grown, sizeof(*list), 0, &bytes)) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Too many types in a list of the domain");
+    }
+    list = (iron_runtime_type_t **)iron_realloc(domain->allocator, *types, *capacity * sizeof(*list), bytes);
+    if (!list) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to grow a list of types of the domain");
+    }
+    *types = list;
+    *capacity = grown;
+    return IRON_SUCCESS;
 }

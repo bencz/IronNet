@@ -95,7 +95,8 @@ typedef enum iron_frame_flags {
     IRON_FRAME_FILTER        = 0x04,  /* Filter block active */
     IRON_FRAME_TAIL_CALL     = 0x08,  /* Tail call optimization */
     IRON_FRAME_CONSTRAINED   = 0x10,  /* Constrained call prefix */
-    IRON_FRAME_FILTER_REJECTED = 0x20 /* Resume handler search after a false filter */
+    IRON_FRAME_FILTER_REJECTED = 0x20, /* Resume handler search after a false filter */
+    IRON_FRAME_NARROW_ADDRESSED = 0x40 /* a managed pointer to a local or argument narrower than int32 was taken */
 } iron_frame_flags_t;
 
 /* A finally can itself contain protected regions, so continuations must nest. */
@@ -228,6 +229,7 @@ struct iron_thread_context {
     iron_result_t execution_result;
     iron_bool start_has_parameter;
     iron_bool native_joined;          /* joined or detached; written and read under the context's thread_lock */
+    struct iron_thread_context *next_stopped;  /* the next of ctx->stopped_threads, under thread_lock */
     iron_bool owns_execution_lock;
     volatile iron_i32 background;    /* Thread.IsBackground (atomic, seq_cst): the process does not wait for it at exit */
     iron_bool runtime_thread;        /* a thread of the runtime (the finalizer thread), set before it is visible */
@@ -312,6 +314,7 @@ struct iron_exec_context {
     iron_u32 thread_count;
     iron_u32 thread_capacity;
     iron_u32 next_thread_id;
+    iron_thread_context_t *stopped_threads;  /* stopped threads not reaped yet, linked by next_stopped, under thread_lock */
 
     /* Platform synchronization state, kept opaque outside the execution engine. */
     void *thread_tls;
@@ -626,5 +629,8 @@ IRON_API iron_result_t iron_monitor_wait(iron_exec_context_t *ctx, void *obj,
 IRON_API iron_result_t iron_monitor_pulse(iron_exec_context_t *ctx, void *obj);
 IRON_API iron_result_t iron_monitor_pulse_all(iron_exec_context_t *ctx, void *obj);
 IRON_API void iron_monitor_destroy_object(iron_exec_context_t *ctx, void *obj);
+/* Destroys the monitors of the type descriptors locked as System.Type objects (lock (typeof(T))), when the context
+ * that created them goes away. */
+IRON_API void iron_monitor_destroy_types(iron_exec_context_t *ctx);
 
 #endif /* IRON_EXEC_H */

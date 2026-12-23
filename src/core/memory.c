@@ -801,13 +801,11 @@ iron_u32 iron_hash_string(const void *key, iron_size key_size)
 /* Pointers are aligned, so their low bits carry no information; a multiplicative mix spreads the rest. */
 iron_u32 iron_hash_ptr(const void *key, iron_size key_size)
 {
-    uintptr_t value;
-    iron_u64 mixed;
+    const void *value;
 
     (void)key_size;
     memcpy(&value, key, sizeof(value));
-    mixed = ((iron_u64)value >> 3) * 0x9E3779B97F4A7C15ull;
-    return (iron_u32)(mixed >> 32) ^ (iron_u32)mixed;
+    return iron_pointer_hash(value);
 }
 
 iron_u32 iron_hash_u32(const void *key, iron_size key_size)
@@ -881,6 +879,107 @@ static iron_bool hashmap_storage_size(const iron_hashmap_t *map, iron_size *tota
     iron_size values_offset;
 
     return hashmap_layout(map, map->capacity, &keys_offset, &values_offset, total);
+}
+
+/* The first capacity of a pointer set; it doubles when half full. */
+#define POINTER_SET_FIRST_CAPACITY 16u
+
+void iron_pointer_set_init(iron_pointer_set_t *set, iron_allocator_t *allocator)
+{
+    memset(set, 0, sizeof(*set));
+    set->allocator = allocator;
+}
+
+void iron_pointer_set_destroy(iron_pointer_set_t *set)
+{
+    if (set->slots) {
+        iron_free(set->allocator, (void *)set->slots, set->capacity * sizeof(*set->slots));
+    }
+    iron_pointer_set_init(set, set->allocator);
+}
+
+/* Moves every member to a new array of capacity slots. */
+static iron_bool pointer_set_resize(iron_pointer_set_t *set, iron_size capacity)
+{
+    const void **slots;
+    iron_size bytes;
+    iron_size index;
+
+    if (!iron_size_mul_add(capacity, sizeof(*slots), 0, &bytes) || !(slots = (const void **)iron_alloc(set->allocator, bytes))) {
+        return IRON_FALSE;
+    }
+    memset((void *)slots, 0, bytes);
+    for (index = 0; index < set->capacity; index++) {
+        const void *member = set->slots[index];
+        iron_size slot;
+
+        if (!member) {
+            continue;
+        }
+        for (slot = iron_pointer_hash(member) & (capacity - 1); slots[slot]; slot = (slot + 1) & (capacity - 1)) {
+        }
+        slots[slot] = member;
+    }
+    if (set->slots) {
+        iron_free(set->allocator, (void *)set->slots, set->capacity * sizeof(*set->slots));
+    }
+    set->slots = slots;
+    set->capacity = capacity;
+    return IRON_TRUE;
+}
+
+iron_bool iron_pointer_set_add(iron_pointer_set_t *set, const void *pointer)
+{
+    iron_size index;
+
+    if (!pointer) {
+        return IRON_FALSE;
+    }
+    if (iron_pointer_set_contains(set, pointer)) {
+        return IRON_TRUE;
+    }
+    if ((set->count + 1) * 2 > set->capacity) {
+        iron_size capacity = set->capacity != 0 ? set->capacity * 2 : POINTER_SET_FIRST_CAPACITY;
+
+        if (capacity <= set->capacity || !pointer_set_resize(set, capacity)) {
+            return IRON_FALSE;
+        }
+    }
+    for (index = iron_pointer_hash(pointer) & (set->capacity - 1); set->slots[index]; index = (index + 1) & (set->capacity - 1)) {
+    }
+    set->slots[index] = pointer;
+    set->count++;
+    return IRON_TRUE;
+}
+
+void iron_pointer_set_remove(iron_pointer_set_t *set, const void *pointer)
+{
+    iron_size mask;
+    iron_size hole;
+    iron_size index;
+
+    if (set->count == 0 || !pointer) {
+        return;
+    }
+    mask = set->capacity - 1;
+    for (hole = iron_pointer_hash(pointer) & mask; set->slots[hole] != pointer; hole = (hole + 1) & mask) {
+        if (!set->slots[hole]) {
+            return;
+        }
+    }
+    set->slots[hole] = NULL;
+    set->count--;
+    /* A later member of the run moves into the hole unless its home slot lies cyclically in (hole, index]: there it is
+     * still reachable from its home. */
+    for (index = (hole + 1) & mask; set->slots[index]; index = (index + 1) & mask) {
+        iron_size home = iron_pointer_hash(set->slots[index]) & mask;
+
+        if (((index - home) & mask) >= ((index - hole) & mask)) {
+            set->slots[hole] = set->slots[index];
+            set->slots[index] = NULL;
+            hole = index;
+        }
+    }
 }
 
 void iron_hashmap_destroy(iron_hashmap_t *map)

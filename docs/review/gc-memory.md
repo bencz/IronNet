@@ -16,7 +16,7 @@ interpreter lock. It does not scale to large heaps and is not memory-safe today.
   GC handle, or by allocating without a collection; `--gc-stress` (a collection before every allocation, run on every
   example by CTest) is what finds the places that forget.
 - **Marking cost**: the trigger adapts (the next collection waits until the heap is twice what survived, at least the
-  configured threshold), a marked reference is validated with one lookup in the `live_objects` hash map, and objects
+  configured threshold), a marked reference is validated with one lookup in the `live_objects` pointer set, and objects
   and arrays that hold no references are not scanned. Every pointer, byref and typed-reference root and every pending
   copy source still walks the whole object list. Marking is iterative and scans objects through per-type GC
   descriptors; finalizers come from the `Object.Finalize` vtable slot ([design/gc.md](../design/gc.md), step 1).
@@ -43,7 +43,7 @@ current collector safe enough to keep developing against in the meantime.
   collection costs O(such roots × objects).
 - What is in place: `iron_gc_collect` sets `next_collection_heap` to twice the heap left after the collection, at
   least `config.threshold` (threshold 0, `--gc-stress`, still collects before every allocation); `gc_find_object_header`
-  validates a reference with one lookup in the `live_objects` hash map; objects are scanned through their type's GC
+  validates a reference with one lookup in the `live_objects` pointer set; objects are scanned through their type's GC
   descriptor (the offsets of its reference slots), and objects and arrays that hold no references are not scanned.
   `examples/LargeLiveHeapTest.cs` allocates in a loop above a 1 MB live array.
 - Fix: O(1) interior-pointer lookup (section 4.2; design/gc.md section 4.4).
@@ -88,19 +88,21 @@ current collector safe enough to keep developing against in the meantime.
 - Fix: a default of unlimited or a fraction of physical memory, a host option, and a preallocated
   `OutOfMemoryException`.
 
-### [high] H10. `System.Type` objects have no object header, but header macros are applied to them
-- Category: memory-safety. `monitor.c:44-46`, `326-336`; `gc.h` (`IRON_GC_HEADER`). CONFIRMED (ASan and gdb).
-- Type objects are raw `iron_runtime_type_t` descriptors. `lock (typeof(List<int>))` is a heap-buffer-overflow
-  (underflow) in `get_object_monitor`.
-- For TypeDef types (elements of the contiguous `assembly->types[]`), `IRON_GC_HEADER(B)->sync_block` aliases the
-  previous type's `type_initializer`. gdb at `iron_monitor_exit` for `lock(typeof(B))` shows both hold the same monitor
-  pointer, so the `.cctor` pointer of class `A` has been overwritten.
-- Because a Type object has no header, `iron_managed_reference_get_type` (`exec.c:2209-2219`) first looks every
-  reference up in the domain's `type_descriptors` hash map (`iron_domain_is_type_descriptor`, `domain.c`).
-  `callvirt` (`exec.c:4551`, `4574`), `ldvirtftn`, and `isinst`/`castclass` (through
-  `iron_managed_reference_is_assignable`) pay that lookup on every execution.
-- Fix: make `RuntimeType` a real managed object (header plus descriptor pointer) cached on the descriptor and rooted via
-  the statics list.
+### [medium] H10. `System.Type` objects have no object header
+- Category: memory-safety. `gc.h` (`iron_gc_get_type`, `iron_gc_get_size`, `IRON_GC_HEADER`). By reading.
+- Type objects are raw `iron_runtime_type_t` descriptors, not heap objects: the header accessors applied to one read
+  the memory in front of it (for TypeDef types, the end of the previous descriptor in `assembly->types[]`). Every
+  reader that may receive a `System.Type` tests `iron_domain_is_type_descriptor` first:
+  `iron_managed_reference_get_type` (`callvirt`, `ldvirtftn`, casts), the IR's `stelem.ref` for values whose static type
+  can hold a `Type`, and the monitor.
+- The monitor of a descriptor (`lock (typeof(T))`) is a field of the descriptor (`monitor.c`), so locking a type no
+  longer overwrites the previous type's `type_initializer` (`examples/TypeLockTest.cs`, run under ASan by the `asan`
+  preset); the domain lists the locked types and their monitors are destroyed with the context.
+- The descriptor test is an inline lookup in a pointer set (`iron_pointer_set_t`, at most half full), about 20
+  instructions per test; a `lock` on an ordinary object pays it on every monitor call (+0.9% on a loop of 200,000
+  `lock` statements, Release, callgrind).
+- Fix: make `RuntimeType` a real managed object (header plus descriptor pointer) cached on the descriptor, or, after the
+  new heap, test "outside the heap" with the chunk map (design/gc.md section 3.1).
 
 ### [medium] M2. Dynamic-array and pool alignment; 32-bit strict-alignment hazard
 - Category: portability. `memory.c:542-604` (dynamic arrays), `370-425` (pool), `88-99` (`sys_alloc`). By reading.
@@ -156,8 +158,8 @@ current collector safe enough to keep developing against in the meantime.
   `GCSettings`. `GC.cs` has only `Collect`, `Collect(int)`, `GetTotalMemory`, `SuppressFinalize`,
   `ReRegisterForFinalize`, `WaitForPendingFinalizers`, `KeepAlive`, `GetGeneration(object)`,
   `GetGeneration(WeakReference)`, `MaxGeneration`.
-- **Handles and weak references**: `GCHandle`/`GCHandleType` (including pinned and `AddrOfPinnedObject`),
-  `WeakReference`, `WeakReference<T>`, `ConditionalWeakTable<,>` (needs dependent handles).
+- **Handles and weak references**: `ConditionalWeakTable<,>` (needs dependent handles). `GCHandle`, `GCHandleType`,
+  `WeakReference` and `WeakReference<T>` exist over the handle table ([design/gc.md](../design/gc.md) section 6.4).
 - **Finalization**: `CriticalFinalizerObject`/`SafeHandle` ordering.
 - **Statics**: `ThreadLocal<T>`. The blocks of `[ThreadStatic]` fields are marked as roots of their thread
   (`gc_mark_thread_statics`).
@@ -320,8 +322,8 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 3. **New heap**: two-word header, size-class blocks with side mark bitmaps, thread-local free lists, large-object space,
    lazy sweep, pacing, managed OOM (4.1, 4.2, 4.5; H9, M5).
 4. **Frames and roots**: segmented per-thread stack with inline value types and reference maps, handle scopes for
-   internal calls, statics arena, real `RuntimeType` objects, handle table plus
-   `GCHandle`/`WeakReference`/`ConditionalWeakTable` (4.3; H8, H10, H11).
+   internal calls, statics arena, real `RuntimeType` objects, `ConditionalWeakTable` (4.3; H8, H10, H11). The
+   statics registry, the handle table, `GCHandle` and `WeakReference` are done.
 5. **Finalizer thread and weak semantics** (4.8): done except dependent handles; string interning (M4).
 6. **Safepoint protocol** replacing the batch hand-over of the execution lock (4.7), then the runtime thread pool and
    async fast paths (4.9).
@@ -329,7 +331,7 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 8. **`memory.c` cleanup** (4.10) alongside steps 2 and 3, since the hash map and allocators sit under type loading and
    the interner.
 
-The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 3
+The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 4
 implemented).
 
 ## 6. Measured costs
@@ -386,3 +388,14 @@ their allocation counts are unchanged:
 
 A collection no longer marks the roots a second time after running finalizers. Allocation reads whether the type is
 finalizable from the descriptor it already checks, about four instructions per object.
+
+After migration step 4, `live_objects` and the domain's set of type descriptors moved from the generic hash map to a
+pointer set (`iron_pointer_set_t`: an inline lookup, linear probing, at most half full). Measured the same way against
+a build of the same tree without that change; every count is lower:
+
+| Benchmark | Instructions before | after | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Allocation` | 2,234 M | 2,141 M (-4.1%) | 231 M | 188 M (-18.6%) | 269 M | 220 M (-18.3%) |
+| `Collections` | 5,781 M | 5,737 M (-0.8%) | 76 M | 63 M (-17.4%) | 96 M | 78 M (-18.8%) |
+| `Structs` | 6,569 M | 5,929 M (-9.7%) | 1,294 M | 1,055 M (-18.4%) | 1,437 M | 1,168 M (-18.7%) |
+| `Strings` | 1,500 M | 1,497 M (-0.2%) | | | | |

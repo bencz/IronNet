@@ -3,8 +3,9 @@ using System.Collections.Generic;
 
 // Array.Sort and List.Sort with the default comparer against .NET: the NaN pre-pass of floating-point keys (where the
 // order of NaNs, negative and positive zeros and the items follows), null keys, keys with items, a CompareTo that
-// is inconsistent (sorting keys alone stays in range; with items it may throw), BinarySearch, and an explicit
-// Comparer<T>.Default, which takes the same path.
+// is inconsistent (sorting keys alone stays in range; with items it may throw, and elements outside the sorted range
+// never move), the same for a comparer that is not the default one, BinarySearch, and an explicit Comparer<T>.Default,
+// which takes the same path.
 class SortDefaultComparerTest
 {
     struct Version2 : IComparable<Version2>
@@ -22,6 +23,50 @@ class SortDefaultComparerTest
         public Liar(int id) { Id = id; }
         public int CompareTo(Liar other) => -1;
         public override string ToString() => Id.ToString();
+    }
+
+    // Reports every key at or above 20 as smaller than the key it is compared with, and everything else as larger.
+    class Edge : IComparable<Edge>
+    {
+        public int Id;
+        public Edge(int id) { Id = id; }
+        public int CompareTo(Edge other) => other.Id >= 20 ? -1 : 1;
+        public override string ToString() => Id.ToString();
+    }
+
+    sealed class EdgeComparer : IComparer<Edge>
+    {
+        public int Compare(Edge x, Edge y) => x.CompareTo(y);
+    }
+
+    static Edge[] Edges(out int[] items)
+    {
+        Edge[] edges = new Edge[25];
+        items = new int[25];
+        for (int i = 0; i < edges.Length; i++)
+        {
+            edges[i] = new Edge(i);
+            items[i] = edges[i].Id;
+        }
+        return edges;
+    }
+
+    static void SortEdges(string name, bool withItems, IComparer<Edge> comparer)
+    {
+        Edge[] edges = Edges(out int[] items);
+        Run(name, () =>
+        {
+            if (withItems)
+            {
+                Array.Sort(edges, items, 0, 20, comparer);
+            }
+            else
+            {
+                Array.Sort(edges, 0, 20, comparer);
+            }
+            Console.WriteLine(name + ": sorted");
+        });
+        Console.WriteLine(name + " keys: " + Join(edges, e => e.ToString()) + (withItems ? " items: " + Join(items, i => i.ToString()) : ""));
     }
 
     static string Show(double d) => double.IsNaN(d) ? "NaN(" + BitConverter.DoubleToInt64Bits(d).ToString("X") + ")" : (d == 0 && 1 / d < 0) ? "-0" : d.ToString();
@@ -110,6 +155,10 @@ class SortDefaultComparerTest
         Run("liars alone", () => { Array.Sort(liars); Console.WriteLine("liars alone: " + Join(liars, l => l.ToString())); });
         int[] liarItems = new int[40];
         Run("liars with items", () => { Array.Sort(liars, liarItems); Console.WriteLine("liars with items: sorted"); });
+        SortEdges("edge range alone", false, null);
+        SortEdges("edge range with items", true, null);
+        SortEdges("edge range alone, comparer", false, new EdgeComparer());
+        SortEdges("edge range with items, comparer", true, new EdgeComparer());
 
         List<int> list = new List<int>();
         for (int i = 0; i < 100; i++)

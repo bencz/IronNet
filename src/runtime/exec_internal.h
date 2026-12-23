@@ -30,16 +30,17 @@ iron_runtime_type_t *iron_exec_resolve_signature_type(iron_thread_context_t *thr
 iron_result_t iron_exec_invoke_runtime_method(iron_exec_context_t *ctx, iron_runtime_method_t *method, iron_stack_value_t *args,
                                               iron_u32 arg_count, iron_stack_value_t *result);
 
-/* The string object of the user string token in method's assembly, interned (III.4.16) and cached in method; NULL when
- * the token does not name a user string or the string cannot be allocated. Can allocate, so it can collect. */
-void *iron_exec_load_literal(iron_thread_context_t *thread, iron_runtime_method_t *method, iron_token_t token);
+/* Stores in *literal the string object of the user string token in method's assembly, interned (III.4.16) and cached
+ * in method. Fails with IRON_ERR_INVALID_PROGRAM when the token names no user string and IRON_ERR_OUT_OF_MEMORY when
+ * the string cannot be allocated. Can allocate, so it can collect. */
+iron_result_t iron_exec_load_literal(iron_thread_context_t *thread, iron_runtime_method_t *method, iron_token_t token, void **literal);
 
 /* Whether a box of type boxed can be unboxed as target (III.4.32, III.4.33): the same type, or an enum and its
  * underlying primitive in either direction (I.8.7). */
 iron_bool iron_exec_unbox_compatible(iron_runtime_type_t *boxed, iron_runtime_type_t *target);
 
-/* Visits every object reference held in the IronIR frames of thread (docs/design/ironir.md, section 4.4); the GC calls
- * it for each thread it scans. */
-void iron_ir_enumerate_roots(iron_thread_context_t *thread, void (*visit)(void *context, void **reference), void *context);
+/* Reports the object references and managed pointers held in the IronIR frames of thread to visitor
+ * (docs/design/ironir.md, section 4.4); the GC calls it for each thread it scans. */
+void iron_ir_enumerate_roots(iron_thread_context_t *thread, const iron_gc_root_visitor_t *visitor);
 
 #endif /* IRON_EXEC_INTERNAL_H */

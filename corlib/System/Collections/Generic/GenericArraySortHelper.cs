@@ -182,7 +182,8 @@ namespace System.Collections.Generic
 
         // Partitions keys[lo, lo + length) and returns the pivot's position relative to lo. Sorting keys alone, the scans
         // stop at the ends of the range (GenericArraySortHelper<T>); with values, only the scans for a null pivot do
-        // (GenericArraySortHelper<TKey, TValue>), so an inconsistent CompareTo can run past the range there.
+        // (GenericArraySortHelper<TKey, TValue>), and an inconsistent CompareTo that would scan past the range raises
+        // the IndexOutOfRangeException of .NET's span over the partition.
         private int PickPivotAndPartition(TKey[] keys, TValue[] values, int lo, int length)
         {
             int hi = length - 1;
@@ -220,10 +221,10 @@ namespace System.Collections.Generic
                 }
                 else
                 {
-                    while (GreaterThan(pivot, keys[lo + ++left]))
+                    while (GreaterThan(pivot, keys[lo + ArraySortHelper<TKey, TValue>.PartitionIndex(++left, length)]))
                     {
                     }
-                    while (LessThan(pivot, keys[lo + --right]))
+                    while (LessThan(pivot, keys[lo + ArraySortHelper<TKey, TValue>.PartitionIndex(--right, length)]))
                     {
                     }
                 }

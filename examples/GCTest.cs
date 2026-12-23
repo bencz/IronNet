@@ -2,6 +2,19 @@ using System;
 
 class GCTest
 {
+    static void NullArgument(string name, Action action)
+    {
+        try
+        {
+            action();
+            Console.WriteLine(name + "(null): no exception");
+        }
+        catch (ArgumentNullException e)
+        {
+            Console.WriteLine(name + "(null): ArgumentNullException " + e.ParamName);
+        }
+    }
+
     static void Main()
     {
         Console.WriteLine("=== GC Test ===");
@@ -28,6 +41,11 @@ class GCTest
         long afterGC = GC.GetTotalMemory(false);
         Console.WriteLine("Memory after GC is non-negative: " + (afterGC >= 0));
         
+        NullArgument("SuppressFinalize", () => GC.SuppressFinalize(null));
+        NullArgument("ReRegisterForFinalize", () => GC.ReRegisterForFinalize(null));
+        NullArgument("GetGeneration(object)", () => GC.GetGeneration((object)null));
+        NullArgument("KeepAlive", () => GC.KeepAlive(null));
+
         Console.WriteLine("=== GC Test Complete ===");
     }
 }

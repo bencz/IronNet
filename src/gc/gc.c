@@ -70,12 +70,12 @@ iron_result_t iron_gc_init(iron_gc_t *gc, iron_exec_context_t *ctx,
     gc->collection_in_progress = IRON_FALSE;
     gc->collection_generation = 0;
     gc->next_collection_heap = gc->config.threshold;
-    iron_hashmap_init(&gc->live_objects, gc->allocator, sizeof(void *), sizeof(iron_u8), iron_hash_ptr, iron_ptr_eq);
+    iron_pointer_set_init(&gc->live_objects, gc->allocator);
     if (gc->config.enable_finalization) {
         iron_result_t result = iron_gc_finalization_init(gc);
 
         if (!IRON_RESULT_OK(result)) {
-            iron_hashmap_destroy(&gc->live_objects);
+            iron_pointer_set_destroy(&gc->live_objects);
             return result;
         }
     }
@@ -107,6 +107,7 @@ void iron_gc_shutdown(iron_gc_t *gc)
     if (obj) {
         IRON_ERROR_GC("GC allocation list is cyclic or corrupted after %u objects", freed_objects);
     }
+    iron_monitor_destroy_types(gc->exec_ctx);
     
     iron_gc_handles_destroy(gc);
     iron_gc_finalization_destroy(gc);
@@ -114,7 +115,7 @@ void iron_gc_shutdown(iron_gc_t *gc)
         iron_free(gc->allocator, gc->mark_stack, gc->mark_stack_capacity * sizeof(*gc->mark_stack));
     }
     IRON_DEBUG_GC("GC shutdown released %u objects", freed_objects);
-    iron_hashmap_destroy(&gc->live_objects);
+    iron_pointer_set_destroy(&gc->live_objects);
     memset(gc, 0, sizeof(iron_gc_t));
 }
 
@@ -189,14 +190,10 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     header->flags = 0;
     
     obj = (void *)(header + 1);
-    {
-        iron_u8 present = 1;
-
-        if (!iron_hashmap_set(&gc->live_objects, &obj, &present)) {
-            iron_free(gc->allocator, header, total_size);
-            gc->allocation_failed = IRON_TRUE;
-            return NULL;
-        }
+    if (!iron_pointer_set_add(&gc->live_objects, obj)) {
+        iron_free(gc->allocator, header, total_size);
+        gc->allocation_failed = IRON_TRUE;
+        return NULL;
     }
 
     /* Add to object list */
@@ -476,7 +473,7 @@ const void *iron_array_get_const_data(const void *array)
 /* The header of object when it is a live managed object; NULL for anything else (type descriptors, native memory). */
 static iron_gc_header_t *gc_find_object_header(const iron_gc_t *gc, const void *object)
 {
-    if (!gc || !object || !iron_hashmap_get(&gc->live_objects, &object, NULL)) {
+    if (!gc || !iron_pointer_set_contains(&gc->live_objects, object)) {
         return NULL;
     }
     return IRON_GC_HEADER(object);
@@ -1158,7 +1155,7 @@ static void gc_sweep(iron_gc_t *gc)
             gc->stats.object_count--;
 
             iron_monitor_destroy_object(gc->exec_ctx, dead_obj);
-            (void)iron_hashmap_remove(&gc->live_objects, &dead_obj);
+            iron_pointer_set_remove(&gc->live_objects, dead_obj);
             iron_free(gc->allocator, dead, freed_size);
         } else {
             /* Object is alive - keep it */
@@ -1235,9 +1232,42 @@ static void gc_mark_thread_statics(iron_gc_t *gc, iron_thread_context_t *thread)
     }
 }
 
-static void gc_visit_ir_root(void *gc, void **ref_slot)
+static void gc_visit_reference(void *gc, void **slot)
 {
-    iron_gc_mark((iron_gc_t *)gc, *ref_slot);
+    iron_gc_mark((iron_gc_t *)gc, *slot);
+}
+
+/* A managed pointer may hold the address just past the last element of an array (ECMA-335 II.14.4.2, III.1.1.5.2).
+ * The data of two objects never touch (each is preceded by its header), so the byte before such an address belongs
+ * to that array only. */
+static void gc_visit_interior(void *gc, void *address)
+{
+    void *object = iron_gc_find_containing_object((iron_gc_t *)gc, address);
+
+    if (!object && address) {
+        object = iron_gc_find_containing_object((iron_gc_t *)gc, (const iron_u8 *)address - 1);
+    }
+    iron_gc_mark((iron_gc_t *)gc, object);
+}
+
+static void gc_visit_value(void *gc, void *storage, iron_runtime_type_t *type)
+{
+    if (storage && type) {
+        gc_mark_value((iron_gc_t *)gc, storage, type);
+        gc_drain((iron_gc_t *)gc);
+    }
+}
+
+/* The visitor every root enumerator reports to: the IR frames and the embedder's root scanner. */
+static iron_gc_root_visitor_t gc_root_visitor(iron_gc_t *gc)
+{
+    iron_gc_root_visitor_t visitor;
+
+    visitor.reference = gc_visit_reference;
+    visitor.interior = gc_visit_interior;
+    visitor.value = gc_visit_value;
+    visitor.context = gc;
+    return visitor;
 }
 
 /* Whether thread has ended. A stopped thread's context holds no roots (managed_thread_entry released them) and its
@@ -1298,7 +1328,11 @@ static void gc_mark_thread_roots(iron_gc_t *gc, iron_thread_context_t *thread)
             gc_mark_stack_value(gc, &frame->locals[index]);
         }
     }
-    iron_ir_enumerate_roots(thread, gc_visit_ir_root, gc);
+    {
+        iron_gc_root_visitor_t visitor = gc_root_visitor(gc);
+
+        iron_ir_enumerate_roots(thread, &visitor);
+    }
 }
 
 static void gc_mark_roots(iron_gc_t *gc)
@@ -1346,9 +1380,10 @@ static void gc_mark_roots(iron_gc_t *gc)
         }
     }
     
-    /* Call custom root scanner if set */
     if (gc->scan_roots) {
-        gc->scan_roots(gc, gc->scan_roots_data);
+        iron_gc_root_visitor_t visitor = gc_root_visitor(gc);
+
+        gc->scan_roots(&visitor, gc->scan_roots_data);
     }
 }
 
@@ -1465,22 +1500,6 @@ void iron_gc_get_stats(iron_gc_t *gc, iron_gc_stats_t *stats)
  * Object Operations
  * ============================================================================ */
 
-iron_runtime_type_t *iron_gc_get_type(void *obj)
-{
-    iron_gc_header_t *header;
-    if (!obj) return NULL;
-    header = ((iron_gc_header_t *)obj) - 1;
-    return header->type;
-}
-
-iron_size iron_gc_get_size(void *obj)
-{
-    iron_gc_header_t *header;
-    if (!obj) return 0;
-    header = ((iron_gc_header_t *)obj) - 1;
-    return header->size;
-}
-
 /* GC.SuppressFinalize and GC.ReRegisterForFinalize follow CoreCLR: suppression is one header flag, which the
  * collector and the finalizer thread consume (iron_gc_take_finalize_suppressed) when they meet a registration of the
  * object; re-registering a suppressed object clears the flag, re-registering any other object adds a registration
@@ -1545,9 +1564,7 @@ void iron_gc_write_barrier_value(void *obj, void *field_addr,
     }
 }
 
-void iron_gc_set_root_scanner(iron_gc_t *gc,
-                              void (*scanner)(iron_gc_t *gc, void *data),
-                              void *user_data)
+void iron_gc_set_root_scanner(iron_gc_t *gc, iron_gc_root_scanner_fn scanner, void *user_data)
 {
     if (!gc) return;
     gc->scan_roots = scanner;

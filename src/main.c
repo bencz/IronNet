@@ -251,7 +251,7 @@ static void on_exception(iron_exec_context_t *ctx, iron_exception_t *ex)
     if (ex) {
         iron_runtime_type_t *exception_type;
 
-        exception_type = IRON_GC_HEADER(ex)->type;
+        exception_type = iron_gc_get_type(ex);
         printf("[EXCEPTION] %s\n", exception_type ? exception_type->name : "Exception");
     }
 }

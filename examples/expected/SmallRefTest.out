@@ -1,0 +1,10 @@
+read: 200 -100 -30000 60000 Z True
+written: 7 5 1234 65535 a False
+compare: True True True True True
+increment from -1: 0 0 True True
+sign flip: 127 True 127
+ToString: 7 5 1234 65535 a False
+generic: 7 5 1234 65535 a False
+enum: Big Big Low Big Low 199 199 -600 200 True 200
+arguments: 251 127 -32768 3 z True | 251 127 -32768 3 z True
+elements: 1 99 3 300 -2

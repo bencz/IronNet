@@ -104,17 +104,24 @@ static void decrement_digits(char *d, iron_u32 count)
     }
 }
 
-/* The shortest digit string that reads back as value; among strings of that length, the one closest to it. */
+/* The shortest digit string that reads back as value; among strings of that length, the one closest to it.
+ *
+ * A string that reads back lies within half an ulp of value, at most 2^-p times value for a normal value (p = 53 for a
+ * double, 24 for a float), while consecutive P-digit decimals around value are at least 10^-P times value apart. For
+ * P = 15 (double) and P = 6 (float), 2^-p is less than half that spacing, so a string of at most P digits that reads
+ * back, padded with zeros to P digits, is the correctly rounded P-digit value. Hence when the P-digit rounding reads
+ * back it is the shortest string (once its trailing zeros are removed), and when it does not, no string of P digits or
+ * fewer does. Subnormal values have fewer significant bits, so their search starts at one digit. */
 static iron_u32 shortest_digits(double value, iron_bool single, char *digits, int *exponent)
 {
     char exact[IRON_DIGIT_BUFFER_SIZE];
-    int exact_exponent;
-    iron_u32 exact_count;
+    int exact_exponent = 0;
+    iron_u32 exact_count = 0;
+    int first_precision = value < (single ? (double)FLT_MIN : DBL_MIN) ? 1 : (single ? 6 : 15);
     int precision;
     int max_precision = single ? 9 : 17;
 
-    exact_count = exact_digits(value, IRON_DOUBLE_DIGITS_MAX, exact, &exact_exponent);
-    for (precision = 1; precision <= max_precision; precision++) {
+    for (precision = first_precision; precision <= max_precision; precision++) {
         char candidate[24];
         int candidate_exponent;
         iron_u32 count;
@@ -132,7 +139,17 @@ static iron_u32 shortest_digits(double value, iron_bool single, char *digits, in
         }
 
         /* Near a power of two the rounding interval is asymmetric: the neighbour on the far side of value may read
-         * back although the closest string does not. Compare the candidate with the exact expansion to find it. */
+         * back although the closest string does not. Compare the candidate with the exact expansion to find it. No
+         * neighbour of the first precision of a normal value reads back (see above). */
+        if (precision == first_precision && first_precision > 1) {
+            continue;
+        }
+        if (exact_count == 0) {
+            exact_count = exact_digits(value, IRON_DOUBLE_DIGITS_MAX, exact, &exact_exponent);
+            if (exact_count == 0) {
+                break;
+            }
+        }
         comparison = candidate_exponent > exact_exponent ? 1 : 0;
         for (index = 0; comparison == 0 && index < exact_count; index++) {
             char c = index < count ? candidate[index] : '0';
@@ -155,15 +172,44 @@ static iron_u32 shortest_digits(double value, iron_bool single, char *digits, in
     return exact_digits(value, max_precision, digits, exponent);
 }
 
+/* Whether d[0..count) is a 1 followed by zeros. */
+static iron_bool is_power_of_ten(const char *d, iron_u32 count)
+{
+    iron_u32 index;
+
+    if (count == 0 || d[0] != '1') {
+        return IRON_FALSE;
+    }
+    for (index = 1; index < count; index++) {
+        if (d[index] != '0') {
+            return IRON_FALSE;
+        }
+    }
+    return IRON_TRUE;
+}
+
 /* The digits of value rounded to fraction_digits places after the decimal point (see the file comment). */
 static iron_u32 fractional_digits(double value, int fraction_digits, char *digits, int *exponent)
 {
     char exact[IRON_DIGIT_BUFFER_SIZE];
+    char probe[24];
+    int probe_exponent;
+    iron_u32 probe_count;
     int exact_exponent;
     iron_u32 exact_count;
     iron_u32 index;
     iron_bool rest_non_zero;
     long significant;
+
+    /* The 17-digit rounding has the exponent of the exact value unless it rounded up to a power of ten; when the first
+     * significant digit is inside the requested places, that exponent is all the rounding needs. */
+    probe_count = exact_digits(value, DBL_DECIMAL_DIG, probe, &probe_exponent);
+    if (probe_count != 0 && !is_power_of_ten(probe, probe_count)) {
+        significant = (long)probe_exponent + 1 + fraction_digits;
+        if (significant > 0) {
+            return exact_digits(value, significant > IRON_DOUBLE_DIGITS_MAX ? IRON_DOUBLE_DIGITS_MAX : (int)significant, digits, exponent);
+        }
+    }
 
     exact_count = exact_digits(value, IRON_DOUBLE_DIGITS_MAX, exact, &exact_exponent);
     while (exact_count > 1 && exact[exact_count - 1] == '0') {

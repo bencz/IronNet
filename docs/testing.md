@@ -8,7 +8,7 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
 
 `ctest --preset <preset>` runs, for the build of that preset:
 
-- `iron.unit`: the native unit tests in `tests/test_main.c` (40 cases: platform helpers such as the local UTC offset,
+- `iron.unit`: the native unit tests in `tests/test_main.c` (42 cases: platform helpers such as the local UTC offset,
   allocators, the hash map, threads, a GC copy and a few interpreter control-flow paths). They load no PE file.
 - `managed.<Example>`: each program in `examples/`, run by `ironnet`. It passes when the program exits with code 0 and
   its standard output equals `examples/expected/<Example>.out`.

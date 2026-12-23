@@ -363,15 +363,14 @@ void iron_gc_wait_for_pending_finalizers(iron_gc_t *gc)
     }
 }
 
-iron_bool iron_gc_finalizer_stop(iron_gc_t *gc, iron_bool wait)
+void iron_gc_finalizer_stop(iron_gc_t *gc)
 {
     struct iron_gc_finalization *finalization;
     iron_thread_context_t *thread;
     iron_bool acquired;
-    iron_bool busy;
 
     if (!gc || !(finalization = gc->finalization)) {
-        return IRON_TRUE;
+        return;
     }
     acquired = iron_exec_enter_execution(gc->exec_ctx);
     iron_mutex_lock(&finalization->mutex);
@@ -381,10 +380,8 @@ iron_bool iron_gc_finalizer_stop(iron_gc_t *gc, iron_bool wait)
     iron_cond_broadcast(&finalization->idle);
     iron_mutex_unlock(&finalization->mutex);
     thread = finalization->thread;
-    busy = finalization->running != NULL;
     iron_exec_leave_execution(gc->exec_ctx, acquired);
-    if (!thread || (busy && !wait)) {
-        return !busy || !thread;
+    if (thread) {
+        (void)iron_thread_ctx_join(thread, UINT32_MAX);
     }
-    return IRON_RESULT_OK(iron_thread_ctx_join(thread, UINT32_MAX));
 }

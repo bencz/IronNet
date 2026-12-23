@@ -467,8 +467,8 @@ static const icall_entry_t g_icall_table[] = {
     /* System.GC */
     { "System.GC", "Collect", "", icall_GC_Collect },
     { "System.GC", "GetTotalMemory", "System.Boolean", icall_GC_GetTotalMemory },
-    { "System.GC", "SuppressFinalize", "System.Object", icall_GC_SuppressFinalize },
-    { "System.GC", "ReRegisterForFinalize", "System.Object", icall_GC_ReRegisterForFinalize },
+    { "System.GC", "SuppressFinalizeInternal", "System.Object", icall_GC_SuppressFinalize },
+    { "System.GC", "ReRegisterForFinalizeInternal", "System.Object", icall_GC_ReRegisterForFinalize },
     { "System.GC", "WaitForPendingFinalizers", "", icall_GC_WaitForPendingFinalizers },
 
     /* System.Type */

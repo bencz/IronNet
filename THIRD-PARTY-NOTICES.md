@@ -114,6 +114,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Exception.cs`
 - `corlib/System/FieldAccessException.cs`
 - `corlib/System/FormatException.cs`
+- `corlib/System/GC.cs`
 - `corlib/System/GCCollectionMode.cs`
 - `corlib/System/Globalization/CharUnicodeInfo.cs`
 - `corlib/System/Globalization/CharUnicodeInfoData.cs`
@@ -265,6 +266,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Runtime/ExceptionServices/ExceptionDispatchInfo.cs`
 - `corlib/System/Runtime/InteropServices/GCHandle.cs`
 - `corlib/System/Runtime/InteropServices/GCHandleType.cs`
+- `corlib/System/Runtime/InteropServices/Marshal.cs`
 - `corlib/System/SByte.cs`
 - `corlib/System/Security/SecurityException.cs`
 - `corlib/System/Single.cs`

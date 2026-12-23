@@ -67,36 +67,10 @@ static iron_result_t finish_static_block(static_block_layout_t *block)
     return IRON_SUCCESS;
 }
 
-/* The first size of the domain's lists of types (thread_static_types, static_root_types); they double when full. */
-#define DOMAIN_TYPE_LIST_FIRST_CAPACITY 16u
-
-/* Makes room for one more type in the domain list *types of *capacity entries, count of them used. */
-static iron_result_t reserve_domain_type_list(iron_domain_t *domain, iron_runtime_type_t ***types, iron_u32 count, iron_u32 *capacity)
-{
-    iron_u32 grown;
-    iron_runtime_type_t **list;
-    iron_size bytes;
-
-    if (count < *capacity) {
-        return IRON_SUCCESS;
-    }
-    grown = *capacity != 0 ? *capacity * 2 : DOMAIN_TYPE_LIST_FIRST_CAPACITY;
-    if (grown <= *capacity || !iron_size_mul_add(grown, sizeof(*list), 0, &bytes)) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Too many types with static fields");
-    }
-    list = (iron_runtime_type_t **)iron_realloc(domain->allocator, *types, *capacity * sizeof(*list), bytes);
-    if (!list) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to grow a list of types with static fields");
-    }
-    *types = list;
-    *capacity = grown;
-    return IRON_SUCCESS;
-}
-
 /* Gives type the next slot of the domain's thread static blocks. */
 static iron_result_t register_thread_static_type(iron_domain_t *domain, iron_runtime_type_t *type)
 {
-    iron_result_t result = reserve_domain_type_list(domain, &domain->thread_static_types, domain->thread_static_type_count,
+    iron_result_t result = iron_domain_reserve_type_list(domain, &domain->thread_static_types, domain->thread_static_type_count,
                                                     &domain->thread_static_type_capacity);
 
     if (!IRON_RESULT_OK(result)) {
@@ -162,7 +136,7 @@ static iron_result_t compute_static_field_layout(iron_runtime_type_t *type)
     if (shared.size != 0 || per_thread.size != 0) {
         result = iron_gc_type_prepare_statics(domain->allocator, type);
         if (IRON_RESULT_OK(result) && shared.size != 0 && iron_gc_statics_have_references(type)) {
-            result = reserve_domain_type_list(domain, &domain->static_root_types, domain->static_root_type_count, &domain->static_root_type_capacity);
+            result = iron_domain_reserve_type_list(domain, &domain->static_root_types, domain->static_root_type_count, &domain->static_root_type_capacity);
         }
         if (!IRON_RESULT_OK(result)) {
             return result;
