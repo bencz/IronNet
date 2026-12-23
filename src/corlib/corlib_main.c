@@ -29,6 +29,9 @@ extern iron_result_t icall_SpanHelpers_IndexOfSequence(iron_exec_context_t*, iro
 extern iron_result_t icall_SpanHelpers_LastIndexOfSequence(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_SpanHelpers_SequenceCompareTo(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Interop_GetRandomBytes(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_SpanHelpers_EqualsIgnoreCaseAsciiPrefix(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_SpanHelpers_IndexOfAsciiCaseChange(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_SpanHelpers_ChangeCaseAscii(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_SpanHelpers_ComputeHash(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* reflection.c: delegates */
@@ -171,6 +174,7 @@ extern iron_result_t icall_GC_Collect(iron_exec_context_t*, iron_stack_value_t*,
 extern iron_result_t icall_GC_GetTotalMemory(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_GC_SuppressFinalize(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_GC_ReRegisterForFinalize(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GC_WaitForPendingFinalizers(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* type.c */
 extern iron_result_t icall_Type_GetTypeFromHandle(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -261,6 +265,13 @@ extern iron_result_t icall_Marshal_PtrToStringUniCore(iron_exec_context_t*, iron
 extern iron_result_t icall_Marshal_StringToHGlobalAnsiCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Marshal_StringToHGlobalUniCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_Marshal_GetLastWin32Error(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_Marshal_ContainsReferencesCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GCHandle_InternalAlloc(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GCHandle_InternalFree(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GCHandle_InternalGet(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GCHandle_InternalSet(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GCHandle_InternalGetHandleType(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_GCHandle_InternalAddrOfPinnedObject(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* string.c (additional) */
 extern iron_result_t icall_String_Equals(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -315,6 +326,9 @@ static const icall_entry_t g_icall_table[] = {
     { "System.SpanHelpers", "IndexOfSequence", "System.Char*,System.Int32,System.Char*,System.Int32", icall_SpanHelpers_IndexOfSequence },
     { "System.SpanHelpers", "LastIndexOfSequence", "System.Char*,System.Int32,System.Char*,System.Int32", icall_SpanHelpers_LastIndexOfSequence },
     { "System.SpanHelpers", "SequenceCompareTo", "System.Char*,System.Int32,System.Char*,System.Int32", icall_SpanHelpers_SequenceCompareTo },
+    { "System.SpanHelpers", "EqualsIgnoreCaseAsciiPrefix", "System.Char*,System.Char*,System.Int32", icall_SpanHelpers_EqualsIgnoreCaseAsciiPrefix },
+    { "System.SpanHelpers", "IndexOfAsciiCaseChange", "System.Char*,System.Int32,System.Boolean", icall_SpanHelpers_IndexOfAsciiCaseChange },
+    { "System.SpanHelpers", "ChangeCaseAscii", "System.Char*,System.Char*,System.Int32,System.Boolean", icall_SpanHelpers_ChangeCaseAscii },
     { "System.SpanHelpers", "ComputeHash", "System.Char*,System.Int32,System.UInt64", icall_SpanHelpers_ComputeHash },
     { "System.Interop", "GetRandomBytes", "System.Byte*,System.Int32", icall_Interop_GetRandomBytes },
     
@@ -455,6 +469,7 @@ static const icall_entry_t g_icall_table[] = {
     { "System.GC", "GetTotalMemory", "System.Boolean", icall_GC_GetTotalMemory },
     { "System.GC", "SuppressFinalize", "System.Object", icall_GC_SuppressFinalize },
     { "System.GC", "ReRegisterForFinalize", "System.Object", icall_GC_ReRegisterForFinalize },
+    { "System.GC", "WaitForPendingFinalizers", "", icall_GC_WaitForPendingFinalizers },
 
     /* System.Type */
     { "System.Type", "GetTypeFromHandle", "System.RuntimeTypeHandle", icall_Type_GetTypeFromHandle },
@@ -551,6 +566,13 @@ static const icall_entry_t g_icall_table[] = {
     { "System.Runtime.InteropServices.Marshal", "StringToHGlobalAnsiCore", "System.String", icall_Marshal_StringToHGlobalAnsiCore },
     { "System.Runtime.InteropServices.Marshal", "StringToHGlobalUniCore", "System.String", icall_Marshal_StringToHGlobalUniCore },
     { "System.Runtime.InteropServices.Marshal", "GetLastWin32Error", "", icall_Marshal_GetLastWin32Error },
+    { "System.Runtime.InteropServices.Marshal", "ContainsReferencesCore", "System.Object", icall_Marshal_ContainsReferencesCore },
+    { "System.Runtime.InteropServices.GCHandle", "InternalAlloc", "System.Object,System.Runtime.InteropServices.GCHandleType", icall_GCHandle_InternalAlloc },
+    { "System.Runtime.InteropServices.GCHandle", "InternalFree", "System.IntPtr", icall_GCHandle_InternalFree },
+    { "System.Runtime.InteropServices.GCHandle", "InternalGet", "System.IntPtr", icall_GCHandle_InternalGet },
+    { "System.Runtime.InteropServices.GCHandle", "InternalSet", "System.IntPtr,System.Object", icall_GCHandle_InternalSet },
+    { "System.Runtime.InteropServices.GCHandle", "InternalGetHandleType", "System.IntPtr", icall_GCHandle_InternalGetHandleType },
+    { "System.Runtime.InteropServices.GCHandle", "InternalAddrOfPinnedObject", "System.IntPtr", icall_GCHandle_InternalAddrOfPinnedObject },
 
     /* Sentinel */
     { NULL, NULL, NULL, NULL }

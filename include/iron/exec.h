@@ -215,7 +215,7 @@ struct iron_thread_context {
     iron_hashmap_t tls;
     
     /* Synchronization */
-    void *native_thread;     /* Platform-specific thread handle */
+    void *native_thread;     /* Platform-specific thread handle; written and read under the context's thread_lock */
     void *wait_handle;       /* What we're waiting on */
     
     /* Managed thread object */
@@ -227,9 +227,12 @@ struct iron_thread_context {
     void *start_parameter;
     iron_result_t execution_result;
     iron_bool start_has_parameter;
-    iron_bool native_joined;
+    iron_bool native_joined;          /* joined or detached; written and read under the context's thread_lock */
     iron_bool owns_execution_lock;
     volatile iron_i32 background;    /* Thread.IsBackground (atomic, seq_cst): the process does not wait for it at exit */
+    iron_bool runtime_thread;        /* a thread of the runtime (the finalizer thread), set before it is visible */
+    void (*runtime_run)(struct iron_thread_context *thread, void *argument);   /* what a runtime thread runs */
+    void *runtime_argument;
     iron_runtime_type_t *waiting_for_type_init;  /* a type another thread is initializing, while this one waits */
     
     /* Arena for frame allocations */
@@ -269,6 +272,14 @@ IRON_API iron_bool iron_exec_wait_foreground_threads(iron_exec_context_t *ctx);
  * never releases it, so no managed code runs again. The context and its domain must not be destroyed afterwards. */
 IRON_API void iron_exec_abandon(iron_exec_context_t *ctx);
 IRON_API iron_result_t iron_thread_ctx_start(iron_thread_context_t *thread);
+
+/* Starts a runtime thread (the finalizer thread): a background context in ctx->threads, flagged runtime_thread, so
+ * iron_exec_wait_foreground_threads neither waits for it nor counts it as a background thread still running. The
+ * native thread calls run(thread, argument), which enters and leaves execution itself; when run returns, the thread
+ * releases its stacks and ends as a managed thread does. Its owner stops it before iron_exec_destroy joins it. */
+typedef void (*iron_runtime_thread_fn)(iron_thread_context_t *thread, void *argument);
+IRON_API iron_result_t iron_exec_start_runtime_thread(iron_exec_context_t *ctx, iron_runtime_thread_fn run, void *argument,
+                                                      iron_thread_context_t **out_thread);
 IRON_API iron_result_t iron_thread_ctx_join(iron_thread_context_t *thread,
                                              iron_u32 timeout_ms);
 
@@ -399,6 +410,11 @@ IRON_API iron_ir_check_result_t iron_ir_check_method(iron_thread_context_t *thre
 /* Translates method to IronIR as its first call would, then frees the code (a test of the translator); IRON_FALSE, with
  * reason set to a static text, when IronIR does not run the method yet. Runs under the execution lock. */
 IRON_API iron_bool iron_ir_try_translate(iron_thread_context_t *thread, iron_runtime_method_t *method, const char **reason);
+
+/* The method of the managed frame depth levels below the innermost one of thread (0: the innermost, the caller of the
+ * internal call that asks), across the frames of both engines; NULL past the outermost frame. Runs on thread itself,
+ * under the execution lock. */
+IRON_API iron_runtime_method_t *iron_exec_frame_method(iron_thread_context_t *thread, iron_u32 depth);
 
 /* Execute a method */
 IRON_API iron_result_t iron_exec_method(iron_exec_context_t *ctx,

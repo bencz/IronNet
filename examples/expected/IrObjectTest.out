@@ -1,0 +1,27 @@
+True 200 -100 -30000 60000 Z -123456789 4000000000 -1234567890123 18000000000000000000 1.5 -2.25 text True Friday
+square:flat; round circle:curved; plain:flat; square:flat; 16
+211380
+124750 x-y
+13 -3 -9223372036854775808 0.5 255 -2 q True ac System.String[] 5
+string hello, not shape
+not string, shape circle
+not string, not shape, int
+not string, not shape, day
+6 Wednesday
+True
+Shape Shape String xy True
+cctor Precise
+cctor Lazy
+4342 3 counter 3
+null field: NullReferenceException: Object reference not set to an instance of an object.
+null virtual: NullReferenceException: Object reference not set to an instance of an object.
+index: IndexOutOfRangeException: Index was outside the bounds of the array.
+negative index: IndexOutOfRangeException: Index was outside the bounds of the array.
+null length: NullReferenceException: Object reference not set to an instance of an object.
+covariance: ArrayTypeMismatchException: Attempted to access an element as a type incompatible with the array.
+covariance null: stored
+cast: InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.String'.
+unbox: InvalidCastException: Unable to cast object of type 'System.String' to type 'System.Int32'.
+unbox null: NullReferenceException: Object reference not set to an instance of an object.
+negative length: OverflowException: Arithmetic operation resulted in an overflow.
+throw: InvalidOperationException: from IronIR

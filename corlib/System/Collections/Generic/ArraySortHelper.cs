@@ -2,30 +2,60 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 // Origin: https://github.com/dotnet/runtime, tag v10.0.0,
 // src/libraries/System.Private.CoreLib/src/System/Collections/Generic/ArraySortHelper.cs (adapted for IronNet: one
-// implementation over array ranges for keys alone and for keys with items, instead of spans).
+// implementation over array ranges for keys alone and for keys with items, instead of spans; the default comparison
+// of IComparable<TKey> keys goes to GenericArraySortHelper, as ArraySortHelper<T>.Default does).
 
 namespace System.Collections.Generic
 {
+    // The sort of the default comparison, implemented by GenericArraySortHelper for keys that implement IComparable.
+    internal interface IArraySortHelper<TKey, TValue>
+    {
+        void Sort(TKey[] keys, TValue[] values, int index, int length, IComparer<TKey> comparer);
+
+        int BinarySearch(TKey[] array, int index, int length, TKey value);
+    }
+
     // Introsort exactly as .NET runs it (median-of-three partition, insertion sort below 16 elements, heapsort past the
     // depth limit), so elements that compare equal end in the same order as on .NET. When values is not null, it is
     // permuted with the keys.
     internal static class ArraySortHelper<TKey, TValue>
     {
-        private const int IntrosortSizeThreshold = 16;
+        internal const int IntrosortSizeThreshold = 16;
 
-        internal static void Sort(TKey[] keys, TValue[] values, int index, int length, Comparison<TKey> comparer)
+        // The default-comparer sort of keys that implement IComparable<TKey>, else null (CoreCLR's ArraySortHelper<T>.Default
+        // chooses GenericArraySortHelper the same way).
+        private static readonly IArraySortHelper<TKey, TValue> s_defaultHelper = CreateDefaultHelper();
+
+        private static IArraySortHelper<TKey, TValue> CreateDefaultHelper()
         {
+            if (!typeof(IComparable<TKey>).IsAssignableFrom(typeof(TKey)))
+            {
+                return null;
+            }
+
+            Type helperType = typeof(GenericArraySortHelper<,>).MakeGenericType(typeof(TKey), typeof(TValue));
+            return (IArraySortHelper<TKey, TValue>)helperType.GetConstructor(Type.EmptyTypes).Invoke(null);
+        }
+
+        // Sorts with comparer, or with the default comparison when comparer is null or Comparer<TKey>.Default; values,
+        // when not null, is permuted with the keys.
+        internal static void Sort(TKey[] keys, TValue[] values, int index, int length, IComparer<TKey> comparer)
+        {
+            if (comparer == null || comparer == Comparer<TKey>.Default)
+            {
+                IArraySortHelper<TKey, TValue> helper = s_defaultHelper;
+                if (helper != null)
+                {
+                    helper.Sort(keys, values, index, length, comparer);
+                    return;
+                }
+
+                comparer = Comparer<TKey>.Default;
+            }
+
             try
             {
-                if (length > 1)
-                {
-                    int log2 = 0;
-                    for (uint n = (uint)length; n > 1; n >>= 1)
-                    {
-                        log2++;
-                    }
-                    IntroSort(keys, values, index, length, 2 * (log2 + 1), comparer);
-                }
+                SortCore(keys, values, index, length, comparer.Compare);
             }
             catch (IndexOutOfRangeException)
             {
@@ -37,8 +67,52 @@ namespace System.Collections.Generic
             }
         }
 
+        internal static void Sort(TKey[] keys, TValue[] values, int index, int length, Comparison<TKey> comparer)
+        {
+            try
+            {
+                SortCore(keys, values, index, length, comparer);
+            }
+            catch (IndexOutOfRangeException)
+            {
+                throw new ArgumentException(SR.Format(SR.Arg_BogusIComparer, comparer));
+            }
+            catch (Exception e)
+            {
+                throw new InvalidOperationException(SR.InvalidOperation_IComparerFailed, e);
+            }
+        }
+
+        // 2 * (floor(log2(length)) + 1), the depth past which IntroSort switches to heapsort.
+        internal static int IntroSortDepthLimit(int length)
+        {
+            int log2 = 0;
+            for (uint n = (uint)length; n > 1; n >>= 1)
+            {
+                log2++;
+            }
+            return 2 * (log2 + 1);
+        }
+
+        private static void SortCore(TKey[] keys, TValue[] values, int index, int length, Comparison<TKey> comparer)
+        {
+            if (length > 1)
+            {
+                IntroSort(keys, values, index, length, IntroSortDepthLimit(length), comparer);
+            }
+        }
+
         internal static int BinarySearch(TKey[] array, int index, int length, TKey value, IComparer<TKey> comparer)
         {
+            if (comparer == null || comparer == Comparer<TKey>.Default)
+            {
+                IArraySortHelper<TKey, TValue> helper = s_defaultHelper;
+                if (helper != null)
+                {
+                    return helper.BinarySearch(array, index, length, value);
+                }
+            }
+
             try
             {
                 comparer = comparer ?? Comparer<TKey>.Default;

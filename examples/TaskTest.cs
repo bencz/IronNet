@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -105,22 +106,35 @@ public static class TaskTest
         source.Dispose();
     }
 
+    // Schedules a 100 ms CancelAfter, replaces it with secondDelay, then waits past the first deadline and reports
+    // whether the source stayed uncanceled. An attempt whose two calls were more than 50 ms apart is retried, since its
+    // first timer may have fired before it was replaced: a slow scheduler cannot decide the outcome.
+    private static bool ReplacedCancelAfterStaysQuiet(int secondDelay)
+    {
+        for (int attempt = 0; attempt < 10; attempt++)
+        {
+            using (CancellationTokenSource source = new CancellationTokenSource())
+            {
+                Stopwatch watch = Stopwatch.StartNew();
+                source.CancelAfter(100);
+                source.CancelAfter(secondDelay);
+                if (watch.ElapsedMilliseconds >= 50)
+                {
+                    continue;
+                }
+
+                Thread.Sleep(250);
+                return !source.IsCancellationRequested;
+            }
+        }
+
+        return false;
+    }
+
     private static void TestCancellationScheduling()
     {
-        CancellationTokenSource disabled = new CancellationTokenSource();
-        disabled.CancelAfter(10);
-        disabled.CancelAfter(-1);
-        Thread.Sleep(30);
-        Require(!disabled.IsCancellationRequested, "CancelAfter(-1) did not disable scheduled cancellation.");
-        disabled.Dispose();
-
-        CancellationTokenSource rescheduled = new CancellationTokenSource();
-        rescheduled.CancelAfter(10);
-        rescheduled.CancelAfter(100);
-        Thread.Sleep(30);
-        Require(!rescheduled.IsCancellationRequested, "A stale CancelAfter timer canceled a rescheduled source.");
-        rescheduled.Cancel();
-        rescheduled.Dispose();
+        Require(ReplacedCancelAfterStaysQuiet(-1), "CancelAfter(-1) did not disable scheduled cancellation.");
+        Require(ReplacedCancelAfterStaysQuiet(60000), "A stale CancelAfter timer canceled a rescheduled source.");
 
         CancellationTokenSource disposed = new CancellationTokenSource();
         disposed.CancelAfter(5);

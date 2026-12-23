@@ -67,27 +67,40 @@ static iron_result_t finish_static_block(static_block_layout_t *block)
     return IRON_SUCCESS;
 }
 
-/* The first size of domain->thread_static_types; it doubles when full. */
-#define THREAD_STATIC_TYPES_FIRST_CAPACITY 16u
+/* The first size of the domain's lists of types (thread_static_types, static_root_types); they double when full. */
+#define DOMAIN_TYPE_LIST_FIRST_CAPACITY 16u
+
+/* Makes room for one more type in the domain list *types of *capacity entries, count of them used. */
+static iron_result_t reserve_domain_type_list(iron_domain_t *domain, iron_runtime_type_t ***types, iron_u32 count, iron_u32 *capacity)
+{
+    iron_u32 grown;
+    iron_runtime_type_t **list;
+    iron_size bytes;
+
+    if (count < *capacity) {
+        return IRON_SUCCESS;
+    }
+    grown = *capacity != 0 ? *capacity * 2 : DOMAIN_TYPE_LIST_FIRST_CAPACITY;
+    if (grown <= *capacity || !iron_size_mul_add(grown, sizeof(*list), 0, &bytes)) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Too many types with static fields");
+    }
+    list = (iron_runtime_type_t **)iron_realloc(domain->allocator, *types, *capacity * sizeof(*list), bytes);
+    if (!list) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to grow a list of types with static fields");
+    }
+    *types = list;
+    *capacity = grown;
+    return IRON_SUCCESS;
+}
 
 /* Gives type the next slot of the domain's thread static blocks. */
 static iron_result_t register_thread_static_type(iron_domain_t *domain, iron_runtime_type_t *type)
 {
-    if (domain->thread_static_type_count == domain->thread_static_type_capacity) {
-        iron_u32 capacity = domain->thread_static_type_capacity != 0 ? domain->thread_static_type_capacity * 2 : THREAD_STATIC_TYPES_FIRST_CAPACITY;
-        iron_runtime_type_t **types;
-        iron_size bytes;
+    iron_result_t result = reserve_domain_type_list(domain, &domain->thread_static_types, domain->thread_static_type_count,
+                                                    &domain->thread_static_type_capacity);
 
-        if (capacity <= domain->thread_static_type_capacity || !iron_size_mul_add(capacity, sizeof(*types), 0, &bytes)) {
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Too many types with thread static fields");
-        }
-        types = (iron_runtime_type_t **)iron_realloc(domain->allocator, domain->thread_static_types,
-                                                     domain->thread_static_type_capacity * sizeof(*types), bytes);
-        if (!types) {
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to grow the table of thread static types");
-        }
-        domain->thread_static_types = types;
-        domain->thread_static_type_capacity = capacity;
+    if (!IRON_RESULT_OK(result)) {
+        return result;
     }
     type->thread_static_slot = domain->thread_static_type_count;
     domain->thread_static_types[domain->thread_static_type_count++] = type;
@@ -130,11 +143,6 @@ static iron_result_t compute_static_field_layout(iron_runtime_type_t *type)
             continue;
         }
         result = place_static_field(iron_field_is_thread_static(field) ? &per_thread : &shared, field, packing);
-        /* The collector scans value-type statics through descriptors it cannot build during a collection. */
-        if (IRON_RESULT_OK(result) && domain && field->field_type && field->field_type != type &&
-            (field->field_type->kind == IRON_KIND_VALUETYPE || field->field_type->kind == IRON_KIND_ENUM)) {
-            result = iron_gc_type_prepare(domain->allocator, field->field_type);
-        }
         if (!IRON_RESULT_OK(result)) {
             return result;
         }
@@ -146,8 +154,19 @@ static iron_result_t compute_static_field_layout(iron_runtime_type_t *type)
     if (!IRON_RESULT_OK(result)) {
         return result;
     }
-    if ((shared.size != 0 && !allocator) || (per_thread.size != 0 && !domain)) {
+    if ((shared.size != 0 || per_thread.size != 0) && (!allocator || !domain)) {
         return IRON_ERROR(IRON_ERR_INVALID_STATE, "Type with static fields has no allocator");
+    }
+    /* The collector scans statics through a descriptor it cannot build during a collection, and only the static data
+     * of the types listed in static_root_types. */
+    if (shared.size != 0 || per_thread.size != 0) {
+        result = iron_gc_type_prepare_statics(domain->allocator, type);
+        if (IRON_RESULT_OK(result) && shared.size != 0 && iron_gc_statics_have_references(type)) {
+            result = reserve_domain_type_list(domain, &domain->static_root_types, domain->static_root_type_count, &domain->static_root_type_capacity);
+        }
+        if (!IRON_RESULT_OK(result)) {
+            return result;
+        }
     }
 
     /* A layout retried after a failed allocation keeps the slot it registered. */
@@ -165,6 +184,9 @@ static iron_result_t compute_static_field_layout(iron_runtime_type_t *type)
         }
         memset(type->static_data, 0, shared.size);
         type->static_data_size = shared.size;
+        if (iron_gc_statics_have_references(type)) {
+            domain->static_root_types[domain->static_root_type_count++] = type;
+        }
     }
     type->static_layout_computed = IRON_TRUE;
     return IRON_SUCCESS;
@@ -209,7 +231,7 @@ static iron_bool type_init_wait_would_deadlock(iron_exec_context_t *ctx, const i
 static iron_result_t rethrow_type_initializer_failure(iron_thread_context_t *thread, iron_runtime_type_t *type)
 {
     if (thread) {
-        iron_throw(thread, (iron_exception_t *)type->static_init_exception->target);
+        iron_throw(thread, (iron_exception_t *)iron_gc_handle_get_target(type->static_init_exception));
     }
     return IRON_ERROR(IRON_ERR_EXCEPTION, "The type initializer threw an exception");
 }

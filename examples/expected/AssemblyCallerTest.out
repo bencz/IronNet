@@ -1,0 +1,6 @@
+executing in library: CallerLibrary
+calling from program: AssemblyCallerTest
+calling from library: CallerLibrary
+executing in program: AssemblyCallerTest
+library calls program: CallerLibrary
+delegate in library: CallerLibrary

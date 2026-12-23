@@ -195,6 +195,9 @@ void iron_domain_destroy(iron_domain_t *domain)
     if (domain->thread_static_types) {
         iron_free(domain->allocator, domain->thread_static_types, domain->thread_static_type_capacity * sizeof(iron_runtime_type_t *));
     }
+    if (domain->static_root_types) {
+        iron_free(domain->allocator, domain->static_root_types, domain->static_root_type_capacity * sizeof(iron_runtime_type_t *));
+    }
 
     /* Free caches */
     iron_hashmap_destroy(&domain->type_cache);

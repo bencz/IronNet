@@ -1,0 +1,22 @@
+alive: True 10 False
+track: True
+alive after GC: True 10
+dead: False True
+dead track: False True True
+generation dead: System.ArgumentNullException: Value cannot be null. (Parameter 'wo')
+generation alive: True
+generation null: System.NullReferenceException: Object reference not set to an instance of an object.
+generation obj null: System.ArgumentNullException: Value cannot be null. (Parameter 'obj')
+retarget: True 10
+set null: False True
+null target ctor: False True
+derived: True
+generic: True 10
+generic dead: False True
+generic set: True 10
+generic set null: False
+handle weak dead: True
+handle normal alive: 3
+handle weak freed: False
+resurrected short: False
+resurrected long: True 7 True

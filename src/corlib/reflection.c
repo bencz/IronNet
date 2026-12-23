@@ -75,13 +75,18 @@ static void *get_managed_assembly(iron_exec_context_t *ctx, iron_assembly_t *ass
     return managed_object;
 }
 
-static iron_assembly_t *frame_assembly(iron_stack_frame_t *frame)
+/* The assembly of the method of the managed frame depth levels below the caller of the internal call (both engines'
+ * frames, iron_exec_frame_method). */
+static iron_assembly_t *frame_assembly(iron_exec_context_t *ctx, iron_u32 depth)
 {
-    if (!frame || !frame->method || !frame->method->declaring_type || !frame->method->declaring_type->module) {
+    iron_thread_context_t *thread = iron_exec_get_current_thread(ctx);
+    iron_runtime_method_t *method = thread ? iron_exec_frame_method(thread, depth) : NULL;
+
+    if (!method || !method->declaring_type || !method->declaring_type->module) {
         return NULL;
     }
 
-    return frame->method->declaring_type->module->assembly;
+    return method->declaring_type->module->assembly;
 }
 
 static iron_result_t return_managed_assembly(iron_exec_context_t *ctx, iron_assembly_t *assembly, iron_stack_value_t *result)
@@ -129,24 +134,16 @@ static iron_bool ascii_names_equal(const char *left, const char *right, iron_boo
 
 iron_result_t icall_Assembly_GetExecutingAssembly(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
-    iron_thread_context_t *thread;
-
     (void)args;
     (void)arg_count;
-    thread = iron_exec_get_current_thread(ctx);
-    return return_managed_assembly(ctx, thread ? frame_assembly(thread->current_frame) : NULL, result);
+    return return_managed_assembly(ctx, frame_assembly(ctx, 0), result);
 }
 
 iron_result_t icall_Assembly_GetCallingAssembly(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
-    iron_stack_frame_t *frame;
-    iron_thread_context_t *thread;
-
     (void)args;
     (void)arg_count;
-    thread = iron_exec_get_current_thread(ctx);
-    frame = thread ? thread->current_frame : NULL;
-    return return_managed_assembly(ctx, frame ? frame_assembly(frame->prev) : NULL, result);
+    return return_managed_assembly(ctx, frame_assembly(ctx, 1), result);
 }
 
 iron_result_t icall_Assembly_GetEntryAssembly(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
@@ -1544,7 +1541,7 @@ static iron_result_t invoke_reflected_method(iron_exec_context_t *ctx,
                     free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
                     return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to root a reflection by-reference argument");
                 }
-                byref_storage[parameter_index] = &byref_handles[parameter_index]->target;
+                byref_storage[parameter_index] = iron_gc_handle_target_slot(byref_handles[parameter_index]);
             } else {
                 void *box;
 

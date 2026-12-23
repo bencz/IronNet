@@ -42,6 +42,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Collections/Generic/EnumEqualityComparer.cs`
 - `corlib/System/Collections/Generic/EnumerableHelpers.cs`
 - `corlib/System/Collections/Generic/EqualityComparer.cs`
+- `corlib/System/Collections/Generic/GenericArraySortHelper.cs`
 - `corlib/System/Collections/Generic/GenericComparer.cs`
 - `corlib/System/Collections/Generic/GenericEqualityComparer.cs`
 - `corlib/System/Collections/Generic/HashSet.cs`
@@ -262,6 +263,8 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Runtime/CompilerServices/ITuple.cs`
 - `corlib/System/Runtime/CompilerServices/TupleElementNamesAttribute.cs`
 - `corlib/System/Runtime/ExceptionServices/ExceptionDispatchInfo.cs`
+- `corlib/System/Runtime/InteropServices/GCHandle.cs`
+- `corlib/System/Runtime/InteropServices/GCHandleType.cs`
 - `corlib/System/SByte.cs`
 - `corlib/System/Security/SecurityException.cs`
 - `corlib/System/Single.cs`
@@ -288,6 +291,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Threading/LazyThreadSafetyMode.cs`
 - `corlib/System/Threading/SynchronizationLockException.cs`
 - `corlib/System/Threading/Tasks/TaskCanceledException.cs`
+- `corlib/System/Threading/Tasks/TaskSchedulerException.cs`
 - `corlib/System/Threading/Thread.cs`
 - `corlib/System/Threading/ThreadStateException.cs`
 - `corlib/System/Threading/Timeout.cs`
@@ -306,6 +310,8 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/UnauthorizedAccessException.cs`
 - `corlib/System/ValueTuple.cs`
 - `corlib/System/Version.cs`
+- `corlib/System/WeakReference.cs`
+- `corlib/System/WeakReference.T.cs`
 
 Files of the native corlib that contain code translated from it (each names its source path at the translated code):
 

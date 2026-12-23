@@ -97,8 +97,6 @@ namespace System
         }
 
         // MemoryExtensions.Sort: the same introsort as Array.Sort.
-        public void Sort() => Sort(Comparer<T>.Default.Compare);
-
         public void Sort(Comparison<T> comparison) => ArraySortHelper<T, object>.Sort(_array, null, _start, _length, comparison);
 
         public int IndexOf(T value)

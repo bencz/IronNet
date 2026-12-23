@@ -1,0 +1,7 @@
+Blocking finalizer started: True
+Allocations while it blocks: 16000
+Queued object reachable through a long weak reference: True
+Finalizer of the object suppressed while queued ran: False
+Wait inside a finalizer returned: True
+Finalizer thread is a background thread: True
+Lock-taking finalizers run: 200, inside the collector's critical section: 0

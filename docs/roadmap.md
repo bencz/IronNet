@@ -91,10 +91,11 @@ Reports: [type-system](review/type-system.md), [pe-metadata](review/pe-metadata.
 
 Reports: [perf-interpreter](review/perf-interpreter.md), sections 4 and 5;
 [interpreter-semantics](review/interpreter-semantics.md), section 4. Design: [design/ironir.md](design/ironir.md),
-which also gives the migration order. State: migration steps 1 and 2 are in (the front end, the translator, the loop
-and the frame stack, for static methods over numbers without exception clauses, beside the old interpreter, selected
-with `--engine`); items 1 to 3 below are done for that subset only, and the GC root enumeration hook exists but has
-nothing to enumerate yet. Next is step 3 (fields, arrays, objects).
+which also gives the migration order. State: migration steps 1 and 2 and the object-reference part of step 3 are in
+(the front end, the translator, the loop, the frame stack and the precise root maps, for static and instance methods
+over numbers and object references without exception clauses, beside the old interpreter, selected with `--engine`);
+items 1 to 3 below are done for that subset only. Next is the rest of step 3 (managed pointers and value types in
+frames, delegates, thread statics), then step 4 (exception clauses).
 
 1. Preparation pass: basic blocks, abstract stack typing, validation (operands, branch targets, stack depth, value
    categories, entry into exception regions, prefix combinations, `InvalidProgramException`), resolved operands
@@ -116,8 +117,8 @@ token resolution leaves the hot path.
 
 ## Stage 3: memory manager
 
-Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.md](design/gc.md) (planned, under
-review), which also gives the migration order.
+Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.md](design/gc.md) (reviewed;
+steps 1 to 3 implemented), which also gives the migration order.
 
 1. Two-word object header (method table, sync word with thin lock, hash or monitor index); precomputed GC descriptors.
 2. Size-class heap in aligned chunks, thread-local allocation, O(1) address-to-object lookup, large-object space,
@@ -160,8 +161,8 @@ Report: [managed-corlib](review/managed-corlib.md), sections 3 to 5; [native-cor
    thread pool and timer queue; then the larger namespaces (`System.Xml`, `System.Net`, `System.Data`, ...) as
    separate assemblies.
 4. Native bulk primitives for loops over raw memory. Done: string search, compare, hash, copy and fill
-   (`SpanHelpers`), number digit loops. Next: transcoding, array fast paths; `Span<T>` first in its portable form, then
-   with byref fields.
+   (`SpanHelpers`), the ASCII runs of ignore-case comparison and case mapping, number digit loops. Next: transcoding,
+   array fast paths; `Span<T>` first in its portable form, then with byref fields.
 5. Reflection beyond member lookup. Done: `MethodBase.Invoke` argument rules with `TargetInvocationException`,
    `Delegate.CreateDelegate` over `iron_delegate_bind`, `DynamicInvoke`. Next: `ReflectedType`, custom attribute
    decoding, a `Binder`, manifest resources, serialization support, and the `System.Reflection.Emit` surface of the

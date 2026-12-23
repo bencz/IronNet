@@ -1,7 +1,9 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 // Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/IO/StringReader.cs
-// (adapted for IronNet: no span or asynchronous members).
+// (adapted for IronNet: no span members).
+
+using System.Threading.Tasks;
 
 namespace System.IO
 {
@@ -133,5 +135,27 @@ namespace System.IO
         }
 
         private static readonly char[] s_lineBreaks = new char[] { '\r', '\n' };
+
+        public override Task<string> ReadLineAsync()
+        {
+            return Task.FromResult(ReadLine());
+        }
+
+        public override Task<string> ReadToEndAsync()
+        {
+            return Task.FromResult(ReadToEnd());
+        }
+
+        public override Task<int> ReadBlockAsync(char[] buffer, int index, int count)
+        {
+            ValidateBuffer(buffer, index, count);
+            return Task.FromResult(ReadBlock(buffer, index, count));
+        }
+
+        public override Task<int> ReadAsync(char[] buffer, int index, int count)
+        {
+            ValidateBuffer(buffer, index, count);
+            return Task.FromResult(Read(buffer, index, count));
+        }
     }
 }

@@ -1385,7 +1385,7 @@ void *iron_exec_find_interned_string(iron_exec_context_t *ctx, void *string)
     if (!ctx || !string || !iron_hashmap_get(&ctx->interned_strings, &string, &handle)) {
         return NULL;
     }
-    return handle->target;
+    return iron_gc_handle_get_target(handle);
 }
 
 void *iron_exec_intern_string(iron_exec_context_t *ctx, void *string)
@@ -1777,7 +1777,9 @@ static void *managed_thread_entry(void *argument)
     memset(&result_value, 0, sizeof(result_value));
     result_value.type = IRON_VAL_VOID;
 
-    if (thread->start_delegate) {
+    if (thread->runtime_run) {
+        thread->runtime_run(thread, thread->runtime_argument);
+    } else if (thread->start_delegate) {
         thread->execution_result = iron_exec_invoke_delegate(thread,
                                                               thread->start_delegate,
                                                               thread->start_parameter,
@@ -1822,50 +1824,126 @@ static void *managed_thread_entry(void *argument)
     return thread;
 }
 
+/* Joins the native thread of a context that has reached IRON_THREAD_STOPPED; managed_thread_entry only returns after
+ * that store, so the join does not wait for managed code. A native thread that is never joined keeps its stack mapped,
+ * so this also runs for every stopped thread before a new one starts. Called with ctx->thread_lock held, which
+ * serializes native_joined, the joins and the detaches of iron_exec_abandon. */
+static iron_result_t join_stopped_native_thread(iron_thread_context_t *thread)
+{
+    iron_result_t result;
+
+    if (thread->native_joined) {
+        return IRON_SUCCESS;
+    }
+    result = iron_thread_join((iron_thread_t *)thread->native_thread, NULL);
+    if (IRON_RESULT_OK(result)) {
+        thread->native_joined = IRON_TRUE;
+    }
+    return result;
+}
+
+static void join_stopped_native_threads(iron_exec_context_t *ctx)
+{
+    iron_u32 index;
+
+    iron_mutex_lock((iron_mutex_t *)ctx->thread_lock);
+    for (index = 0; index < ctx->thread_count; index++) {
+        iron_thread_context_t *thread = ctx->threads[index];
+
+        if (thread && thread->native_thread && iron_atomic_load_i32((const volatile iron_i32 *)&thread->state) == IRON_THREAD_STOPPED) {
+            (void)join_stopped_native_thread(thread);
+        }
+    }
+    iron_mutex_unlock((iron_mutex_t *)ctx->thread_lock);
+}
+
 iron_result_t iron_thread_ctx_start(iron_thread_context_t *thread)
 {
     iron_thread_t *native_thread;
     iron_result_t result;
 
+    iron_mutex_t *thread_lock;
+
     if (!thread || !thread->exec_ctx) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid managed thread context");
     }
-    if (iron_atomic_load_i32((const volatile iron_i32 *)&thread->state) != IRON_THREAD_CREATED || thread->native_thread) {
-        return IRON_ERROR(IRON_ERR_INVALID_STATE, "A managed thread can only be started once");
-    }
-
     native_thread = (iron_thread_t *)iron_alloc(thread->allocator, sizeof(*native_thread));
     if (!native_thread) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the native thread handle");
     }
-
     memset(native_thread, 0, sizeof(*native_thread));
-    iron_atomic_store_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_RUNNING);
-    result = iron_thread_start(native_thread, managed_thread_entry, thread);
-    if (!IRON_RESULT_OK(result)) {
-        iron_atomic_store_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_CREATED);
+
+    join_stopped_native_threads(thread->exec_ctx);
+    /* native_thread is published under thread_lock, which the host's iron_exec_wait_foreground_threads holds without
+     * the execution lock; a context in IRON_THREAD_RUNNING without native_thread is still starting. */
+    thread_lock = (iron_mutex_t *)thread->exec_ctx->thread_lock;
+    iron_mutex_lock(thread_lock);
+    if (thread->native_thread || !iron_atomic_cas_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_CREATED, IRON_THREAD_RUNNING)) {
+        iron_mutex_unlock(thread_lock);
         iron_free(thread->allocator, native_thread, sizeof(*native_thread));
+        return IRON_ERROR(IRON_ERR_INVALID_STATE, "A managed thread can only be started once");
+    }
+    iron_mutex_unlock(thread_lock);
+
+    result = iron_thread_start(native_thread, managed_thread_entry, thread);
+    iron_mutex_lock(thread_lock);
+    if (IRON_RESULT_OK(result)) {
+        thread->native_thread = native_thread;
+    } else {
+        iron_atomic_store_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_CREATED);
+    }
+    iron_mutex_unlock(thread_lock);
+    if (!IRON_RESULT_OK(result)) {
+        iron_free(thread->allocator, native_thread, sizeof(*native_thread));
+    }
+    return result;
+}
+
+iron_result_t iron_exec_start_runtime_thread(iron_exec_context_t *ctx, iron_runtime_thread_fn run, void *argument, iron_thread_context_t **out_thread)
+{
+    iron_thread_context_t *thread;
+    iron_result_t result;
+
+    if (!run || !out_thread) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "A runtime thread requires a function");
+    }
+    result = allocate_thread_context(&thread, ctx);
+    if (!IRON_RESULT_OK(result)) {
         return result;
     }
-
-    thread->native_thread = native_thread;
+    iron_mutex_lock((iron_mutex_t *)ctx->thread_lock);
+    thread->runtime_thread = IRON_TRUE;
+    thread->runtime_run = run;
+    thread->runtime_argument = argument;
+    iron_atomic_store_i32(&thread->background, 1);
+    iron_mutex_unlock((iron_mutex_t *)ctx->thread_lock);
+    result = iron_thread_ctx_start(thread);
+    if (!IRON_RESULT_OK(result)) {
+        iron_thread_destroy(thread);
+        return result;
+    }
+    *out_thread = thread;
     return IRON_SUCCESS;
 }
 
 iron_result_t iron_thread_ctx_join(iron_thread_context_t *thread, iron_u32 timeout_ms)
 {
     iron_bool execution_suspended;
+    iron_bool started;
     iron_u64 deadline;
     iron_result_t result;
 
-    if (!thread || !thread->native_thread) {
+    if (!thread) {
+        return IRON_ERROR(IRON_ERR_INVALID_STATE, "The managed thread has not been started");
+    }
+    iron_mutex_lock((iron_mutex_t *)thread->exec_ctx->thread_lock);
+    started = thread->native_thread != NULL;
+    iron_mutex_unlock((iron_mutex_t *)thread->exec_ctx->thread_lock);
+    if (!started) {
         return IRON_ERROR(IRON_ERR_INVALID_STATE, "The managed thread has not been started");
     }
     if (thread == iron_exec_get_current_thread(thread->exec_ctx)) {
         return IRON_ERROR(IRON_ERR_DEADLOCK, "A managed thread cannot join itself");
-    }
-    if (thread->native_joined) {
-        return IRON_SUCCESS;
     }
 
     deadline = timeout_ms == UINT32_MAX ? UINT64_MAX : iron_platform_monotonic_milliseconds() + timeout_ms;
@@ -1879,10 +1957,9 @@ iron_result_t iron_thread_ctx_join(iron_thread_context_t *thread, iron_u32 timeo
         iron_thread_sleep(1);
     }
 
-    result = iron_thread_join((iron_thread_t *)thread->native_thread, NULL);
-    if (IRON_RESULT_OK(result)) {
-        thread->native_joined = IRON_TRUE;
-    }
+    iron_mutex_lock((iron_mutex_t *)thread->exec_ctx->thread_lock);
+    result = join_stopped_native_thread(thread);
+    iron_mutex_unlock((iron_mutex_t *)thread->exec_ctx->thread_lock);
     iron_exec_resume_execution(thread->exec_ctx, execution_suspended);
     return result;
 }
@@ -1942,6 +2019,7 @@ iron_bool iron_exec_wait_foreground_threads(iron_exec_context_t *ctx)
     }
     for (;;) {
         iron_thread_context_t *waited = NULL;
+        iron_bool starting = IRON_FALSE;
         iron_u32 index;
 
         /* A foreground thread may start others before it ends, so the list is scanned again after each join. */
@@ -1950,7 +2028,12 @@ iron_bool iron_exec_wait_foreground_threads(iron_exec_context_t *ctx)
         for (index = 0; index < ctx->thread_count; index++) {
             iron_thread_context_t *thread = ctx->threads[index];
 
-            if (!thread || !thread->native_thread || thread->native_joined) {
+            if (!thread || thread->native_joined || thread->runtime_thread) {
+                continue;
+            }
+            if (!thread->native_thread) {
+                starting = starting || (iron_atomic_load_i32(&thread->background) == 0 &&
+                                        iron_atomic_load_i32((const volatile iron_i32 *)&thread->state) == IRON_THREAD_RUNNING);
                 continue;
             }
             if (iron_atomic_load_i32(&thread->background) == 0) {
@@ -1961,10 +2044,13 @@ iron_bool iron_exec_wait_foreground_threads(iron_exec_context_t *ctx)
                                  iron_atomic_load_i32((const volatile iron_i32 *)&thread->state) != IRON_THREAD_STOPPED;
         }
         iron_mutex_unlock((iron_mutex_t *)ctx->thread_lock);
-        if (!waited) {
+        if (waited) {
+            (void)iron_thread_ctx_join(waited, UINT32_MAX);
+        } else if (starting) {
+            iron_thread_sleep(1);
+        } else {
             return background_running;
         }
-        (void)iron_thread_ctx_join(waited, UINT32_MAX);
     }
 }
 
@@ -1982,8 +2068,9 @@ void iron_exec_abandon(iron_exec_context_t *ctx)
     for (index = 0; index < ctx->thread_count; index++) {
         iron_thread_context_t *thread = ctx->threads[index];
 
-        if (thread && thread->native_thread && !thread->native_joined) {
-            (void)iron_thread_detach((iron_thread_t *)thread->native_thread);
+        if (thread && thread->native_thread && !thread->native_joined &&
+            IRON_RESULT_OK(iron_thread_detach((iron_thread_t *)thread->native_thread))) {
+            thread->native_joined = IRON_TRUE;
         }
     }
     iron_mutex_unlock((iron_mutex_t *)ctx->thread_lock);
@@ -1998,6 +2085,7 @@ void iron_exec_destroy(iron_exec_context_t *ctx)
         return;
     }
 
+    (void)iron_gc_finalizer_stop(&ctx->gc, IRON_TRUE);
     while (ctx->thread_count != 0) {
         iron_thread_destroy(ctx->threads[ctx->thread_count - 1]);
     }
@@ -2951,7 +3039,10 @@ iron_bool iron_stack_value_box(iron_exec_context_t *ctx, iron_runtime_type_t *ty
     /* Keep struct storage and interior references alive across the boxing allocation. */
     stack_base = thread->eval_stack.size;
     iron_stack_push(&thread->eval_stack, *value);
-    if (value->type == IRON_VAL_VALUETYPE || value->type == IRON_VAL_OBJ || value->type == IRON_VAL_PTR || value->type == IRON_VAL_BYREF) {
+    /* An IRON_VAL_PTR of a primitive type (IntPtr, UIntPtr, an enum over them) is the number itself, not the address of
+     * its storage. */
+    if (value->type == IRON_VAL_VALUETYPE || value->type == IRON_VAL_OBJ || value->type == IRON_VAL_BYREF ||
+        (value->type == IRON_VAL_PTR && (type->element_type == IRON_TYPE_END || type->element_type == IRON_TYPE_VALUETYPE))) {
         const void *storage;
 
         storage = value->type == IRON_VAL_OBJ || value->type == IRON_VAL_VALUETYPE ? value->value.obj : stack_value_address(value);
@@ -4659,7 +4750,9 @@ next_instruction:
                             (!implementation || target_method->declaring_type != runtime_type)) {
                             void *boxed;
 
-                            if (!iron_stack_value_box(thread->exec_ctx, runtime_type, &this_val, &boxed)) {
+                            /* constrained. this is a managed pointer to the value (III.2.1), which stays on the stack
+                             * while the box is allocated. */
+                            if (!iron_box_storage_value(thread->exec_ctx, runtime_type, stack_value_address(&this_val), &boxed)) {
                                 frame->flags &= ~IRON_FRAME_CONSTRAINED;
                                 frame->constrained_type = NULL;
                                 return IRON_INTERP_ERROR;
@@ -6944,6 +7037,9 @@ static const struct {
     { IRON_ERR_ARITHMETIC_OVERFLOW, "System.OverflowException", NULL },
     { IRON_ERR_BUFFER_OVERFLOW, "System.OverflowException", NULL },
     { IRON_ERR_OUT_OF_MEMORY, "System.OutOfMemoryException", NULL },
+    /* Thread.Start when the native thread cannot be created: CoreCLR throws OutOfMemoryException (comsynchronizable.cpp,
+     * CreateNewThread). */
+    { IRON_ERR_THREAD_CREATE, "System.OutOfMemoryException", "Exception of type 'System.OutOfMemoryException' was thrown." },
     { IRON_ERR_INVALID_ARGUMENT, "System.ArgumentException", NULL },
     { IRON_ERR_INVALID_GENERIC_ARGS, "System.ArgumentException", NULL },
     { IRON_ERR_CONSTRAINT_VIOLATION, "System.ArgumentException", NULL },

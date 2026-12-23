@@ -764,7 +764,7 @@ namespace System
         }
 
         // An empty or null separator set splits at white space.
-        private string[] SplitInternal(char[] separators, int count, StringSplitOptions options)
+        private unsafe string[] SplitInternal(char[] separators, int count, StringSplitOptions options)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(count);
             CheckStringSplitOptions(options);
@@ -781,12 +781,33 @@ namespace System
             }
 
             List<int> sepList = new List<int>();
-            for (int i = 0; i < Length; i++)
+            if (splitOnWhiteSpace)
             {
-                char c = this[i];
-                if (splitOnWhiteSpace ? char.IsWhiteSpace(c) : Array.IndexOf(separators, c) >= 0)
+                for (int i = 0; i < Length; i++)
                 {
-                    sepList.Add(i);
+                    if (char.IsWhiteSpace(this[i]))
+                    {
+                        sepList.Add(i);
+                    }
+                }
+            }
+            else
+            {
+                fixed (char* source = this)
+                fixed (char* values = separators)
+                {
+                    int position = 0;
+                    while (position < Length)
+                    {
+                        int index = SpanHelpers.IndexOfAnyChar(source + position, Length - position, values, separators.Length);
+                        if (index < 0)
+                        {
+                            break;
+                        }
+
+                        sepList.Add(position + index);
+                        position += index + 1;
+                    }
                 }
             }
 

@@ -9,7 +9,7 @@ KB static array alive; above the 512 KB threshold, which did not adapt then, eve
 
 ## 1. Summary
 
-The native corlib is small (about 8K lines, 226 registered icalls) and defensively written against overflow, alignment
+The native corlib is small (about 8.7K lines, 246 registered icalls) and defensively written against overflow, alignment
 and endianness at the local level (memcpy field access, LE decoding in `InitializeArray` and metadata strings). I found
 no big-endian or strict-alignment bug in these files.
 
@@ -197,7 +197,7 @@ It is not safe or compatible yet. Top risks:
 - **Marshal / interop**
   - No P/Invoke loader (no `dlopen`/`LoadLibrary` in `src/`).
   - `StructureToPtr`, `PtrToStructure`, `OffsetOf`, `Read*/Write*`, `Copy` for non-byte arrays.
-  - `AllocCoTaskMem`, `ReAllocHGlobal`, `GetFunctionPointerForDelegate`, `GetDelegateForFunctionPointer`, `GCHandle`,
+  - `AllocCoTaskMem`, `ReAllocHGlobal`, `GetFunctionPointerForDelegate`, `GetDelegateForFunctionPointer`,
     `PtrToStringUTF8`, length-taking `PtrToString*`.
 - **RuntimeHelpers**: `Equals`, `GetObjectValue`, `EnsureSufficientExecutionStack`,
   `GetUninitializedObject`.

@@ -153,11 +153,27 @@ namespace System.Threading
             }
         }
 
+        // A worker that cannot be created (out of threads or memory) is retried by the starvation check, as .NET's pool
+        // retries thread creation, rather than failing the work item.
         private static void StartWorker()
         {
-            Thread worker = new Thread(WorkerLoop);
-            worker.IsBackground = true;
-            worker.Start();
+            try
+            {
+                Thread worker = new Thread(WorkerLoop);
+                worker.IsBackground = true;
+                worker.Start();
+            }
+            catch (Exception)
+            {
+                lock (s_lock)
+                {
+                    s_workerCount--;
+                    if (s_count != 0)
+                    {
+                        ScheduleStarvationCheck();
+                    }
+                }
+            }
         }
 
         // Called with s_lock held.

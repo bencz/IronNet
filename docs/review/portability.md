@@ -180,7 +180,7 @@ Verdicts: OK = safe on BE and strict alignment. BE = wrong on big-endian. W = wo
 | `exec.c:3219-3225` | Trace reads `.i64` for any tag | Debug only |
 | `gc/gc.c:25-26`, `28-46` | Array payload, lengths, bounds; payload and element data 8-aligned on LP64 and ILP32 (`_Static_assert`) | OK |
 | `gc.c:527`, `579`, `1039-1053` | Mark and write barrier via `memcpy` | OK |
-| `gc.c` (`gc_mark_type_statics`) | Static references read with `memcpy` | OK, also with `Pack < pointer size` |
+| `gc.c` (`gc_mark_offsets`) | Instance and static references read with `memcpy` | OK, also with `Pack < pointer size` |
 | `gc.h` (`iron_gc_header_t`) | GC header 48/24 bytes; payload stays 8-aligned with malloc | OK |
 | `corlib/string.c:15-25`, `exec.c:7534-7536` | String is `u32` length + `u16[]` at payload offsets 0 and 4 | OK |
 | `core/memory.c:159-260` | Arena: aligns the absolute address, block data at a 16-aligned offset, `align - 1` bytes of slack per block for 8-aligned `malloc`, overflowing sizes return NULL | OK |

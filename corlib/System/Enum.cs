@@ -47,6 +47,24 @@ namespace System
 
         private static readonly Dictionary<Type, EnumInfo> s_enumInfos = new Dictionary<Type, EnumInfo>();
 
+        internal static TypeCode GetUnderlyingTypeCode(Type enumType)
+        {
+            return GetEnumInfo(enumType).UnderlyingTypeCode;
+        }
+
+        // The zero-extended bits of value, read in place so that the generic comparers do not box it (CoreCLR's
+        // RuntimeHelpers.EnumCompareTo and EnumEquals reinterpret the value as the underlying type the same way).
+        internal static unsafe ulong ToRawValue<TEnum>(TEnum value) where TEnum : unmanaged, Enum
+        {
+            switch (sizeof(TEnum))
+            {
+                case 1: return *(byte*)&value;
+                case 2: return *(ushort*)&value;
+                case 4: return *(uint*)&value;
+                default: return *(ulong*)&value;
+            }
+        }
+
         private static EnumInfo GetEnumInfo(Type enumType)
         {
             lock (s_enumInfos)
@@ -731,8 +749,13 @@ namespace System
         // CONTRACT with the runtime: GetHashCode of enum types is implemented as GetHashCode of the underlying type.
         public override int GetHashCode()
         {
-            ulong value = GetRawValue();
-            return GetEnumInfo(GetType()).UnderlyingTypeCode switch
+            return GetRawHashCode(GetEnumInfo(GetType()).UnderlyingTypeCode, GetRawValue());
+        }
+
+        // The hash code of the underlying type's value whose zero-extended bits are value.
+        internal static int GetRawHashCode(TypeCode underlyingTypeCode, ulong value)
+        {
+            return underlyingTypeCode switch
             {
                 TypeCode.SByte => ((sbyte)(byte)value).GetHashCode(),
                 TypeCode.Byte => ((byte)value).GetHashCode(),
@@ -756,9 +779,13 @@ namespace System
             if (GetType() != target.GetType())
                 throw new ArgumentException(SR.Format(SR.Arg_EnumAndObjectMustBeSameType, target.GetType(), GetType()));
 
-            ulong left = GetRawValue();
-            ulong right = ((Enum)target).GetRawValue();
-            switch (GetEnumInfo(GetType()).UnderlyingTypeCode)
+            return CompareRawValues(GetEnumInfo(GetType()).UnderlyingTypeCode, GetRawValue(), ((Enum)target).GetRawValue());
+        }
+
+        // Compares the underlying type's values whose zero-extended bits are left and right.
+        internal static int CompareRawValues(TypeCode underlyingTypeCode, ulong left, ulong right)
+        {
+            switch (underlyingTypeCode)
             {
                 case TypeCode.SByte: return ((sbyte)(byte)left).CompareTo((sbyte)(byte)right);
                 case TypeCode.Int16: return ((short)(ushort)left).CompareTo((short)(ushort)right);

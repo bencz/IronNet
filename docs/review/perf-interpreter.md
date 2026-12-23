@@ -219,33 +219,40 @@ Baseline of the current interpreter (Release, GCC 16.2.1, i9-11900K, best of 3, 
 0.623, Calls 0.425, Fields 1.291, Arrays 0.740, Dispatch 0.869, Collections 1.257, Allocation 0.480, Strings 0.357,
 Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md](../design/ironir.md), section 2.1.
 
-### 2.6 IronIR, migration step 2
+### 2.6 IronIR, migration steps 2 and 3
 
-IronIR runs the static methods over numbers without exception clauses (design/ironir.md, section 14, step 2); every
-other method stays on the old interpreter. Both engines are in one binary (`--engine old|ir`), so the table compares
-them on the same build: Release, GCC 16.2.1, i9-11900K, computed-goto dispatch. The machine was shared with other
-builds (load average about 45), so wall times varied by up to 50 percent between runs; user-mode instructions
-(`perf stat -e instructions:u`, whole process, startup included) are stable to 1 percent and are the figure that counts.
+IronIR runs the static and instance methods over numbers and object references without exception clauses
+(design/ironir.md, section 14, step 2 and the object part of step 3); every other method stays on the old interpreter.
+Both engines are in one binary (`--engine old|ir`), so the table compares them on the same build: Release, GCC
+16.2.1, i9-11900K, computed-goto dispatch. The column "IronIR, step 2 subset" is the same tree built with reference
+homes turned off in the translator (`home_of_type`), which restores the step 2 subset. The machine was shared with
+other builds, so wall times varied by up to 50 percent between runs; user-mode instructions (`perf stat -e
+instructions:u`, whole process, startup included) are stable to 1 percent and are the figure that counts.
 
-| Benchmark | Old engine (M instructions) | IronIR (M instructions) | Ratio | IronIR best wall time (s) |
+| Benchmark | Old engine (M instructions) | IronIR, step 2 subset (M) | IronIR, step 3 (M) | Step 3 / old |
 | --- | --- | --- | --- | --- |
-| Empty | 13 | 13 | 1.00 | 0.016 |
-| Arithmetic | 5,331 | 311 | 0.058 (17x fewer) | 0.051 |
-| Calls | 3,675 | 289 | 0.079 (13x fewer) | 0.072 |
-| Fields | 11,314 | 11,338 | 1.002 | |
-| Arrays | 5,990 | 6,009 | 1.003 | |
-| Dispatch | 6,446 | 6,401 | 0.993 | |
-| Collections | 7,785 | 7,841 | 1.007 | |
-| Allocation | 2,969 | 2,983 | 1.005 | |
-| Strings | 2,487 | 2,494 | 1.003 | |
-| Exceptions | 2,355 | 2,374 | 1.008 | |
-| Structs | 6,828 | 6,853 | 1.004 | |
+| Empty | 17 | 17 | 18 | 1.06 |
+| Arithmetic | 5,335 | 291 | 293 | 0.055 |
+| Calls | 3,677 | 284 | 285 | 0.078 |
+| Fields | 11,373 | 11,397 | 8,104 | 0.71 |
+| Arrays | 6,001 | 6,017 | 6,002 | 1.00 |
+| Dispatch | 6,388 | 6,383 | 5,419 | 0.85 |
+| Collections | 7,069 | 7,133 | 6,263 | 0.89 |
+| Allocation | 2,665 | 2,680 | 2,260 | 0.85 |
+| Strings | 2,462 | 2,470 | 1,491 | 0.61 |
+| Exceptions | 2,363 | 2,381 | 2,277 | 0.96 |
+| Structs | 6,641 | 6,670 | 6,662 | 1.00 |
 
-Arithmetic and Calls run their loops in translated methods; the other programs run almost entirely on the old
-interpreter, and their up to 0.8 percent more instructions are the first-call work: the signature test of every
-method, and the front end and translator for the static methods over numbers that pass it. With the `switch` dispatch (`IRON_ENABLE_COMPUTED_GOTO=OFF`) Arithmetic takes 373 M and Calls 326 M
-instructions: computed goto saves 13 to 16 percent. Per loop iteration, `IntLoop` (`s += i ^ (s >> 3)`, five IR
-instructions) costs 52 instructions; a call and return of `Fib` with its body, about 73.
+Arithmetic and Calls run their loops in translated methods since step 2. Step 3 moves the corlib methods over objects
+(`StringBuilder.Append`, the `List<T>` and `Dictionary<TKey,TValue>` code that needs no value-type frames, linked
+lists, virtual and interface calls on classes) to IronIR; the gains are bounded by the methods that still run on the
+old interpreter: those with exception clauses (every `foreach` over a disposable enumerator, every `lock`), those
+whose frames hold managed pointers or value types (struct locals, `ldflda`, `ldelema`, instance methods of value
+types: all of Structs and the struct and `object[]` loops of Arrays), and the delegate calls of Dispatch. Each call
+across the engine boundary marshals its arguments through tagged values, which a loop that alternates between engines
+pays on every iteration. With the `switch` dispatch (`IRON_ENABLE_COMPUTED_GOTO=OFF`) Arithmetic took 373 M and Calls
+326 M instructions at step 2: computed goto saves 13 to 16 percent. Per loop iteration, `IntLoop`
+(`s += i ^ (s >> 3)`, five IR instructions) costs 52 instructions; a call and return of `Fib` with its body, about 73.
 
 ## 3. Findings
 

@@ -1,0 +1,27 @@
+stringwriter True xy| True
+line1
+3lin
+3e2|
+[rest of text]
+stringreader True a 2 3 []
+memorystream 2 2 True 4
+copy 4 4
+slow 5 00-01-02-03-04 5
+slow copy 5
+canceled True True True True
+abcdef|g|h|i|j||
+ro write -> NotSupportedException
+bad args !! ArgumentNullException: Value cannot be null. (Parameter 'buffer')
+bad off !! ArgumentOutOfRangeException: Non-negative number required. (Parameter 'offset')
+bad count !! ArgumentOutOfRangeException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection. (Parameter 'count')
+neg count !! ArgumentOutOfRangeException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection. (Parameter 'count')
+copy null !! ArgumentNullException: Value cannot be null. (Parameter 'destination')
+copy size !! ArgumentOutOfRangeException: bufferSize ('0') must be a non-negative and non-zero value. (Parameter 'bufferSize') Actual value was 0.
+copy ro dest !! NotSupportedException: Stream does not support writing.
+copy closed dest !! ObjectDisposedException: Cannot access a closed Stream. Object name: 'MemoryStream'.
+copy closed src !! ObjectDisposedException: Cannot access a closed Stream.
+reader args !! ArgumentNullException: Value cannot be null. (Parameter 'buffer')
+null reader -> 0
+slow read args !! ArgumentOutOfRangeException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection. (Parameter 'count')
+text null -> True
+sync writer -> True

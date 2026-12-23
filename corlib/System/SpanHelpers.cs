@@ -35,6 +35,20 @@ namespace System
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int SequenceCompareTo(char* first, int firstLength, char* second, int secondLength);
 
+        // The ASCII fast paths of the invariant ignore-case operations (Globalization/Ordinal.cs); each stops at the first
+        // code unit outside ASCII. EqualsIgnoreCaseAsciiPrefix: the count of leading positions where both are ASCII and
+        // equal ignoring case.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int EqualsIgnoreCaseAsciiPrefix(char* first, char* second, int length);
+
+        // The index of the first code unit that is not ASCII or that the case mapping changes, else length.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int IndexOfAsciiCaseChange(char* source, int length, bool toUpper);
+
+        // Writes the case mapping of the leading ASCII code units of source to destination; the count written.
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern int ChangeCaseAscii(char* source, char* destination, int length, bool toUpper);
+
         // Marvin32 (as .NET's string hashing) of the code units, keyed with seed.
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int ComputeHash(char* data, int length, ulong seed);

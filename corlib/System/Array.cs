@@ -144,7 +144,7 @@ namespace System
 
             if (length > 1)
             {
-                ArraySortHelper<T, object>.Sort(array, null, index, length, (comparer ?? Comparer<T>.Default).Compare);
+                ArraySortHelper<T, object>.Sort(array, null, index, length, comparer);
             }
         }
 
@@ -190,7 +190,7 @@ namespace System
 
             if (length > 1)
             {
-                ArraySortHelper<TKey, TValue>.Sort(keys, items, index, length, (comparer ?? Comparer<TKey>.Default).Compare);
+                ArraySortHelper<TKey, TValue>.Sort(keys, items, index, length, comparer);
             }
         }
 

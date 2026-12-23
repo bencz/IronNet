@@ -34,10 +34,12 @@ namespace System.Threading
 
             if (!s_threadStarted)
             {
-                s_threadStarted = true;
+                // A timer thread that cannot start leaves the timer scheduled and the failure to the caller (Timer,
+                // Task.Delay or CancelAfter); the next timer tries again.
                 Thread thread = new Thread(TimerThreadLoop);
                 thread.IsBackground = true;
                 thread.Start();
+                s_threadStarted = true;
             }
             else if (s_heap[0] == timer)
             {

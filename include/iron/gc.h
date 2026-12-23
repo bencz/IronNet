@@ -2,10 +2,7 @@
  * IronNet CLR Interpreter
  * gc.h - Garbage Collector interface
  * 
- * Simple mark-and-sweep GC with:
- * - Object pinning
- * - Weak references
- * - Finalization support
+ * Mark-and-sweep collector with strong, pinned and weak (short and long) handles and finalization
  * 
  * C11, with compiler-specific code behind portability wrappers
  */
@@ -20,9 +17,7 @@
 
 /* Flags of an object header */
 typedef enum iron_gc_flags {
-    IRON_GC_PINNED       = 0x02,
-    IRON_GC_FINALIZED    = 0x04,
-    IRON_GC_NO_FINALIZE  = 0x10
+    IRON_GC_NO_FINALIZE  = 0x10        /* GC.SuppressFinalize (gc.c) */
 } iron_gc_flags_t;
 
 /* Header in front of every managed object; IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. */
@@ -74,19 +69,17 @@ typedef struct iron_gc_stats {
  * GC Handle Types
  * ============================================================================ */
 
+/* The kinds of GC handles (docs/design/gc.md, section 6.4). */
 typedef enum iron_gc_handle_type {
-    IRON_GC_HANDLE_NORMAL,     /* Normal strong reference */
-    IRON_GC_HANDLE_PINNED,     /* Pinned (address won't change) */
-    IRON_GC_HANDLE_WEAK,       /* Weak reference (doesn't prevent collection) */
-    IRON_GC_HANDLE_WEAK_TRACK  /* Weak with resurrection tracking */
+    IRON_GC_HANDLE_NORMAL,     /* strong: keeps the target alive */
+    IRON_GC_HANDLE_PINNED,     /* strong; the target does not move (no object moves in this collector) */
+    IRON_GC_HANDLE_WEAK,       /* weak short: cleared when the target is found dead, before finalization */
+    IRON_GC_HANDLE_WEAK_TRACK, /* weak long: cleared only when the target is still dead after finalization */
+    IRON_GC_HANDLE_TYPE_COUNT
 } iron_gc_handle_type_t;
 
-/* GC handle (opaque) */
-typedef struct iron_gc_handle {
-    void *target;
-    iron_gc_handle_type_t type;
-    struct iron_gc_handle *next;
-} iron_gc_handle_t;
+/* A GC handle: a slot of the context's handle table (src/gc/handles.c), valid until iron_gc_handle_free. */
+typedef struct iron_gc_handle iron_gc_handle_t;
 
 /* ============================================================================
  * GC State
@@ -114,8 +107,12 @@ typedef struct iron_gc {
     /* Object lists */
     iron_gc_header_t *all_objects;
     
-    /* Handles */
-    iron_gc_handle_t *handles;
+    /* Handles: the handle table, created with the first handle (handles.c) */
+    struct iron_gc_handle_table *handles;
+
+    /* Finalization: the finalizable list, the ready queue and the finalizer thread (finalizer.c); NULL when
+     * config.enable_finalization is off */
+    struct iron_gc_finalization *finalization;
     
     /* Statistics */
     iron_gc_stats_t stats;
@@ -209,19 +206,40 @@ IRON_API void iron_gc_get_stats(iron_gc_t *gc, iron_gc_stats_t *stats);
  * GC Handles
  * ============================================================================ */
 
-/* Allocate handle */
-IRON_API iron_gc_handle_t *iron_gc_handle_alloc(iron_gc_t *gc, 
+/* Handles are allocated, read, written and freed under the execution lock; each operation is O(1) and none
+ * allocates managed memory. */
+
+/* A new handle of type holding target (NULL allowed); NULL when out of memory or type is not a handle type. */
+IRON_API iron_gc_handle_t *iron_gc_handle_alloc(iron_gc_t *gc,
                                                  void *target,
                                                  iron_gc_handle_type_t type);
 
-/* Free handle */
+/* The same for a handle managed code holds (GCHandle, WeakReference): only such a handle resolves from its value
+ * (iron_gc_handle_from_value), so a value from managed code never reaches the runtime's own handles. */
+IRON_API iron_gc_handle_t *iron_gc_handle_alloc_managed(iron_gc_t *gc, void *target, iron_gc_handle_type_t type);
+
+/* Frees handle; its slot is reused by a later allocation. */
 IRON_API void iron_gc_handle_free(iron_gc_t *gc, iron_gc_handle_t *handle);
 
-/* Get target from handle */
-IRON_API void *iron_gc_handle_get_target(iron_gc_handle_t *handle);
+/* The target of handle: NULL once a weak handle's target was collected. */
+IRON_API void *iron_gc_handle_get_target(const iron_gc_handle_t *handle);
 
-/* Set target in handle */
 IRON_API void iron_gc_handle_set_target(iron_gc_handle_t *handle, void *target);
+
+/* The address of handle's target slot, stable until the handle is freed: a store of a reference through it is a store
+ * to the handle (native code uses a strong handle's slot as rooted storage). */
+IRON_API void **iron_gc_handle_target_slot(iron_gc_handle_t *handle);
+
+IRON_API iron_gc_handle_type_t iron_gc_handle_get_type(const iron_gc_t *gc, const iron_gc_handle_t *handle);
+
+/* The value that stands for handle in managed code (GCHandle.ToIntPtr, the handle a WeakReference keeps): never 0. */
+IRON_API uintptr_t iron_gc_handle_to_value(const iron_gc_handle_t *handle);
+
+/* The allocated managed handle (iron_gc_handle_alloc_managed) value stands for, or NULL when value is not one: 0, a
+ * freed handle's value (also once its slot is reused, until the slot's generation counter wraps: 256 reuses on 32-bit
+ * targets, 2^32 on 64-bit ones), a runtime handle's value, any other number. Values come from managed code, so every
+ * value is checked, in O(1). */
+IRON_API iron_gc_handle_t *iron_gc_handle_from_value(const iron_gc_t *gc, uintptr_t value);
 
 /* ============================================================================
  * Object Operations
@@ -239,20 +257,22 @@ IRON_API void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *a
 /* owner when it is a live object whose payload holds address (its end included), else NULL; O(1). */
 IRON_API void *iron_gc_object_containing(const iron_gc_t *gc, void *owner, const void *address);
 
-/* Pin object */
-IRON_API void iron_gc_pin(void *obj);
-
-/* Unpin object */
-IRON_API void iron_gc_unpin(void *obj);
-
-/* Check if object is pinned */
-IRON_API iron_bool iron_gc_is_pinned(void *obj);
-
-/* Suppress finalization */
+/* GC.SuppressFinalize: obj's pending registrations are dropped when they come due (finalizer.c). */
 IRON_API void iron_gc_suppress_finalize(void *obj);
 
-/* Re-register for finalization */
-IRON_API void iron_gc_reregister_finalize(void *obj);
+/* GC.ReRegisterForFinalize: clears a suppression, or registers obj (an instance of a type with a finalizer) once more.
+ * IRON_FALSE when the registration cannot be allocated. */
+IRON_API iron_bool iron_gc_reregister_finalize(iron_gc_t *gc, void *obj);
+
+/* GC.WaitForPendingFinalizers: gives up the execution lock until the finalizer thread has run every queued finalizer
+ * and found the queue empty; returns at once on the finalizer thread, as .NET does. Called under the execution lock. */
+IRON_API void iron_gc_wait_for_pending_finalizers(iron_gc_t *gc);
+
+/* Stops the finalizer thread for good; finalizers still queued do not run, as on .NET at exit. Waits for the thread
+ * to end unless a finalizer is running and wait is IRON_FALSE: then it returns IRON_FALSE at once, and the host must
+ * abandon the context (iron_exec_abandon) instead of destroying it. Called without the execution lock: by the host
+ * after iron_exec_wait_foreground_threads, and by iron_exec_destroy (wait IRON_TRUE). */
+IRON_API iron_bool iron_gc_finalizer_stop(iron_gc_t *gc, iron_bool wait);
 
 /* ============================================================================
  * Write Barriers (for future generational GC)
@@ -279,7 +299,23 @@ IRON_API void iron_gc_mark(iron_gc_t *gc, void *obj);
  * out, and by the execution core for value types its frames hold. An error means out of memory. */
 IRON_API iron_result_t iron_gc_type_prepare(iron_allocator_t *allocator, iron_runtime_type_t *type);
 
-/* Frees what the collector built for type (its GC descriptor); called by the type loader when it frees the type, with
+/* Whether an instance of type (a value of it, for a value type) holds references: an instance field, those of
+ * embedded value types included, holds an object reference; for an array type, whether its elements do. The rule of
+ * CoreCLR's MethodTable::ContainsGCPointers, which Marshal.IsPinnable and pinned GC handles use. Read from the
+ * descriptor when it is built, else from the field metadata; allocates nothing. */
+IRON_API iron_bool iron_gc_type_contains_references(const iron_runtime_type_t *type);
+
+/* Builds the collector's descriptor of the statics of type (the reference slots of its static data and of its blocks
+ * of thread statics) once their layout is done, with the descriptors of their value types; succeeds without building
+ * while one of those has a provisional layout (the statics are then scanned through their fields). Called by static
+ * layout (statics.c). An error means out of memory. */
+IRON_API iron_result_t iron_gc_type_prepare_statics(iron_allocator_t *allocator, iron_runtime_type_t *type);
+
+/* Whether the static data of type may hold references, so the collector must scan it: IRON_FALSE only when its
+ * statics descriptor shows none. */
+IRON_API iron_bool iron_gc_statics_have_references(const iron_runtime_type_t *type);
+
+/* Frees what the collector built for type (its GC descriptors); called by the type loader when it frees the type, with
  * the domain's allocator. */
 IRON_API void iron_gc_type_release(iron_allocator_t *allocator, iron_runtime_type_t *type);
 

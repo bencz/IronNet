@@ -1,0 +1,52 @@
+pin null: True
+pin object: ok
+pin C: ok
+pin R: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin string: ok
+pin int[]: ok
+pin object[]: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin string[]: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin S[]: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin boxed int: ok
+pin boxed S: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin int[,]: ok
+pin typeof: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin typeof int: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin delegate: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin exception: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+pin enum: ok
+pin nullable boxed: ok
+type 4: System.ArgumentOutOfRangeException: Enum value was out of legal range. (Parameter 'type') [type]
+type -1: System.ArgumentOutOfRangeException: Enum value was out of legal range. (Parameter 'type') [type]
+default Target: System.InvalidOperationException: Handle is not initialized.
+default set Target: System.InvalidOperationException: Handle is not initialized.
+default Free: System.InvalidOperationException: Handle is not initialized.
+default Addr: System.InvalidOperationException: Handle is not initialized.
+default IsAllocated: False
+FromIntPtr 0: System.InvalidOperationException: Handle is not initialized.
+explicit 0: System.InvalidOperationException: Handle is not initialized.
+ToIntPtr default: True
+explicit default: True
+free twice same: System.InvalidOperationException: Handle is not initialized.
+free then IsAllocated: False
+Addr normal: System.InvalidOperationException: Handle is not pinned.
+Addr weak: System.InvalidOperationException: Handle is not pinned.
+set pinned non-pinnable: System.ArgumentException: Object contains references. (Parameter 'value') [value]
+set pinned null: True
+set normal R: R
+equality: True
+default eq: True
+normal target: x
+weak alive target: y
+addr int[] data: 7
+addr int[] empty: True
+addr string data: h
+addr C field: 42
+addr boxed int: 99
+addr int[,]: 6
+pinned then set pinnable: z
+stale Target: True
+stale Free: done
+stale IsAllocated: False
+fresh after stale: fresh
+literal after stale: 19

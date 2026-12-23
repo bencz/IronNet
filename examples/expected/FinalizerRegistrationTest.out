@@ -1,0 +1,6 @@
+Live object re-registered twice: 3
+Suppressed twice, re-registered once: 1
+Re-registered once, then suppressed: 1
+Resurrected: 1, True, finalized 1
+Dropped without re-registration: 1
+Re-registered after its finalizer ran: 3, finalized 3

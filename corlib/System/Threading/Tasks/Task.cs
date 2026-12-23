@@ -102,7 +102,17 @@ namespace System.Threading.Tasks
                 Monitor.Exit(_gate);
             }
 
-            ThreadPool.UnsafeQueueUserWorkItemInternal(this);
+            try
+            {
+                ThreadPool.UnsafeQueueUserWorkItemInternal(this);
+            }
+            catch (Exception e)
+            {
+                // The task could not be queued: it faults with the failure, which Start throws too, as in .NET.
+                TaskSchedulerException failure = new TaskSchedulerException(e);
+                Finish(TaskStatus.Faulted, new Exception[] { failure }, CancellationToken.None, null);
+                throw failure;
+            }
         }
 
         // Run by a thread-pool worker once Start queued the task.

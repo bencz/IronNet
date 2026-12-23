@@ -312,11 +312,7 @@ static iron_u8 home_of_type(const iron_runtime_type_t *type)
             if (iron_ir_is_native_int(type->element_type)) {
                 return HOME_UNSIGNED_NATIVE;
             }
-#if defined(IRON_IR_STEP3)
             return iron_type_is_managed_reference(type) ? (iron_u8)HOME_REF : (iron_u8)HOME_NONE;
-#else
-            return HOME_NONE;
-#endif
     }
 }
 
@@ -1189,6 +1185,13 @@ static iron_bool callable(iron_runtime_method_t *target)
            !untranslated_signature(target);
 }
 
+/* Whether type's instance layout is known: field offsets and instance sizes are embedded in the code, so they are
+ * computed at translation, before the type's first instance may exist. */
+static iron_bool laid_out(iron_runtime_type_t *type)
+{
+    return type->layout_computed || (IRON_RESULT_OK(iron_type_compute_layout(type)) && type->layout_computed);
+}
+
 /* Appends a site for the instruction whose site pointer is unit at. */
 static iron_bool add_site(ir_emitter_t *e, iron_u32 unit, iron_runtime_method_t *method, iron_runtime_type_t *type)
 {
@@ -1274,7 +1277,7 @@ static iron_bool emit_call(ir_emitter_t *e, const ir_insn_t *insn)
     count = argument_count(target) - (newobj ? 1u : 0u);
     base = e->depth - count;
     if (newobj) {
-        if (!owner || owner->kind == IRON_KIND_ARRAY || !iron_type_is_managed_reference(owner) || owner->instance_size == 0 ||
+        if (!owner || owner->kind == IRON_KIND_ARRAY || !iron_type_is_managed_reference(owner) || !laid_out(owner) || owner->instance_size == 0 ||
             (owner->attrs & IRON_TYPE_ABSTRACT) != 0 || iron_type_is_well_known(owner, IRON_WELL_KNOWN_STRING) ||
             (target->attrs & IRON_METHOD_STATIC) != 0) {
             return unsupported(e, "newobj of an array, a string, a value type or an abstract class");
@@ -1510,7 +1513,7 @@ static iron_bool emit_field(ir_emitter_t *e, iron_u32 index, const ir_insn_t *in
         }
         return !load || push_result(e, value, e->depth);
     }
-    if ((field->attrs & IRON_FIELD_STATIC) != 0 || !iron_type_is_managed_reference(owner) || field->offset > 0xFFFFu) {
+    if ((field->attrs & IRON_FIELD_STATIC) != 0 || !iron_type_is_managed_reference(owner) || !laid_out(owner) || field->offset > 0xFFFFu) {
         return unsupported(e, "instance field of a value type, static field through ldfld, or offset beyond 16 bits");
     }
     if (load) {
@@ -1611,14 +1614,21 @@ static iron_bool emit_object(ir_emitter_t *e, iron_u32 index, const ir_insn_t *i
     switch (insn->opcode) {
         case IRON_CEE_LDSTR:
             {
-                void *literal = iron_exec_load_literal(e->front->thread, e->method, insn->operand);
+                iron_u32 at;
 
-                /* The literal is interned, so the intern table keeps it alive for the life of the context. */
-                if (!literal || iron_exec_find_interned_string(e->front->thread->exec_ctx, literal) != literal) {
-                    return unsupported(e, "string literal");
+                /* The literal is loaded at the first execution, not here: translation must not allocate, since a
+                 * native caller may hold the arguments of the method being translated where no collection sees them. */
+                if (!record_shape(e, e->depth)) {
+                    return IRON_FALSE;
                 }
                 dst = destination(e, index, e->depth, IR_REP_REF);
-                return emit_with_pointer(e, IR_OP_LDSTR, dst, 0, 0, literal) && push_result(e, dst, e->depth);
+                if (!emit_units(e, 2, &at)) {
+                    return IRON_FALSE;
+                }
+                e->code[at].u.ri.op = IR_OP_LDSTR_INIT;
+                e->code[at].u.ri.a = (uint16_t)dst;
+                e->code[at].u.ri.i = (int32_t)insn->operand;
+                return push_result(e, dst, e->depth);
             }
         case IRON_CEE_THROW:
             if (!operand(e, top, IR_REP_REF, &source) || !record_shape(e, e->depth)) {
@@ -1660,7 +1670,7 @@ static iron_bool emit_object(ir_emitter_t *e, iron_u32 index, const ir_insn_t *i
                 e->stack[top].kind = result_kind(e, top);
                 return IRON_TRUE;
             }
-            if (iron_type_nullable_argument(type) || access_of_type(type, IRON_TRUE) == IR_ACCESS_COUNT || type->instance_size == 0) {
+            if (iron_type_nullable_argument(type) || access_of_type(type, IRON_TRUE) == IR_ACCESS_COUNT || !laid_out(type) || type->instance_size == 0) {
                 return unsupported(e, "box of a value type other than a number");
             }
             if (!coerce_to_home(e, top, home_of_type(type), IRON_FALSE, &source) || !record_shape(e, e->depth)) {
@@ -1835,7 +1845,8 @@ static iron_bool emit_instruction(ir_emitter_t *e, iron_u32 index)
             return emit_conversion(e, index, opcode);
         }
     }
-    return unsupported(e, "instruction IronIR does not translate yet");
+    /* The reason is the instruction's IL name, so iron.ir-check counts the methods each instruction keeps out. */
+    return unsupported(e, iron_opcode_name(opcode));
 }
 
 static iron_bool emit_block(ir_emitter_t *e, const ir_block_t *block)

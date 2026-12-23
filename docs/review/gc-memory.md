@@ -22,9 +22,9 @@ interpreter lock. It does not scale to large heaps and is not memory-safe today.
   descriptors; finalizers come from the `Object.Finalize` vtable slot ([design/gc.md](../design/gc.md), step 1).
 - **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with a 48-byte
   header.
-- **Finalizers run inline inside the collector** on the allocating thread, in the middle of an instruction and under
-  the interrupted code's locks.
-- **Threading**: finished threads keep their contexts and `Thread` objects.
+- **Finalizers run on a finalizer thread** after the collection ([design/gc.md](../design/gc.md) section 8); no
+  managed code runs inside the collector.
+- **Threading**: finished threads keep their contexts (not their `Thread` objects).
 - `memory.c`: dynamic-array data is misaligned for 8-byte elements on 32-bit targets (M2), and the interner ignores its
   length argument (L1).
 
@@ -48,14 +48,6 @@ current collector safe enough to keep developing against in the meantime.
   `examples/LargeLiveHeapTest.cs` allocates in a loop above a 1 MB live array.
 - Fix: O(1) interior-pointer lookup (section 4.2; design/gc.md section 4.4).
 
-### [high] H2. Finalizers run inline inside the collector on the allocating thread
-- Category: correctness/design. `gc.c:900-941`, `966-974`. CONFIRMED.
-- A finalizer runs via `iron_exec_method` on whichever thread happened to allocate, in the middle of an instruction.
-- Consequences by code reading: finalizers re-enter code under the interrupted thread's locks (monitors are
-  recursive, so a finalizer can mutate a collection mid-update); a finalizer exception is logged and swallowed (.NET
-  terminates); a blocking finalizer stalls the collection with `collection_in_progress` set.
-- Fix: finalization queue plus a dedicated finalizer thread (section 4.8).
-
 ### [medium] H4. The execution lock is not a safepoint protocol
 - Category: concurrency. `exec_method.c` (`iron_exec_method`), `exec.c` (`iron_exec_yield_execution`). By reading.
 - One mutex serializes all managed execution and every collection. A thread hands it to a waiting thread after each
@@ -65,21 +57,18 @@ current collector safe enough to keep developing against in the meantime.
 - Fix: section 4.7 (cooperative safepoints at back-edges, calls and allocation slow paths; SAFE state around blocking
   calls).
 
-### [high] H5. Finished threads keep their contexts; async work spawns one thread per continuation
-- Category: gc-safety (leak)/performance. `exec.c` (`iron_thread_destroy` is reached only from `iron_exec_destroy` and
-  one failure path), `gc.c` (`gc_mark_thread_roots`). CONFIRMED.
-- Each thread context stays in `ctx->threads` after the thread exits and keeps its `managed_thread` object alive. A
-  finished thread releases its start delegate, parameter, pending exception, evaluation stack and frame memory.
-- `Task.Run`, `Task.Yield` and continuations each use `new Thread` (`Task.cs`, `AsyncContinuation.cs`), so every await
-  that yields leaks a context.
-
-| Async probe (before the root clearing) | Result |
-|---|---|
-| 200 `await Task.Yield()` | 0.16 s |
-| 500 | 2.0 s, 35 MB RSS, 88% of samples in `iron_gc_mark` |
-| 1,000 | > 60 s (timeout) |
-
-- Fix: unregister the context when the thread stops; add a thread pool (section 4.9).
+### [medium] H5. Finished threads keep their contexts
+- Category: leak. `exec.c` (`iron_thread_destroy` is reached only from `iron_exec_destroy` and one failure path).
+  CONFIRMED.
+- Each thread context stays in `ctx->threads` after the thread exits. A finished thread releases its start delegate,
+  parameter, pending exception, evaluation stack, frame memory and thread statics. Its `Thread` object is no longer
+  a root: `gc_mark_thread_roots` skips the `managed_thread` of a stopped context, and `gc_forget_dead_threads` clears
+  that pointer when the object dies, so a later object at the same address is never taken for it
+  (`examples/ThreadContextReleaseTest.cs`). What leaks is the context structure itself, one per thread ever started.
+- Tasks and await continuations run on the corlib's thread pool (threading-platform.md), so a context leaks per pool
+  worker or timer thread that ends, not per continuation.
+- Fix: free a stopped context once its native thread is joined or detached and no Thread object refers to it; this
+  needs the join protocol of threading-platform.md (an exit event), so that no joiner still reads the context.
 
 ### [high] H8. Every value type on the eval stack or in a local is a separate GC object
 - Category: design/performance. `exec.c:2653-2731`, `2217-2232`; `iron_stack_value_t` at `types.h:537`. CONFIRMED.
@@ -152,36 +141,24 @@ current collector safe enough to keep developing against in the meantime.
 
 ### [low] L2. Dead or misleading GC API surface
 - Category: design. `gc.h`, `gc.c:592-611`, `995-1017`, `1039-1053`. By reading.
-- The pin flag (only `iron_gc_pin`, `iron_gc_unpin` and `iron_gc_is_pinned` touch it, and nothing calls them),
-  `initial_heap_size` (only logged) and the `scan_roots` hook are unused. Weak handle kinds exist but no managed API
-  reaches them.
+- `initial_heap_size` (only logged) and the `scan_roots` hook are unused. The handle table has weak and pinned kinds
+  (design/gc.md section 6.4) but no managed API reaches them yet.
 - `iron_gc_write_barrier*` are plain stores, and most heap writes (struct `memcpy`, `MemberwiseClone`, Interlocked)
   bypass them, so they cannot serve as a real barrier.
 - `Object.GetHashCode` is the object address truncated to 32 bits (`corlib/object.c:72`): low bits are always zero and
   it rules out any moving collector.
 - Debug stats underflow (`gc.c:998-1000` printed "Freed: 18446744073709550566 bytes").
 
-### [low] L3. Objects allocated during a collection are not traced by the second mark pass
-- Category: gc-safety. `gc.c` (`gc_alloc_object`, `iron_gc_collect`). By reading.
-- An object allocated while a collection runs (a finalizer allocating) gets the current mark, so the sweep keeps it.
-  The `gc_mark_roots` pass that follows the finalizers stops at that object because it is already marked, so the
-  objects it references are not traced. If a finalizer stores into it a reference to an object that nothing else marked,
-  that object is swept and the reference dangles.
-- The finalized object and everything it references are marked before its finalizer runs, and short weak handles are
-  cleared first, so today the only way for a finalizer to reach an unmarked object is a resurrection-tracking handle
-  (`IRON_GC_HANDLE_WEAK_TRACK`) created by an embedder through `iron_gc_handle_alloc`; the runtime creates none.
-- Fix: mark objects born during a collection as grey (queued for scanning) rather than black, or scan them in the
-  second pass.
-
 ## 3. Missing features (verified absent)
 
 - **System.GC**: `CollectionCount`, `Collect(int, GCCollectionMode[, bool])`,
-  `AddMemoryPressure`/`RemoveMemoryPressure`, `GetGeneration(WeakReference)`, `TryStartNoGCRegion`/`EndNoGCRegion`,
-  full-GC notification APIs, `GCSettings`. `GC.cs` has only `Collect`, `Collect(int)`, `GetTotalMemory`,
-  `SuppressFinalize`, `ReRegisterForFinalize`, `KeepAlive`, `GetGeneration(object)`, `MaxGeneration`.
+  `AddMemoryPressure`/`RemoveMemoryPressure`, `TryStartNoGCRegion`/`EndNoGCRegion`, full-GC notification APIs,
+  `GCSettings`. `GC.cs` has only `Collect`, `Collect(int)`, `GetTotalMemory`, `SuppressFinalize`,
+  `ReRegisterForFinalize`, `WaitForPendingFinalizers`, `KeepAlive`, `GetGeneration(object)`,
+  `GetGeneration(WeakReference)`, `MaxGeneration`.
 - **Handles and weak references**: `GCHandle`/`GCHandleType` (including pinned and `AddrOfPinnedObject`),
   `WeakReference`, `WeakReference<T>`, `ConditionalWeakTable<,>` (needs dependent handles).
-- **Finalization**: finalizer thread, `CriticalFinalizerObject`/`SafeHandle` ordering.
+- **Finalization**: `CriticalFinalizerObject`/`SafeHandle` ordering.
 - **Statics**: `ThreadLocal<T>`. The blocks of `[ThreadStatic]` fields are marked as roots of their thread
   (`gc_mark_thread_statics`).
 - **Strings**: literal interning, `String.Intern`, `String.IsInterned`.
@@ -314,8 +291,8 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 - Collection order: mark from roots; clear short weak handles; move unmarked finalizable objects to the ready queue and
   mark through them; resolve dependent handles to a fixpoint; clear long weak handles; sweep.
 - A dedicated finalizer thread drains the ready queue in managed code with its own exception policy.
-  `GC.WaitForPendingFinalizers` waits on a condition variable. No managed code ever runs inside the collector, which
-  removes C4 and H2 structurally.
+  `GC.WaitForPendingFinalizers` waits on a condition variable. No managed code ever runs inside the collector.
+  Implemented except dependent handles (design/gc.md section 8).
 
 ### 4.9 Async and Task workloads
 - Inline value types (4.3) keep `AsyncTaskMethodBuilder<T>` and the state-machine struct in the frame until the first
@@ -323,8 +300,8 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 - Cache completed tasks in corlib: `Task.CompletedTask`, `Task<bool>` true/false, `Task<int>` for -1..9, `default(T)`
   results.
 - Have the state-machine box implement the continuation interface so no `Action` delegate is allocated per await.
-- Replace thread-per-continuation with a fixed thread pool (global queue under a mutex first, per-worker deques later)
-  and release thread contexts on exit (H5).
+- A runtime thread pool (global queue under a mutex first, per-worker deques later) in place of the corlib's managed
+  one, and thread contexts released on exit (H5).
 - With thread-local size-class free lists, a 32 to 96 byte Task or continuation costs a few instructions to allocate;
   sticky-mark minor collections (4.6) reclaim it cheaply.
 - Pooling: `ValueTask` with a pooled `IValueTaskSource` for the common internal awaitables (`Task.Yield`, `Task.Delay`).
@@ -345,14 +322,15 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 4. **Frames and roots**: segmented per-thread stack with inline value types and reference maps, handle scopes for
    internal calls, statics arena, real `RuntimeType` objects, handle table plus
    `GCHandle`/`WeakReference`/`ConditionalWeakTable` (4.3; H8, H10, H11).
-5. **Finalizer thread and weak semantics** (4.8), string interning (M4).
-6. **Safepoint protocol** replacing the batch hand-over of the execution lock (4.7), then the thread pool and async fast
-   paths (4.9).
+5. **Finalizer thread and weak semantics** (4.8): done except dependent handles; string interning (M4).
+6. **Safepoint protocol** replacing the batch hand-over of the execution lock (4.7), then the runtime thread pool and
+   async fast paths (4.9).
 7. **Generational sticky-mark collection** with the card-marking barrier (4.6); parallel marking; optional nursery.
 8. **`memory.c` cleanup** (4.10) alongside steps 2 and 3, since the hash map and allocators sit under type loading and
    the interner.
 
-The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (planned, under review).
+The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 3
+implemented).
 
 ## 6. Measured costs
 
@@ -377,10 +355,34 @@ the same way against a build of the same tree without it:
 
 | Benchmark | Instructions before | after | Collections before | after | Allocation path before | after |
 | --- | --- | --- | --- | --- | --- | --- |
-| `Allocation` | 3,017 M | 2,685 M (-11%) | 597 M | 247 M (-59%) | 261 M | 275 M (+5%) |
-| `Collections` | 7,919 M | 7,163 M (-10%) | 1,122 M | 309 M (-72%) | 315 M | 348 M (+11%) |
-| `Structs` | 6,878 M | 6,797 M (-1%) | 1,640 M | 1,416 M (-14%) | 1,402 M | 1,535 M (+9%) |
+| `Allocation` | 3,017 M | 2,685 M (-11%) | 597 M | 249 M (-58%) | 261 M | 265 M (+2%) |
+| `Collections` | 7,919 M | 7,138 M (-10%) | 1,122 M | 309 M (-72%) | 315 M | 324 M (+3%) |
+| `Structs` | 6,878 M | 6,682 M (-3%) | 1,640 M | 1,408 M (-14%) | 1,403 M | 1,424 M (+2%) |
 
 The finalizer lookup by name is gone from collections; what remains is mostly the sweep (`free`, the `live_objects`
 removal and the monitor check per dead object), which the new heap replaces. The allocation path gained the check
 that the type is prepared (its descriptor and finalizer known).
+
+After migration step 2 (statics registry, handle table), measured the same way against a build of the tree before it.
+Other areas changed the interpreter in between, so only the collector's own counts compare:
+
+| Benchmark | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- |
+| `Allocation` | 248 M | 244 M (-1.5%) | 266 M | 266 M (0%) |
+| `Collections` | 309 M | 308 M (-0.4%) | 324 M | 324 M (0%) |
+| `Structs` | 1,448 M | 1,373 M (-5.2%) | 1,423 M | 1,424 M (0%) |
+
+`Strings` collects too rarely to show either. A collection no longer walks every type of every assembly and every
+constructed type for statics; the gain grows with the number of loaded types.
+
+After migration step 3 (finalizer thread), measured the same way against the step 2 build. `Collections` itself
+changed in between (it allocates 200,110 objects instead of 734,110), so only `Allocation` and `Structs` compare;
+their allocation counts are unchanged:
+
+| Benchmark | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- |
+| `Allocation` | 244 M | 231 M (-5.4%) | 266 M | 269 M (+1.0%) |
+| `Structs` | 1,373 M | 1,294 M (-5.8%) | 1,424 M | 1,437 M (+0.9%) |
+
+A collection no longer marks the roots a second time after running finalizers. Allocation reads whether the type is
+finalizable from the descriptor it already checks, about four instructions per object.

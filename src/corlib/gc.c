@@ -101,12 +101,27 @@ iron_result_t icall_GC_ReRegisterForFinalize(iron_exec_context_t *ctx,
         return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "ArgumentNullException");
     }
 
-    if (!iron_domain_is_type_descriptor(ctx->domain, obj)) {
-        iron_gc_reregister_finalize(obj);
+    if (!iron_domain_is_type_descriptor(ctx->domain, obj) && !iron_gc_reregister_finalize(&ctx->gc, obj)) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to register an object for finalization");
     }
     if (result) {
         result->type = IRON_VAL_VOID;
     }
 
+    return IRON_SUCCESS;
+}
+
+iron_result_t icall_GC_WaitForPendingFinalizers(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)args;
+    (void)arg_count;
+
+    if (!ctx) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ctx is NULL");
+    }
+    iron_gc_wait_for_pending_finalizers(&ctx->gc);
+    if (result) {
+        result->type = IRON_VAL_VOID;
+    }
     return IRON_SUCCESS;
 }

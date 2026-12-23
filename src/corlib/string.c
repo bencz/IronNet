@@ -831,6 +831,102 @@ iron_result_t icall_SpanHelpers_SequenceCompareTo(iron_exec_context_t *ctx, iron
     return span_int_result(result, (iron_i32)first_length - (iron_i32)second_length);
 }
 
+/* The ASCII fast paths of the invariant ignore-case operations (corlib/System/Globalization/Ordinal.cs). In the simple
+ * case mapping, an ASCII letter maps only to the other ASCII letter of the same name, and no other ASCII code unit
+ * changes, so these stop at the first code unit outside ASCII and leave the rest to the managed Unicode path. */
+#define SPAN_ASCII_LIMIT 0x80u
+
+static iron_u16 span_ascii_to_upper(iron_u16 value)
+{
+    return value >= 'a' && value <= 'z' ? (iron_u16)(value - ('a' - 'A')) : value;
+}
+
+static iron_u16 span_ascii_to_lower(iron_u16 value)
+{
+    return value >= 'A' && value <= 'Z' ? (iron_u16)(value + ('a' - 'A')) : value;
+}
+
+/* EqualsIgnoreCaseAsciiPrefix(char* first, char* second, int length): the number of leading positions where both
+ * code units are ASCII and equal ignoring case. */
+iron_result_t icall_SpanHelpers_EqualsIgnoreCaseAsciiPrefix(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    const iron_u16 *first;
+    const iron_u16 *second;
+    iron_u32 length;
+    iron_u32 index;
+
+    (void)ctx;
+    if (!args || arg_count < 3 || !span_length_argument(&args[2], &length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "EqualsIgnoreCaseAsciiPrefix requires two sequences and a length");
+    }
+    first = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    second = (const iron_u16 *)iron_corlib_pointer_argument(&args[1]);
+    if (length != 0 && (!first || !second)) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "EqualsIgnoreCaseAsciiPrefix received a null pointer");
+    }
+    for (index = 0; index < length; index++) {
+        if (first[index] >= SPAN_ASCII_LIMIT || second[index] >= SPAN_ASCII_LIMIT ||
+            span_ascii_to_upper(first[index]) != span_ascii_to_upper(second[index])) {
+            break;
+        }
+    }
+    return span_int_result(result, (iron_i32)index);
+}
+
+/* IndexOfAsciiCaseChange(char* source, int length, bool toUpper): the index of the first code unit that is not ASCII or
+ * that the mapping changes, length when there is none. */
+iron_result_t icall_SpanHelpers_IndexOfAsciiCaseChange(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    const iron_u16 *source;
+    iron_u32 length;
+    iron_u32 index;
+    iron_bool to_upper;
+
+    (void)ctx;
+    if (!args || arg_count < 3 || !span_length_argument(&args[1], &length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "IndexOfAsciiCaseChange requires a sequence, a length and a direction");
+    }
+    source = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    to_upper = args[2].value.i32 != 0;
+    if (length != 0 && !source) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "IndexOfAsciiCaseChange received a null pointer");
+    }
+    for (index = 0; index < length; index++) {
+        iron_u16 value = source[index];
+        if (value >= SPAN_ASCII_LIMIT || (to_upper ? span_ascii_to_upper(value) : span_ascii_to_lower(value)) != value) {
+            break;
+        }
+    }
+    return span_int_result(result, (iron_i32)index);
+}
+
+/* ChangeCaseAscii(char* source, char* destination, int length, bool toUpper): writes the case mapping of the leading
+ * ASCII code units of source to destination; the number written, which stops before the first code unit outside
+ * ASCII. */
+iron_result_t icall_SpanHelpers_ChangeCaseAscii(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    const iron_u16 *source;
+    iron_u16 *destination;
+    iron_u32 length;
+    iron_u32 index;
+    iron_bool to_upper;
+
+    (void)ctx;
+    if (!args || arg_count < 4 || !span_length_argument(&args[2], &length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ChangeCaseAscii requires a source, a destination, a length and a direction");
+    }
+    source = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    destination = (iron_u16 *)iron_corlib_pointer_argument(&args[1]);
+    to_upper = args[3].value.i32 != 0;
+    if (length != 0 && (!source || !destination)) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "ChangeCaseAscii received a null pointer");
+    }
+    for (index = 0; index < length && source[index] < SPAN_ASCII_LIMIT; index++) {
+        destination[index] = to_upper ? span_ascii_to_upper(source[index]) : span_ascii_to_lower(source[index]);
+    }
+    return span_int_result(result, (iron_i32)index);
+}
+
 /* Licensed to the .NET Foundation under one or more agreements.
  * The .NET Foundation licenses this file to you under the MIT license.
  * Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Marvin.cs

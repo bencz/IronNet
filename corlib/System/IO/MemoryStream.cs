@@ -1,3 +1,6 @@
+using System.Threading;
+using System.Threading.Tasks;
+
 namespace System.IO
 {
     /// <summary>
@@ -227,6 +230,122 @@ namespace System.IO
             }
         }
 
+        // The last task ReadAsync returned, given again for the same count, as .NET's CachedCompletedInt32Task.
+        private Task<int> _lastReadTask;
+
+        // The async members run at once and report failures through the task, as in .NET.
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<int>(cancellationToken);
+            }
+
+            try
+            {
+                int n = Read(buffer, offset, count);
+                Task<int> last = _lastReadTask;
+                if (last != null && last.Result == n)
+                {
+                    return last;
+                }
+                return _lastReadTask = Task.FromResult(n);
+            }
+            catch (OperationCanceledException oce)
+            {
+                return Task.FromCanceled<int>(oce.CancellationToken);
+            }
+            catch (Exception exception)
+            {
+                return Task.FromException<int>(exception);
+            }
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            ValidateBufferArguments(buffer, offset, count);
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            try
+            {
+                Write(buffer, offset, count);
+                return Task.CompletedTask;
+            }
+            catch (OperationCanceledException oce)
+            {
+                return Task.FromCanceled(oce.CancellationToken);
+            }
+            catch (Exception exception)
+            {
+                return Task.FromException(exception);
+            }
+        }
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            try
+            {
+                Flush();
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
+        }
+
+        // Copies the rest of this stream in one write; a derived type goes through the base, which calls its ReadAsync.
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            ValidateCopyToArguments(destination, bufferSize);
+            EnsureOpen();
+
+            if (GetType() != typeof(MemoryStream))
+            {
+                return base.CopyToAsync(destination, bufferSize, cancellationToken);
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            int pos = _position;
+            int n = Math.Max(0, _length - _position);
+            _position += n;
+
+            if (n == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (destination is not MemoryStream memStrDest)
+            {
+                return destination.WriteAsync(_buffer, pos, n, cancellationToken);
+            }
+
+            try
+            {
+                memStrDest.Write(_buffer, pos, n);
+                return Task.CompletedTask;
+            }
+            catch (Exception ex)
+            {
+                return Task.FromException(ex);
+            }
+        }
+
         public override void Flush()
         {
         }
@@ -266,7 +385,7 @@ namespace System.IO
         {
             if (!_isOpen)
             {
-                throw new ObjectDisposedException("MemoryStream");
+                throw new ObjectDisposedException(null, SR.ObjectDisposed_StreamClosed);
             }
         }
 

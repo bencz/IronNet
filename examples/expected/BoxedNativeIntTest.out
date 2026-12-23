@@ -1,0 +1,38 @@
+IntPtr.Zero object: 0 True
+IntPtr.Zero IComparable: 0
+IntPtr.Zero IFormattable: 0
+0
+IntPtr field zero object: 0 True
+IntPtr field zero IComparable: 0
+IntPtr field zero IFormattable: 0
+0
+IntPtr field five object: 5 True
+IntPtr field five IComparable: 0
+IntPtr field five IFormattable: 5
+5
+IntPtr minus one object: -1 True
+IntPtr minus one IComparable: 0
+IntPtr minus one IFormattable: -1
+-1
+UIntPtr.Zero object: 0 True
+UIntPtr.Zero IComparable: 0
+UIntPtr.Zero IFormattable: 0
+0
+UIntPtr field zero object: 0 True
+UIntPtr field zero IComparable: 0
+UIntPtr field zero IFormattable: 0
+0
+UIntPtr seven object: 7 True
+UIntPtr seven IComparable: 0
+UIntPtr seven IFormattable: 7
+7
+IEquatable IntPtr zero: True False
+IEquatable UIntPtr zero: True
+IComparable<IntPtr>: -1 1
+IFormattable direct: 0 0
+constrained IntPtr: 0 0 True 0 0 | 9 0 True 9 9
+constrained UIntPtr: 0 0 True 0 0 | 3 0 True 3 3
+0
+0
+hash and hex: 0 9 0 0009 ff
+unbox: 0 True True False

@@ -118,6 +118,7 @@ typedef enum iron_ir_rep {
     IR_REP_R4,
     IR_REP_R8,
     IR_REP_REF,                    /* an object reference (the p member) */
+    IR_REP_BYREF,                  /* a managed pointer (the p member): into a frame, an object, statics or memory */
     IR_REP_VOID
 } iron_ir_rep_t;
 
@@ -179,12 +180,14 @@ typedef struct iron_ir_type_site {
     iron_runtime_type_t *fail;
 } iron_ir_type_site_t;
 
-/* The temporaries holding object references at one IR offset (design 4.4): count slot indices from
- * iron_ir_method::shape_slots[first]. Shapes are sorted by unit; an offset without a shape has none. */
+/* The temporaries holding object references and managed pointers at one IR offset (design 4.4): count slot indices
+ * of references from iron_ir_method::shape_slots[first], then byref_count of managed pointers. Shapes are sorted by
+ * unit; an offset without a shape has none. */
 typedef struct iron_ir_shape {
     iron_u32 unit;
     iron_u32 first;
     iron_u32 count;
+    iron_u32 byref_count;
 } iron_ir_shape_t;
 
 /* A translated method. One allocation holds this header, the code, the sites, the GC maps and the argument kinds. */
@@ -200,6 +203,8 @@ struct iron_ir_method {
     iron_u32 type_site_count;
     iron_u16 *ref_homes;           /* the frame descriptor: argument, local and hidden slots holding object references */
     iron_u32 ref_home_count;
+    iron_u16 *byref_homes;         /* and those holding managed pointers */
+    iron_u32 byref_home_count;
     iron_ir_shape_t *shapes;
     iron_u32 shape_count;
     iron_u16 *shape_slots;
@@ -237,6 +242,7 @@ typedef struct iron_ir_frame {
     struct iron_ir_frame *record_limit;   /* end of the record chunk holding this record */
     struct iron_ir_chunk *slot_chunk;     /* the chunks themselves, for the slow paths that open the next one */
     struct iron_ir_chunk *record_chunk;
+    struct iron_stack_frame *old_frame;   /* IR_FRAME_ENTRY: the old interpreter's innermost frame at the entry */
     iron_u32 flags;
 } iron_ir_frame_t;
 

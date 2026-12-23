@@ -84,10 +84,8 @@ namespace System
         /// <summary>
         /// Suspends the current thread until the thread that is processing the queue of finalizers has emptied that queue
         /// </summary>
-        public static void WaitForPendingFinalizers()
-        {
-            // The collector runs every finalizer before the collection that found it returns, so none is ever pending.
-        }
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern void WaitForPendingFinalizers();
 
         /// <summary>
         /// References the specified object, preventing garbage collection until after this method returns
@@ -102,7 +100,19 @@ namespace System
         /// </summary>
         public static int GetGeneration(object obj)
         {
+            ArgumentNullException.ThrowIfNull(obj);
             return 0; // Simple GC has no generations
+        }
+
+        // The generation of wo's target; a null wo throws NullReferenceException, as on .NET.
+        public static int GetGeneration(WeakReference wo)
+        {
+            object obj = System.Runtime.InteropServices.GCHandle.InternalGet(wo.WeakHandle);
+            KeepAlive(wo);
+
+            ArgumentNullException.ThrowIfNull(obj, nameof(wo));
+
+            return GetGeneration(obj);
         }
 
         /// <summary>

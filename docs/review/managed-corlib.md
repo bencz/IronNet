@@ -8,7 +8,7 @@ are the examples named in section 2. Paths are relative to the repository root.
 
 ## 1. Summary
 
-- The corlib covers 396 of the 2417 types of the .NET Standard 2.0 contract (see `docs/API-INVENTORY.md`). Folders
+- The corlib covers 406 of the 2417 types of the .NET Standard 2.0 contract (see `docs/API-INVENTORY.md`). Folders
   follow namespaces and each public type has its own file (arity families such as `Func`, `Action` and `ValueTuple`
   share one). Most of it is ported from dotnet/runtime `v10.0.0` and listed in `THIRD-PARTY-NOTICES.md`: the exception
   family, `String` and its comparison, search and manipulation members, `Char` and the Unicode tables, number
@@ -31,6 +31,14 @@ are the examples named in section 2. Paths are relative to the repository root.
   `Task.Start`/`Run`, await continuations without a custom SynchronizationContext, `Task.Yield`, `ContinueWith`,
   `SynchronizationContext.Post` and `ThrowAsync` queue to the pool; `Task.Delay`, `CancelAfter` and `Timer` are timers
   of the queue (`examples/ThreadPoolTimerTest.cs`).
+- `GCHandle`, `WeakReference` and `WeakReference<T>` hold handles of the collector's handle table (`src/gc/handles.c`)
+  through the internal calls of `src/corlib/marshal.c`. Pinning follows .NET's rule (an object that holds references,
+  a `Type` included, is refused), and `AddrOfPinnedObject` gives the first element, character or field. A handle
+  value that is not a live managed handle (freed, stale after reuse, forged) makes `Target`, `Free` and
+  `AddrOfPinnedObject` throw `InvalidOperationException`; .NET's behavior is undefined there (it returns null or
+  reads freed memory). A `WeakReference` or `WeakReference<T>` frees its handle in its finalizer; the serialization
+  members are absent with the rest of `System.Runtime.Serialization` (`examples/GCHandleTest.cs`,
+  `examples/WeakReferenceTest.cs`).
 - Top risk 1, async: the Task implementation and its builders still allocate heavily (section 2).
 - Top risk 2, missing contract surface: a netstandard binary that touches an absent member fails with
   `MissingMethodException`; `TaskFactory`, `SemaphoreSlim`, file IO, `DateTime` parsing and custom attribute reflection
@@ -121,7 +129,9 @@ are the examples named in section 2. Paths are relative to the repository root.
 ### [low] String hash codes are recomputed on every call
 - Category: performance. Status: by reading. `String.GetHashCode` hashes the whole string in a native call
   (`SpanHelpers.ComputeHash`, Marvin32) without caching it, as .NET does. The
-  bulk string operations (search, compare, copy, fill) are native `SpanHelpers` calls; `Concat` allocates once.
+  bulk string operations (search, compare, copy, fill, character splitting) are native `SpanHelpers` calls, and so
+  are the ASCII runs of the ignore-case comparisons and case mappings (`Globalization/Ordinal.cs` hands each code unit
+  outside ASCII to the managed Unicode path); `Concat` allocates once (`examples/StringIgnoreCaseTest.cs`).
 
 ### [medium] Async infrastructure allocates heavily even on synchronous paths
 - Category: performance, design. Status: CONFIRMED (code + measurement).
@@ -228,7 +238,7 @@ P0, blocks typical console programs and most libraries:
 - String: `Normalize`/`IsNormalized`, `FormattableString`, the `sbyte*` constructors.
 - Numbers: `BigInteger`, `BinaryPrimitives`, `Convert.ToDateTime` (with `DateTime` parsing), `Random.Shared`.
 - Console: `ReadKey`, `KeyAvailable`, colors, cursor and window members, `IsOutputRedirected` (needs `isatty`).
-- Core types: `ArraySegment<T>`, `WeakReference`, `Activator`,
+- Core types: `ArraySegment<T>`, `Activator`,
   `IAsyncResult`, `AsyncCallback`, `IServiceProvider`, `IProgress<T>`, `Uri`, `TimeZoneInfo`.
 - Attributes the compilers and libraries emit: `ObsoleteAttribute`, `SerializableAttribute`, `STAThreadAttribute`,
   `Debugger*Attribute`, `Assembly*Attribute`, `TupleElementNamesAttribute`, `TypeForwardedToAttribute`.
@@ -240,8 +250,10 @@ P0, blocks typical console programs and most libraries:
 - Delegate: the `(object, string)` and `(Type, string)` constructors throw `PlatformNotSupportedException`; binary
   serialization (`GetObjectData`) is absent.
 - Array and List: `ConvertAll`, `Find*`/`Exists`/`TrueForAll` on `Array`, `Copy` with `long` indexes, `ConstrainedCopy`.
-- IO: `Path`, `File`, `Directory`, `FileStream`, `StreamReader/Writer`, `BinaryReader/Writer`, the async members of
-  `TextReader`/`TextWriter`, `Environment.GetCommandLineArgs/OSVersion`.
+- IO: `Path`, `File`, `Directory`, `FileStream`, `StreamReader/Writer`, `BinaryReader/Writer`, `Stream.BeginRead`/
+  `EndRead`/`BeginWrite`/`EndWrite` (they need `IAsyncResult`), `Environment.GetCommandLineArgs/OSVersion`. The async
+  members of `TextReader`, `TextWriter`, `Stream` and their string and memory subclasses are in place
+  (`examples/AsyncIoTest.cs`).
 
 P1, async and threading:
 - `ThreadPool.RegisterWaitForSingleObject` (and `RegisteredWaitHandle`), `TaskScheduler`, `TaskFactory`,
@@ -251,7 +263,7 @@ P1, async and threading:
   `ManualResetEventSlim`, `SpinWait`, `SpinLock`, `Volatile`, `LazyInitializer`, `ReaderWriterLockSlim`,
   `CountdownEvent`, `Barrier`, `WaitHandle.WaitAny/WaitAll`, `Thread.Yield/SpinWait`,
   `Timeout`.
-- `System.Collections.Concurrent` (0/10), `Stream` async members, `Progress<T>`.
+- `System.Collections.Concurrent` (0/10), `Progress<T>`.
 
 P2, LINQ and collections:
 - LINQ: the `decimal` overloads of `Sum/Min/Max/Average` (with `Decimal`); `Queryable`, `EnumerableQuery`,
@@ -278,8 +290,7 @@ P5, the remaining 1,300+ types (`System.Xml*`, `System.Data*`, `System.Net*`, `S
   `AggregateException`, `CancellationToken*` (swap the list for an intrusive linked list and the per-CTS thread for the
   timer queue), `MemoryStream`, `DateTime/TimeSpan` arithmetic, `EventWaitHandle`, the LINQ operator bodies, and the
   ported text, number, encoding and globalization code.
-- Rewrite: Task and builders, scheduling and timers; comparers; the reflection object model (`RuntimeType : TypeInfo :
-  Type : MemberInfo`).
+- Rewrite: Task and builders; the reflection object model (`RuntimeType : TypeInfo : Type : MemberInfo`).
 - Delete: the protected helper members listed above, and (in the VM) the by-name method fallback.
 
 ### Layering between managed code and internal calls
@@ -287,9 +298,10 @@ CoreCLR's rule "write it in C#" assumes a JIT. At about 1 µs per interpreted lo
 split:
 - Managed: argument validation, exceptions, object model, policy, anything O(1) per call.
 - Native internal calls: every loop over raw memory. In place: `SpanHelpers` (`Memmove`, `Fill`, char search,
-  sequence search and compare, hash), `String.FastAllocateString`, integer-to-decimal digits, floating-point digit
-  generation and parsing (`Number.FormatDigits`, `Number.DigitsToDouble`), console byte I/O. Still to add:
-  `Array.Copy/Clear/Fill/Reverse/IndexOf` fast paths for primitives, UTF-8/UTF-16 transcoding, `SequenceEqual`.
+  sequence search and compare, hash, ASCII case mapping and ignore-case prefix), `String.FastAllocateString`,
+  integer-to-decimal digits, floating-point digit generation and parsing (`Number.FormatDigits`,
+  `Number.DigitsToDouble`), console byte I/O. Still to add: `Array.Copy/Clear/Fill/Reverse/IndexOf` fast paths for
+  primitives, UTF-8/UTF-16 transcoding, `SequenceEqual`.
 - Interpreter intrinsics (recognized at method-resolution time, executed without a call frame): `String.Length`,
   `String.get_Chars`, `Array.Length`, `Span<T>` indexer and `Length`, `Unsafe.*`, `Interlocked.*`, `Volatile.*`,
   `Math.*`, `object.ReferenceEquals`, `Nullable<T>.HasValue/GetValueOrDefault`,
@@ -352,6 +364,11 @@ split:
   for Dictionary and HashSet: `_comparer == null` means default; string keys with a native ordinal hash and equals;
   a multiplicative fast-mod. In this interpreter the dominant cost is the number of calls per probe, so the comparer
   path must be one direct call.
+- Default comparers do not box: the enum comparers read the value in place as its underlying type (`Enum.ToRawValue`,
+  as CoreCLR's `EnumCompareTo` intrinsic reinterprets it), and the value-type instances of the generic comparers skip
+  the null tests that would box. `Array.Sort`, `List<T>.Sort` and `BinarySearch` with the default comparer of an
+  `IComparable<T>` type go to `GenericArraySortHelper` (direct `CompareTo`, the NaN pre-pass of floating-point keys,
+  the bounded scans of the keys-alone sort), as .NET does (`examples/SortDefaultComparerTest.cs`).
 - String: cache the hash (in the object header) once profiles show repeated hashing of the same strings.
 - Async: lazy Task creation and cached completed tasks (`Task.CompletedTask`, `Task<bool>`, small ints); the state
   machine box is the Task itself (`AsyncStateMachineBox<TStateMachine> : Task<TResult>`), allocated once on first
@@ -381,7 +398,8 @@ split:
 2. `Decimal` (import), `IConvertible`/`TypeCode`/`Convert`/`BitConverter`, and the `decimal` members of `Console`,
    `TextWriter`, `StringBuilder` and `Math`.
 3. Enum parsing and formatting over a cached names-and-values primitive; `Tuple`/`Lazy<T>`.
-4. Comparer specialization.
+4. Integer parsing and composite formatting without the general `NumberBuffer` path (`int.Parse` of five digits
+   costs about 30 µs, `string.Format` with two arguments about 25 µs on a Release build).
 5. With VM support: `Type : MemberInfo` (managed `RuntimeType`), stack traces, string NUL terminator; with platform
    support: time zones, `Environment.NewLine`, `ProcessorCount`, `ExitCode`, a high-resolution clock.
 6. Assembly split, facade generator, ApiAudit extensions (reverse diff, base types, interfaces, flags), netstandard leg

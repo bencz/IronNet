@@ -827,6 +827,173 @@ TEST(gc_marks_deep_chain)
     iron_domain_destroy(domain);
 }
 
+/* The handle table: slots in chunks of one kind each, freed slots reused, values from managed code checked (only
+ * managed handles resolve, and a freed handle's value no longer does once its slot is reused); weak short
+ * and weak long handles cleared when their target dies, kept while a strong or pinned handle holds it, and kept when
+ * the target is not a heap object (a type descriptor is one, in managed code). */
+TEST(gc_handle_table)
+{
+    static int outside_heap;
+    iron_domain_t *domain;
+    iron_domain_config_t domain_config;
+    iron_exec_context_t *ctx;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_gc_handle_t *handles[600];
+    iron_gc_handle_t *strong;
+    iron_gc_handle_t *pinned;
+    iron_gc_handle_t *weak[6];
+    iron_gc_handle_t *reused;
+    uintptr_t freed_value;
+    void *kept;
+    void *held;
+    void *dead;
+    iron_u32 i;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-handles";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, 1) == NULL);
+    for (i = 0; i < 600; i++) {
+        handles[i] = iron_gc_handle_alloc_managed(&ctx->gc, NULL, IRON_GC_HANDLE_NORMAL);
+        ASSERT(handles[i] != NULL);
+        ASSERT(iron_gc_handle_to_value(handles[i]) != 0);
+        ASSERT(iron_gc_handle_from_value(&ctx->gc, iron_gc_handle_to_value(handles[i])) == handles[i]);
+        ASSERT_EQ(iron_gc_handle_get_type(&ctx->gc, handles[i]), IRON_GC_HANDLE_NORMAL);
+    }
+    ASSERT(iron_gc_handle_alloc(&ctx->gc, NULL, IRON_GC_HANDLE_TYPE_COUNT) == NULL);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, 0) == NULL);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, UINTPTR_MAX) == NULL);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, (uintptr_t)handles[0]) == NULL);
+    for (i = 0; i < 600; i += 2) {
+        iron_gc_handle_free(&ctx->gc, handles[i]);
+    }
+    freed_value = iron_gc_handle_to_value(handles[598]);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, freed_value) == NULL);
+    reused = iron_gc_handle_alloc(&ctx->gc, NULL, IRON_GC_HANDLE_NORMAL);
+    ASSERT(reused == handles[598]);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, freed_value) == NULL);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, iron_gc_handle_to_value(reused)) == NULL);
+    iron_gc_handle_free(&ctx->gc, reused);
+    reused = iron_gc_handle_alloc_managed(&ctx->gc, NULL, IRON_GC_HANDLE_NORMAL);
+    ASSERT(reused == handles[598]);
+    ASSERT(iron_gc_handle_to_value(reused) != freed_value);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, freed_value) == NULL);
+    ASSERT(iron_gc_handle_from_value(&ctx->gc, iron_gc_handle_to_value(reused)) == reused);
+    iron_gc_handle_free(&ctx->gc, reused);
+    for (i = 1; i < 600; i += 2) {
+        iron_gc_handle_free(&ctx->gc, handles[i]);
+    }
+
+    kept = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+    ASSERT(kept != NULL);
+    strong = iron_gc_handle_alloc(&ctx->gc, NULL, IRON_GC_HANDLE_NORMAL);
+    ASSERT(strong != NULL);
+    *iron_gc_handle_target_slot(strong) = kept;
+    ASSERT(iron_gc_handle_get_target(strong) == kept);
+    held = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+    pinned = iron_gc_handle_alloc(&ctx->gc, held, IRON_GC_HANDLE_PINNED);
+    ASSERT(held != NULL && pinned != NULL);
+    ASSERT_EQ(iron_gc_handle_get_type(&ctx->gc, pinned), IRON_GC_HANDLE_PINNED);
+    dead = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+    ASSERT(dead != NULL);
+    weak[0] = iron_gc_handle_alloc(&ctx->gc, kept, IRON_GC_HANDLE_WEAK);
+    weak[1] = iron_gc_handle_alloc(&ctx->gc, held, IRON_GC_HANDLE_WEAK_TRACK);
+    weak[2] = iron_gc_handle_alloc(&ctx->gc, dead, IRON_GC_HANDLE_WEAK);
+    weak[3] = iron_gc_handle_alloc(&ctx->gc, dead, IRON_GC_HANDLE_WEAK_TRACK);
+    weak[4] = iron_gc_handle_alloc(&ctx->gc, &outside_heap, IRON_GC_HANDLE_WEAK);
+    weak[5] = iron_gc_handle_alloc(&ctx->gc, &outside_heap, IRON_GC_HANDLE_WEAK_TRACK);
+    for (i = 0; i < 6; i++) {
+        ASSERT(weak[i] != NULL);
+    }
+    ASSERT_EQ(iron_gc_handle_get_type(&ctx->gc, weak[3]), IRON_GC_HANDLE_WEAK_TRACK);
+    iron_gc_collect(&ctx->gc);
+    ASSERT(iron_gc_handle_get_target(weak[0]) == kept);
+    ASSERT(iron_gc_handle_get_target(weak[1]) == held);
+    ASSERT(iron_gc_handle_get_target(weak[2]) == NULL);
+    ASSERT(iron_gc_handle_get_target(weak[3]) == NULL);
+    ASSERT(iron_gc_handle_get_target(weak[4]) == (void *)&outside_heap);
+    ASSERT(iron_gc_handle_get_target(weak[5]) == (void *)&outside_heap);
+    ASSERT_EQ(ctx->gc.stats.object_count, 2u);
+
+    iron_gc_handle_free(&ctx->gc, strong);
+    iron_gc_handle_free(&ctx->gc, pinned);
+    iron_gc_collect(&ctx->gc);
+    ASSERT(iron_gc_handle_get_target(weak[0]) == NULL);
+    ASSERT(iron_gc_handle_get_target(weak[1]) == NULL);
+    ASSERT_EQ(ctx->gc.stats.object_count, 0u);
+
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
+}
+
+/* iron_gc_type_contains_references, CoreCLR's ContainsGCPointers rule behind Marshal.IsPinnable: true when an instance
+ * field, inherited or inside an embedded struct, holds a reference, or an array's elements do; checked from field
+ * metadata (no descriptor built) and from the descriptor iron_gc_type_prepare builds. */
+TEST(gc_type_contains_references)
+{
+    static iron_runtime_type_t object_type, int_struct, ref_struct, holder, derived, embedding, int_array, ref_struct_array, object_array;
+    static iron_runtime_field_t int_field, ref_field, ref_struct_field;
+    static iron_runtime_field_t *int_fields[1], *ref_fields[1], *embedding_fields[1];
+    iron_runtime_type_t *all[] = { &object_type, &int_struct, &ref_struct, &holder, &derived, &embedding, &int_array, &ref_struct_array, &object_array };
+    const iron_bool expected[] = { IRON_FALSE, IRON_FALSE, IRON_TRUE, IRON_TRUE, IRON_TRUE, IRON_TRUE, IRON_FALSE, IRON_TRUE, IRON_TRUE };
+    iron_allocator_t *allocator = iron_system_allocator();
+    iron_u32 pass;
+    iron_u32 i;
+
+    memset(&int_field, 0, sizeof(int_field));
+    int_field.element_type = IRON_TYPE_I4;
+    memset(&ref_field, 0, sizeof(ref_field));
+    ref_field.field_type = &object_type;
+    ref_field.offset = 8;
+    memset(&ref_struct_field, 0, sizeof(ref_struct_field));
+    ref_struct_field.field_type = &ref_struct;
+    int_fields[0] = &int_field;
+    ref_fields[0] = &ref_field;
+    embedding_fields[0] = &ref_struct_field;
+    for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        memset(all[i], 0, sizeof(*all[i]));
+        all[i]->layout_computed = IRON_TRUE;
+        all[i]->load_level = IRON_LOAD_COMPLETE;
+    }
+    object_type.kind = IRON_KIND_CLASS;
+    int_struct.kind = IRON_KIND_VALUETYPE;
+    int_struct.fields = int_fields;
+    int_struct.field_count = 1;
+    ref_struct.kind = IRON_KIND_VALUETYPE;
+    ref_struct.fields = ref_fields;
+    ref_struct.field_count = 1;
+    holder.kind = IRON_KIND_CLASS;
+    holder.fields = ref_fields;
+    holder.field_count = 1;
+    derived.kind = IRON_KIND_CLASS;
+    derived.base_type = &holder;
+    embedding.kind = IRON_KIND_CLASS;
+    embedding.fields = embedding_fields;
+    embedding.field_count = 1;
+    int_array.kind = IRON_KIND_ARRAY;
+    int_array.element = &int_struct;
+    ref_struct_array.kind = IRON_KIND_ARRAY;
+    ref_struct_array.element = &ref_struct;
+    object_array.kind = IRON_KIND_ARRAY;
+    object_array.element = &object_type;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+            ASSERT_EQ(iron_gc_type_contains_references(all[i]), expected[i]);
+        }
+        for (i = 0; pass == 0 && i < sizeof(all) / sizeof(all[0]); i++) {
+            ASSERT(IRON_RESULT_OK(iron_gc_type_prepare(allocator, all[i])));
+            ASSERT(all[i]->gc_descriptor != NULL);
+        }
+    }
+    for (i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        iron_gc_type_release(allocator, all[i]);
+    }
+}
+
 TEST(leave_full_width_displacement)
 {
     static iron_u8 code[70006];
@@ -1079,6 +1246,8 @@ int main(void)
     RUN_TEST(eval_stack);
     RUN_TEST(gc_copy_collects_and_keeps_source);
     RUN_TEST(gc_marks_deep_chain);
+    RUN_TEST(gc_handle_table);
+    RUN_TEST(gc_type_contains_references);
     RUN_TEST(leave_full_width_displacement);
     RUN_TEST(leave_operand_validation);
     RUN_TEST(endfinally_requires_active_handler);

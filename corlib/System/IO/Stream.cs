@@ -1,3 +1,6 @@
+using System.Threading;
+using System.Threading.Tasks;
+
 namespace System.IO
 {
     /// <summary>
@@ -104,23 +107,161 @@ namespace System.IO
             Dispose();
         }
 
+        // The checks of .NET's Stream.ValidateBufferArguments: a negative count fails the range check of count.
         protected static void ValidateBufferArguments(byte[] buffer, int offset, int count)
         {
-            if (buffer == null)
+            if (buffer is null)
             {
-                throw new ArgumentNullException("buffer");
+                throw new ArgumentNullException(nameof(buffer));
             }
+
             if (offset < 0)
             {
-                throw new ArgumentOutOfRangeException("offset");
+                throw new ArgumentOutOfRangeException(nameof(offset), SR.ArgumentOutOfRange_NeedNonNegNum);
             }
-            if (count < 0)
+
+            if ((uint)count > buffer.Length - offset)
             {
-                throw new ArgumentOutOfRangeException("count");
+                throw new ArgumentOutOfRangeException(nameof(count), SR.Argument_InvalidOffLen);
             }
-            if (offset > buffer.Length || count > buffer.Length - offset)
+        }
+
+        protected static void ValidateCopyToArguments(Stream destination, int bufferSize)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bufferSize);
+
+            if (!destination.CanWrite)
             {
-                throw new ArgumentException("Offset and length were out of bounds for the array.");
+                if (destination.CanRead)
+                {
+                    throw new NotSupportedException(SR.NotSupported_UnwritableStream);
+                }
+
+                throw new ObjectDisposedException(destination.GetType().Name, SR.ObjectDisposed_StreamClosed);
+            }
+        }
+
+        // The default buffer of CopyToAsync: 81920 bytes, or what remains of a seekable stream (at least 1).
+        private int GetCopyBufferSize()
+        {
+            const int DefaultCopyBufferSize = 81920;
+
+            int bufferSize = DefaultCopyBufferSize;
+            if (CanSeek)
+            {
+                long length = Length;
+                long position = Position;
+                if (length <= position)
+                {
+                    bufferSize = 1;
+                }
+                else
+                {
+                    long remaining = length - position;
+                    if (remaining > 0)
+                    {
+                        bufferSize = (int)Math.Min(bufferSize, remaining);
+                    }
+                }
+            }
+
+            return bufferSize;
+        }
+
+        public Task CopyToAsync(Stream destination) => CopyToAsync(destination, GetCopyBufferSize());
+
+        public Task CopyToAsync(Stream destination, int bufferSize) => CopyToAsync(destination, bufferSize, CancellationToken.None);
+
+        public virtual Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            ValidateCopyToArguments(destination, bufferSize);
+            if (!CanRead)
+            {
+                if (CanWrite)
+                {
+                    throw new NotSupportedException(SR.NotSupported_UnreadableStream);
+                }
+
+                throw new ObjectDisposedException(GetType().Name, SR.ObjectDisposed_StreamClosed);
+            }
+
+            return CopyToAsyncCore(this, destination, bufferSize, cancellationToken);
+        }
+
+        private static async Task CopyToAsyncCore(Stream source, Stream destination, int bufferSize, CancellationToken cancellationToken)
+        {
+            byte[] buffer = new byte[bufferSize];
+            int bytesRead;
+            while ((bytesRead = await source.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) != 0)
+            {
+                await destination.WriteAsync(buffer, 0, bytesRead, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        public Task FlushAsync() => FlushAsync(CancellationToken.None);
+
+        public virtual Task FlushAsync(CancellationToken cancellationToken) =>
+            Task.StartOnPool(static state => ((Stream)state).Flush(), this, cancellationToken);
+
+        public Task<int> ReadAsync(byte[] buffer, int offset, int count) => ReadAsync(buffer, offset, count, CancellationToken.None);
+
+        // Read on the thread pool, after every earlier ReadAsync or WriteAsync of this stream has ended, as .NET's
+        // semaphore-serialized ReadWriteTask does for streams without asynchronous IO.
+        public virtual Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled<int>(cancellationToken);
+            }
+
+            ValidateBufferArguments(buffer, offset, count);
+            if (!CanRead)
+            {
+                throw new NotSupportedException(SR.NotSupported_UnreadableStream);
+            }
+
+            return RunSerialized(() => Read(buffer, offset, count));
+        }
+
+        public Task WriteAsync(byte[] buffer, int offset, int count) => WriteAsync(buffer, offset, count, CancellationToken.None);
+
+        public virtual Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return Task.FromCanceled(cancellationToken);
+            }
+
+            ValidateBufferArguments(buffer, offset, count);
+            if (!CanWrite)
+            {
+                throw new NotSupportedException(SR.NotSupported_UnwritableStream);
+            }
+
+            return RunSerialized(() =>
+            {
+                Write(buffer, offset, count);
+                return 0;
+            });
+        }
+
+        // The last asynchronous read or write, guarded by _asyncGate (created on first use); the next one starts when it
+        // has ended.
+        private Task _lastAsyncOperation;
+        private object _asyncGate;
+
+        private Task<int> RunSerialized(Func<int> operation)
+        {
+            object gate = _asyncGate ?? Interlocked.CompareExchange(ref _asyncGate, new object(), null) ?? _asyncGate;
+            lock (gate)
+            {
+                Task previous = _lastAsyncOperation;
+                Task<int> next = previous == null || previous.IsCompleted
+                    ? Task.StartOnPool<int>(static state => ((Func<int>)state)(), operation)
+                    : previous.ContinueWith(_ => operation());
+                _lastAsyncOperation = next;
+                return next;
             }
         }
 

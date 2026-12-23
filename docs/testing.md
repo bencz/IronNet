@@ -8,7 +8,7 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
 
 `ctest --preset <preset>` runs, for the build of that preset:
 
-- `iron.unit`: the native unit tests in `tests/test_main.c` (34 cases: platform helpers such as the local UTC offset,
+- `iron.unit`: the native unit tests in `tests/test_main.c` (40 cases: platform helpers such as the local UTC offset,
   allocators, the hash map, threads, a GC copy and a few interpreter control-flow paths). They load no PE file.
 - `managed.<Example>`: each program in `examples/`, run by `ironnet`. It passes when the program exits with code 0 and
   its standard output equals `examples/expected/<Example>.out`.
@@ -34,8 +34,10 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
   takes a few seconds on the `default` preset and about 20 seconds under `asan`.
 - `iron.ir-check`: `tests/test_ir_check.c` runs the IronIR front end over every method body of the corlib and of the
   examples (none may be rejected but the methods its table of expected findings lists, such as those of
-  `ExpandingGenericTest`, whose tokens name a type the loader refuses), translates every accepted body and counts the
-  methods left to the old interpreter by reason; every method of an `Ir*` example except `Main`, constructors and
+  `ExpandingGenericTest`, whose tokens name a type the loader refuses), translates every accepted body and prints how
+  many methods each reason leaves to the old interpreter (a method kept out by an instruction the translator does not
+  handle at all is counted under that instruction's IL name), the coverage figure reported with each IronIR step;
+  every method of an `Ir*` example except `Main`, constructors and
   methods named `Old*` must translate. It also checks hand-written bodies against the validation rules, two large
   bodies whose check once took memory or time out of proportion (blocks entered with a deep `max_stack`, 2,000 nested
   `finally` clauses), and mutated copies of short corlib bodies, which the `asan` preset checks for out-of-bounds
@@ -44,6 +46,8 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
   method tables and interface maps (`iron_type_find_implementation`) which method a virtual or interface call runs on
   each of the program's types: the same questions the program answers on .NET in
   `examples/expected/MethodTableTest.out`.
+- `iron.contexts`: `tests/test_contexts.c` runs `FinalizerTest.exe` in two execution contexts created and destroyed in
+  turn in one process; each must have run its finalizers on its finalizer thread and stopped and joined that thread.
 - `managed.internal-calls`: `ironnet --verify-internal-calls`, which checks that every `InternalCall` method of
   `corlib.dll` has a native implementation in the table of `src/corlib/corlib_main.c` and that every entry of the table
   has a method, binding by the exact signature as the runtime does.

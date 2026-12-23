@@ -1,11 +1,13 @@
 # The memory manager
 
-Status: **migration step 1 is implemented** (section 13): `src/gc/gc.c` scans objects through per-type GC
-descriptors from an explicit mark stack and takes finalizers from the `Object.Finalize` vtable slot. Everything else
-is **planned**; the rest of today's collector is described in [review/gc-memory.md](../review/gc-memory.md) (one list
-of `malloc`ed objects with 48-byte headers, finalizers run inside the collection). This is the design of Stage 3 of
-the [roadmap](../roadmap.md), items 1 to 4: the first new collector, what it replaces, and the order in which it lands.
-It was reviewed once; section 15 records the decisions of that review. When a part is implemented, the text
+Status: **migration steps 1 to 3 are implemented** (section 13): `src/gc/gc.c` scans objects through per-type GC
+descriptors from an explicit mark stack and takes finalizers from the `Object.Finalize` vtable slot; statics are
+scanned from a registry of the types whose static data holds references, handles live in a chunked handle table
+(`src/gc/handles.c`), and finalizers run on a finalizer thread (`src/gc/finalizer.c`, section 8). Everything else is
+**planned**; the rest of today's collector is described in [review/gc-memory.md](../review/gc-memory.md) (one list of
+`malloc`ed objects with 48-byte headers). This is the design of Stage 3 of the [roadmap](../roadmap.md), items 1 to
+4: the first new collector, what it replaces, and the order in which it lands.
+It was reviewed twice; section 15 records the decisions of the reviews. When a part is implemented, the text
 describing it becomes the description of the code and loses the "planned" label.
 
 ".NET" means .NET 10 on x86-64 Linux, the version the expected outputs record.
@@ -20,7 +22,10 @@ describing it becomes the description of the code and loses the "planned" label.
   interpreter; native code keeps references alive through the evaluation stack, GC handles or the shadow-stack frames
   of section 6.5.
 - **No managed code and no allocation inside the collector.** Finalizers run on a finalizer thread (section 8); what
-  the marker needs (descriptors, finalizers, list capacity) is prepared before a collection starts.
+  the marker needs (descriptors, finalizers, list capacity) is prepared before a collection starts. The one exception
+  is the mark stack, which grows during marking; when it cannot, marking falls back to rescanning the heap (section
+  3.5). If the ready queue's capacity cannot be reserved before a collection, the collection treats every finalizable
+  object as live, so no finalizer is lost (section 8).
 - **Behavior on every target CPU**: x86, x86-64, AArch64, ppc64le (little-endian), ppc64 and s390x (big-endian, 64-bit),
   m68k (big-endian, 32-bit, 2-byte ABI alignment of `int32` and pointers, no 64-bit compare-and-swap). Section 11 lists
   what each property changes.
@@ -79,21 +84,26 @@ _Static_assert(sizeof(iron_object_header_t) % 8 == 0, "payloads start 8-aligned"
   header: the 48-byte header that `IRON_GC_HEADER` reads in front of one is the previous descriptor's memory, and a
   two-word header there would be just as false. Before the header shrinks (step 5c), either the managed `RuntimeType`
   of roadmap Stage 1 item 7 exists, so every reference has a heap header, or every header accessor and the monitor
-  reject a reference outside the heap through the chunk map (section 4.2). The chunk-map test also replaces
-  `iron_domain_is_type_descriptor`, the hash lookup that `callvirt` and casts pay today.
+  handle a reference outside the heap, which in a managed reference can only be a type descriptor: `iron_gc_get_type`
+  gives the well-known `System.Type` for it, and the monitor of a descriptor (`lock (typeof(T))` is legal) is a field
+  of `iron_runtime_type_t`. Where a value is known to be a managed reference (`iron_managed_reference_get_type`:
+  `callvirt`, casts), the chunk-map test replaces `iron_domain_is_type_descriptor`, the hash lookup those pay today.
+  Where a pointer comes from managed code as a handle (`Type.GetTypeFromHandle` in `corlib/type.c`, and the handle
+  checks of `array.c`, `runtime_helpers.c` and `reflection.c`), "outside the heap" does not prove "a type descriptor",
+  so the exact registry test stays.
 
 ### 3.2 The sync word
 
-- Bits 0 and 1 are flags, `FINALIZE_SUPPRESSED` (`GC.SuppressFinalize`) and `FINALIZER_RAN`; bit 2 is reserved;
-  the remaining bits hold the object's monitor (`iron_object_monitor_t *`), or 0 before the object is first locked.
+- Bit 0 is the `NO_FINALIZE` flag (`GC.SuppressFinalize`, section 8); bits 1 and 2 are reserved; the remaining bits
+  hold the object's monitor (`iron_object_monitor_t *`), or 0 before the object is first locked.
   `monitor.c` then allocates monitors 8-aligned through the aligned allocator, not relying on the C library's
   guarantee. Updates happen under the execution lock today; when it goes away (roadmap Stage 4) they become
   compare-and-swap loops on the pointer-sized word, which every target has (no 64-bit atomics are needed on 32-bit
   targets, m68k included).
 - The sweep calls `iron_monitor_destroy_object` only for a dead object that has a monitor: today it is called for every
   dead object and takes `thread_lock` each time.
-- The thin lock and hash-code states of roadmap Stage 4 item 3 extend this word later; the collector reads only the two
-  flags and whether a monitor is present.
+- The thin lock and hash-code states of roadmap Stage 4 item 3 extend this word later; the collector reads only the
+  flag and whether a monitor is present.
 - `Object.GetHashCode` stays the address: the collector never moves an object. Its low bits are always zero (cells are
   8-aligned); the hash code is mixed from the address (corlib), which needs no header bits.
 
@@ -126,8 +136,7 @@ struct iron_gc_descriptor {
   the method in the vtable slot of `Object.Finalize` (found once in the corlib's `Object`), unless that is
   `Object.Finalize` itself; inherited finalizers count (fixes H3, `examples/InheritedFinalizerTest.cs`). The sweep
   only reads what allocation recorded, or a vtable already built (`iron_type_method_table_built`).
-- The descriptor replaces `gc_reference_state`, `gc_type_has_references`, `gc_mark_value_fields` and the per-object
-  finalizer search by name; it is freed with the type (`iron_gc_type_release`).
+- A descriptor is freed with its type (`iron_gc_type_release`).
 
 ### 3.4 Arrays and strings
 
@@ -145,8 +154,8 @@ stack (`iron_gc_t.mark_stack`), and `gc_drain` pops and scans until the stack is
 elements at a time, the rest pushed back, so one large array does not grow the stack by its length. When the stack
 cannot grow, the object stays marked but unscanned and the drain rescans every marked object afterwards. This fixes
 H6 (marking recursed once per reference and overflowed the C stack on long lists; `iron.unit` marks a chain of
-1,000,000 arrays). Until H10 is fixed, every reference the marker follows is still validated in the `live_objects`
-hash map; the new heap replaces that by the exact check of section 4.4.
+1,000,000 arrays). Until step 5b, every reference the marker follows is validated in the `live_objects` hash map;
+then by the exact check of section 4.4.
 
 ## 4. The heap
 
@@ -168,8 +177,12 @@ IRON_API void iron_platform_release(void *memory, iron_size size);
 ```
 
 - Windows cannot trim a reservation, which is why arenas, not trimmed over-reservations, give the alignment.
-- Committed memory from the backend is zero. Each block keeps a `zeroed` flag: a fresh block needs no clearing, a
-  reused one clears cells at allocation (section 4.5).
+- **Zeroness is reported, not assumed**: `iron_platform_commit` tells whether the memory it commits reads as zero.
+  On Linux, decommitting with `madvise(MADV_DONTNEED)` makes the next commit zero; other POSIX systems decommit by
+  mapping `PROT_NONE` anonymous memory over the range (`mmap(MAP_FIXED)`), which also zeroes it; `MADV_FREE` is not
+  used; the `aligned_alloc` fallback cannot decommit and reports reused memory as not zero. Each block keeps a `zeroed`
+  flag from that report (section 4.5).
+- Reservations whose end lies above the address width the build assumes (section 4.2) are refused and released.
 - 1 MiB is a multiple of the page sizes of the targets (4 KiB to 64 KiB, depending on the CPU and the kernel
   configuration).
 - Empty chunks are decommitted after a collection, keeping `iron_gc_config_t.retained_chunks` (default 4) committed to
@@ -181,9 +194,10 @@ A table maps a chunk number (`address >> 20`) to its descriptor. On 32-bit targe
 entries. On 64-bit targets it has a fixed top level sized from the address width CMake chooses for the target (48 bits
 on x86-64 and AArch64; 57 where five-level paging is configured) and second-level arrays of 4096 entries allocated when
 a chunk in their range is first mapped; the top level is never reallocated. A target whose address width does not fit
-a two-level table of reasonable size uses a three-level one (the fallback, chosen at configure time). Reading the map
-takes two loads and no lock: entries are written under the heap lock before the chunk is used and cleared after its
-last object is dead.
+a two-level table of reasonable size (AArch64 with 52-bit addresses, s390x) uses a three-level one (the fallback,
+chosen at configure time). A lookup first compares the address with the configured width (one compare), so an
+address above it is "not in the heap" without touching the table. Reading the map takes two loads and no lock:
+entries are written under the heap lock before the chunk is used and cleared after its last object is dead.
 
 ```c
 typedef struct iron_gc_chunk {
@@ -199,6 +213,8 @@ typedef struct iron_gc_chunk {
 
 The heap's internals (chunk and block structures, the inline allocation fast path, the barrier) live in a private
 header under `src/gc`; the embedding API (`include/iron/gc.h`) keeps opaque types only, `iron_gc_handle_t` included.
+`iron_exec_context_t` embeds `iron_gc_t` by value and `iron_gc_init` is public today; with the new heap the context
+holds a pointer to a GC state private to `src/gc`, and `iron_gc_init` leaves the embedding API (step 5b).
 
 ### 4.3 Blocks, size classes and cells
 
@@ -207,9 +223,9 @@ the payload, rounded up to the class size.
 
 - Size classes, header included: 16 (32-bit only), 24, 32, 40, 48, 56, 64, then four classes per power of two (80,
   96, 112, 128, 160, 192, 224, 256, 320, ...) up to 8 KiB: 34 classes on 64-bit targets, 35 on 32-bit ones. A request
-  just above a class boundary wastes up to 24.8% of its cell (65 bytes in an 80-byte cell, plus the header rounding);
-  the average measured over the suite is part of step 5b's report. The class table and the size-to-class table (one
-  byte per 8 bytes of size up to 8 KiB) are constant data in `src/gc/size_classes.c`.
+  just above a class boundary wastes just under 20% of its cell (65 bytes in an 80-byte cell waste 18.75%), about 25%
+  of the request; the average measured over the suite is part of step 5b's report. The class table and the
+  size-to-class table (one byte per 8 bytes of size up to 8 KiB) are constant data in `src/gc/size_classes.c`.
 - Block metadata, in the chunk descriptor: class, cell size, cell count, the free list head, the bump pointer and
   limit of a fresh block, the `zeroed` flag, a **mark bitmap** (one bit per cell, at most 64 KiB / 16 / 8 = 512 bytes)
   and the owning thread while a thread allocates from it.
@@ -234,12 +250,17 @@ Two lookups, both through the chunk map, replace `iron_gc_find_containing_object
      in 64-bit arithmetic: exact because offset and cell size are both below 2^16).
   3. **End pointers**: when the offset of the address in its cell is below the header size, the address may be the
      end of the previous cell's object (a pointer just past the last element of an exact-fit array: `int[4]` is an
-     80-byte cell on 64-bit targets, a 6-character string a 32-byte one), and `address - 1` is looked up instead. An
-     address in the padding after a payload belongs to that object. Native tests cover both exact-fit cases.
+     80-byte cell on 64-bit targets, a 6-character string a 32-byte one), and `address - 1` is looked up instead. The
+     same retry happens before step 1 concludes "not in the heap", for an object ending at the end of a chunk whose
+     successor is not mapped. A block whose size is not a whole number of cells has a tail: only the position equal to
+     the block's cell count (the first byte after the last cell) maps back to the last cell; other tail addresses are
+     not objects. An address in the padding after a payload belongs to that object. The native test compares both
+     lookups with a brute-force scan for exact-fit cells, chunk ends and block tails.
   4. Paged chunk: the span that covers the page (`span_start[(address - base) >> 12]`); large chunk: the object of the
      span. The same end-pointer rule applies at span ends.
 
-`live_objects` and `all_objects` are deleted with the new heap (step 5b).
+`live_objects` and `all_objects` are deleted in step 5b: a type descriptor fails `iron_gc_object_start` (it is not in
+the heap), so the hash map is no longer needed to tell objects from descriptors.
 
 ### 4.5 Thread-local allocation
 
@@ -261,11 +282,17 @@ static inline void *iron_gc_alloc_small(iron_gc_thread_t *t, iron_runtime_type_t
 }
 ```
 
-- **Per-type allocation class**: `iron_runtime_type_t.gc_allocation_class`, a byte set by `iron_gc_type_prepare`: the
-  size class of an instance, or 0 for types that must take the slow path (finalizable, large, provisional layout, no
-  descriptor yet). The fast path then needs no size computation and no type test.
-- **Bump allocation in fresh blocks** (the review's 11-instruction path), free-list allocation in swept blocks with
-  clearing of the cell; untouched tails of fresh blocks stay out of the resident set.
+- **Per-type allocation class**: `iron_runtime_type_t.gc_allocation_class`, a byte set at the type's first allocation
+  once its descriptor exists and its finalizer is known (`FINALIZER_KNOWN`), never by the `iron_gc_type_prepare`
+  call of static layout: the size class of an instance, or 0 for types that must take the slow path (finalizable,
+  large, provisional layout, no descriptor). The fast path then needs no size computation and no type test.
+- **The fast path only bumps**: the slow path gives a cursor a run of zeroed cells only. A fresh block with its
+  `zeroed` flag set is handed over as it is; an empty block that is not zero is cleared (or decommitted and committed
+  again when that reports zero) before it is handed over; a swept block with live cells is not given to a cursor:
+  the slow path allocates from its free list itself, one cell at a time with clearing, until the block is full. This
+  keeps the fast path at the review's 11 instructions, and untouched tails of fresh blocks out of the resident set.
+- **Arrays and strings** take the slow path, which computes their size from the length; a later measured step may
+  give small vectors their own cursor.
 - **Budget per block**: a thread is charged a block's size when it takes the block (signed counter, decremented before
   the slow path decides), so the fast path has no budget arithmetic. Under `--gc-stress` the slow path collects every
   time and hands out one cell at a time, so the stress mode keeps its meaning.
@@ -291,8 +318,10 @@ Objects above 8 KiB (header included) are not in size classes:
 - **Large objects** (above 256 KiB) get a span of whole chunks for that object alone, registered in the chunk map for
   each chunk it covers; the tail beyond the object, rounded up to pages, is decommitted. A `byte[]` of 300 MB is one
   span; H9 is about the heap limit (section 7), not about the allocator.
-- Both are charged to the budget at their page-rounded size, kept in a list, and freed as soon as a collection finds
-  them dead.
+- Both are charged to the budget at their page-rounded size, kept in a list with one mark bit each, and freed as soon
+  as a collection finds them dead.
+- An object larger than an arena gets its own aligned reservation (on Windows by over-reserving and releasing, as
+  VirtualAlloc cannot trim, or with `VirtualAlloc2` where the build finds it).
 
 ### 4.7 Sweep
 
@@ -347,20 +376,48 @@ deleted with it (IronIR migration plan, step 9).
 
 ### 6.3 Statics
 
-- Each type's `static_data` and each thread's blocks of thread statics are scanned through a **static descriptor**
-  (the offsets of the static reference slots, built from the static layout of `statics.c` when the storage is laid
-  out, as section 3.3 does for instances).
-- Types register with the collector when their static storage is allocated and has references
-  (`iron_gc_register_statics(gc, type)`), so a collection walks a list of registered types instead of every field of
-  every type of every assembly and every constructed type (`gc_mark_type_statics` today). That walk is cheap now (most
-  types have no static data, about 18,000 instructions per collection in `Allocation`), but it grows with every
-  loaded type. Thread statics are marked per thread through `domain->thread_static_types`, as now
-  (`gc_mark_thread_statics`).
+Implemented (step 2).
+
+- Each type's `static_data` and each thread's blocks of thread statics are scanned through a **statics descriptor**
+  (`struct iron_gc_statics_descriptor`, private to `gc.c`, pointed to by `iron_runtime_type_t.gc_statics_descriptor`):
+  the byte offsets of the reference slots of the static data, then those of a block of thread statics, value-type
+  fields flattened in through their instance descriptors. Static layout (`compute_static_field_layout` in
+  `statics.c`) builds it with `iron_gc_type_prepare_statics` once the offsets are known, outside any collection. When
+  a value-type static's type has a provisional layout, and so no descriptor, the type gets no statics descriptor and
+  the marker walks its static fields' metadata, as for instances (section 3.3).
+- The types whose static data may hold references (`iron_gc_statics_have_references`: the descriptor lists a shared
+  slot, or there is no descriptor) are appended to the domain's `static_root_types` when the storage is allocated. The
+  list belongs to the domain, as the static storage does (a domain serves one execution context); the room for the
+  entry is reserved before the storage is allocated, so the append cannot fail. A collection walks that list instead
+  of every type of every assembly and every constructed type. Thread statics are marked per thread through
+  `domain->thread_static_types` (`gc_mark_thread_statics`).
 
 ### 6.4 Handles
 
-A **handle table** per execution context replaces the linked list of handles: chunked arrays of slots per kind with a
-free list, so allocation and release are O(1). `iron_gc_handle_t` becomes opaque in the embedding API. Kinds:
+Implemented (step 2), except the dependent kind. A **handle table** per execution context (`src/gc/handles.c`, created
+with the first handle) holds handles in chunks of 256 slots; each chunk holds one kind, so marking walks only the
+strong and pinned chunks and weak clearing only the chunks of its kind. Each kind has a free list threaded through
+its free slots, so allocation and release are O(1) and never allocate managed memory; a new chunk is allocated when
+a kind's list is empty. Chunks never move: a handle pointer, and the address of its target slot
+(`iron_gc_handle_target_slot`, which native code may use as rooted storage), stay valid until the handle is freed.
+`iron_gc_handle_t` is opaque in the embedding API. Every operation runs under the execution lock.
+
+- Handles that managed code holds (`GCHandle`, `WeakReference`) are allocated with `iron_gc_handle_alloc_managed`,
+  which marks the slot; the runtime's own handles (interned strings, monitor roots, type initializer exceptions,
+  temporary roots of internal calls) are not marked.
+- A slot's index (chunk number times 256 plus slot number) never changes, and its generation counter increments each
+  time it is freed. The value that stands for a handle in managed code (`iron_gc_handle_to_value`) is
+  `(index + 1) << G | generation`, with G 8 bits on 32-bit targets (24 bits of index) and 32 bits on 64-bit ones, so
+  it fits an `IntPtr` and is never 0. `iron_gc_handle_from_value` checks a value from managed code in O(1): the chunk
+  exists, the slot is allocated and marked managed, and the generations match. 0, a runtime handle's value, a freed
+  handle's value (also once the slot is reused, until its counter wraps after 256 reuses on 32-bit targets) and any
+  other number give NULL, so a stale or forged `GCHandle` never reaches a slot it does not own.
+- A free slot has a NULL target, so marking and clearing need no state test; freeing a handle twice is reported and
+  ignored.
+- A weak handle is cleared only when its target is a heap object the collection did not mark; a target outside the
+  heap (a `System.Type`, which is a type descriptor, section 3.1) is never cleared, as no collection frees it.
+
+Kinds:
 
 | Kind | Meaning | Used by |
 | --- | --- | --- |
@@ -389,8 +446,10 @@ touches it, checked under `--gc-stress`.
 
 ### 6.6 Other roots
 
-The managed `Thread` objects, start delegates and parameters, pending exceptions, the assemblies' managed objects, the
-finalizer ready queue (section 8) and the preallocated `OutOfMemoryException` (section 7) are marked as roots.
+The managed `Thread` objects of threads that have not stopped, start delegates and parameters, pending exceptions,
+the assemblies' managed objects, the finalizer ready queue (section 8) and the preallocated `OutOfMemoryException`
+(section 7) are marked as roots. A stopped thread's context does not keep its `Thread` alive, and forgets it when it
+dies (review/gc-memory.md H5).
 
 ## 7. Pacing, limits, statistics and out of memory
 
@@ -407,39 +466,64 @@ finalizer ready queue (section 8) and the preallocated `OutOfMemoryException` (s
   startup, so throwing it needs no allocation.
 - **Statistics**: `iron_gc_stats_t` gains the collection count, bytes allocated, bytes live after the last collection,
   committed bytes, and the total and longest pause (from `iron_platform_monotonic_milliseconds`). Byte counters are
-  `iron_u64` on every target, updated under the heap or execution lock, so 32-bit targets need no 64-bit atomics. The
-  host option `--gc-stats` prints them on standard error at exit; `GC.CollectionCount`, `GC.GetTotalMemory` and
-  `GC.GetTotalAllocatedBytes` read them (corlib).
+  `iron_u64` on every target, updated under the execution lock today and under the heap lock (one named lock) once
+  Stage 4 removes it, so 32-bit targets need no 64-bit atomics. The host option `--gc-stats` prints them on standard
+  error at exit; `GC.CollectionCount`, `GC.GetTotalMemory` and `GC.GetTotalAllocatedBytes` read them (corlib);
+  `GC.GetTotalAllocatedBytes(true)` subtracts the unused space of the threads' cursors.
 - No setting is read from the environment.
 
 ## 8. Finalization
 
-- **Registration**: an object whose type has a finalizer (section 3.3) is appended to the finalizable list when it is
-  allocated (a chunked array of object pointers, grown in the allocation slow path). `GC.SuppressFinalize` sets
-  `FINALIZE_SUPPRESSED`; `GC.ReRegisterForFinalize` clears it and appends the object again if it already ran.
-- **Capacity first**: before marking, the ready queue reserves room for every entry of the finalizable list, so moving
-  objects to it during the collection never allocates.
-- **Collection order**:
-  1. mark from the roots, the ready queue included: an object stays there, strongly rooted, until its finalizer ran;
+Finalization follows CoreCLR, whose behavior `examples/FinalizerRegistrationTest.cs` and
+`examples/FinalizerThreadTest.cs` record from .NET. The state is in `src/gc/finalizer.c`, created by `iron_gc_init`
+when `enable_finalization` is set.
+
+- **Registration**: an object whose type has a finalizer (section 3.3) gets one entry in the finalizable list when it
+  is allocated; `gc_alloc_object` reserves the entry before it allocates, so registering never fails afterwards.
+  `GC.SuppressFinalize` sets the object's `NO_FINALIZE` flag. `GC.ReRegisterForFinalize` clears the flag when it is
+  set and otherwise adds one more entry, so a live object re-registered twice is finalized three times, as on .NET.
+  When an entry comes due (in the collection's scan or on the finalizer thread), a set flag is consumed: the entry is
+  dropped and the flag cleared. Both calls throw `ArgumentNullException` for null.
+- **Capacity first**: before marking (`iron_gc_finalization_prepare`), the ready queue reserves room for every entry
+  of the finalizable list, so moving objects to it during the collection never allocates. When that reservation
+  fails, the collection marks every registered object and queues none (a warning is logged); no finalizer is lost.
+- **Collection order** (`iron_gc_collect`):
+  1. mark from the roots, the ready queue and the object being finalized included: an object stays queued, strongly
+     rooted, until its finalizer ran;
   2. clear the weak-short handles whose target is unmarked;
-  3. walk the finalizable list: an unmarked entry with `FINALIZE_SUPPRESSED` is removed (it dies without finalization);
-     every other unmarked entry moves to the ready queue and is marked from (its fields stay alive for its finalizer);
+  3. walk the finalizable list (`iron_gc_finalization_scan`): an unmarked entry whose object has `NO_FINALIZE` is
+     dropped (the object dies without finalization); every other unmarked entry moves to the ready queue. All of them
+     are queued before any is marked from, so objects reachable only from other finalizable objects are queued in the
+     same collection; then the queued objects are marked from (their fields stay alive for their finalizers);
   4. clear the weak-long handles whose target is still unmarked;
   5. sweep.
-- **Finalizer thread**: a runtime thread created with the execution context, not a managed `Thread`: it is not in the
-  list `iron_exec_wait_foreground_threads` waits for, and it never makes a run abandon its context. It waits on a
-  condition until the ready queue is not empty and runs each finalizer as managed code under the execution lock. An
-  exception escaping a finalizer ends the process as an unhandled exception does on .NET.
-- **Shutdown**: `iron_exec_destroy` sets the finalizer thread's stop flag, signals it, and joins it once it is idle; the
-  host abandons the context (`iron_exec_abandon`) only when a finalizer is still running then. Pending finalizers are
-  not run at exit, as on .NET. A native test creates and destroys an execution context twice in one process.
-- **`GC.WaitForPendingFinalizers`**: suspends execution (gives up the execution lock) and waits on a second condition
-  until the queue is empty and the finalizer thread is idle; called on the finalizer thread itself, it returns at once
-  (the behavior of .NET is checked by a probe before this lands). The corlib's version is empty today because
-  finalizers run inside the collection.
+- **Finalizer thread**: started lazily, by the first collection that queues an object, after that collection has
+  finished and outside the marker (`iron_gc_finalization_after_collection`), through
+  `iron_exec_start_runtime_thread`. A runtime thread is a background context in `ctx->threads`, so the collector scans
+  its frames, flagged `runtime_thread` before it becomes visible; `iron_exec_wait_foreground_threads` neither waits
+  for it nor counts it as a background thread still running. When the thread cannot start, the objects stay queued
+  and the next collection tries again. The thread runs each queued finalizer as managed code under the execution
+  lock, skips an object suppressed after it was queued (as .NET does), and gives up the execution lock while the
+  queue is empty. A finalizer that blocks delays only the finalizers after it: collections and other threads go on.
+  An exception escaping a finalizer ends the process as an unhandled exception does on .NET.
+- **Shutdown**: `iron_gc_finalizer_stop` sets the stop flag, wakes the thread and joins it; queued finalizers are not
+  run at exit, as on .NET. The host calls it with `wait` false right after `iron_exec_wait_foreground_threads`, before
+  it chooses between abandoning and destroying the context: when a finalizer is still running, the call returns
+  `IRON_FALSE` without joining and the host abandons the context, as it does for a running background thread;
+  `iron_exec_abandon` detaches the finalizer thread with the other running threads, so none is left joinable.
+  `iron_exec_destroy` calls it with `wait` true before it destroys the threads (an embedder that destroys a context
+  while a finalizer blocks waits for that finalizer). `iron.contexts` (`tests/test_contexts.c`) runs
+  `examples/FinalizerTest.cs` in two contexts in turn in one process.
+- **`GC.WaitForPendingFinalizers`** (`iron_gc_wait_for_pending_finalizers`): while objects are queued or a finalizer
+  runs, starts the thread if needed, gives up the execution lock and waits until the finalizer thread goes idle again
+  (an idle generation counter under the finalization mutex, so no wake-up is lost). Called on the finalizer thread,
+  it returns at once, as on .NET. It returns when the thread cannot start or finalization stopped.
+- **Locks**: the lists, the ready queue and the running object are read and written under the execution lock; the
+  finalization mutex guards the wake-up flag, the stop flag and the idle generation. Lock order: the execution lock,
+  then the finalization mutex.
 - **Effects**: no managed code runs inside the collector (removes H2 and the translation re-entrancy of
-  [ironir.md](ironir.md) section 3); a blocking finalizer delays only other finalizers; L3 (objects born during a
-  collection) disappears because nothing allocates during one.
+  [ironir.md](ironir.md) section 3), and nothing is allocated during a collection, so no object is born during one
+  (removes L3).
 
 ## 9. The write barrier hook
 
@@ -506,12 +590,14 @@ updates this document and gc-memory.md, and reports benchmark numbers before and
 
 1. **Descriptors, an explicit mark stack and finalizers from the method table** in today's collector (sections 3.3
    and 3.5). Done: `iron.unit` marks a chain of 1,000,000 arrays (H6), `examples/InheritedFinalizerTest.cs` (H3).
-2. **Statics registry** (section 6.3) and the handle table (section 6.4) with weak-short and weak-long semantics;
-   the corlib's `WeakReference`, `WeakReference<T>` and `GCHandle` on top of it (corlib engineer), each with
-   examples from .NET.
-3. **Finalizer thread** (section 8) with its shutdown protocol and `GC.WaitForPendingFinalizers`;
-   `examples/FinalizerTest.cs` keeps passing, new examples cover resurrection, `ReRegisterForFinalize`, finalizers
-   that allocate, and a finalizer that blocks; a native test creates and destroys a context twice.
+2. **Statics registry** (section 6.3) and the handle table (section 6.4) with weak-short and weak-long semantics.
+   Done: `iron.unit` checks slot reuse, value validation, and the clearing of both weak kinds. The corlib's
+   `WeakReference`, `WeakReference<T>` and `GCHandle` on top of it follow, each with examples from .NET.
+3. **Finalizer thread** (section 8) with its shutdown protocol and `GC.WaitForPendingFinalizers`. Done:
+   `examples/FinalizerTest.cs` keeps passing; `examples/FinalizerRegistrationTest.cs` covers `ReRegisterForFinalize`
+   and `SuppressFinalize` counts and a resurrecting finalizer that allocates, `examples/FinalizerThreadTest.cs` a
+   finalizer that blocks, an object suppressed after it was queued and `GC.WaitForPendingFinalizers` inside a
+   finalizer; `iron.contexts` creates and destroys a context twice.
 4. **Header accessors**: every reader of `IRON_GC_HEADER` outside `src/gc` moves to `iron_gc_get_type` and
    `iron_gc_get_size` (requests to the execution core and the corlib engineer); no behavior change.
 5. **The new heap**, in three changes:
@@ -548,19 +634,35 @@ Requests go through the coordinator.
 - **Platform** (this area): the functions of section 4.1 in both backends and the fallback, chosen by
   `cmake/IronPlatform.cmake`.
 
-## 15. Decisions of the design review
+## 15. Decisions of the design reviews
 
-- Chunks of 1 MiB and blocks of 64 KiB on every target; a flat 4096-entry chunk map on 32-bit targets (section 4.2).
+- Chunks of 1 MiB and blocks of 64 KiB on every target; a flat 4096-entry chunk map on 32-bit targets, a fixed top
+  level sized from the configured address width on 64-bit ones with a three-level fallback, and one compare against
+  that width (section 4.2).
 - Eager sweep; lazy only if pause measurements on large heaps demand it (section 4.7).
 - Byte offsets in descriptors, plus an "all aligned" flag (section 3.3).
 - Descriptors and finalizers are prepared outside collections; the marker never allocates for them and never skips an
   object (sections 3.3 and 3.5).
 - An exact object-start check for every reference followed, separate from the interior lookup; end pointers of
-  exact-fit cells (section 4.4).
-- H10 is a prerequisite of the header shrink (sections 3.1 and 13, step 5c).
-- Finalization lists without allocation during a collection, suppressed entries removed, the ready queue a root, and
-  a finalizer thread that does not keep a process from exiting (section 8).
-- Per-type allocation class, budget per block, bump allocation in fresh blocks (section 4.5); arenas instead of
-  per-chunk over-reservation (section 4.1); page-rounded charging and decommitted tails for large objects (section
-  4.6); a fixed chunk-map top level with a three-level fallback (section 4.2); heap internals in a private header
-  (section 4.2); 64-bit statistics counters (section 7); step 5 split in three (section 13).
+  exact-fit cells, chunk ends and block tails (section 4.4); `live_objects` deleted in step 5b.
+- H10: a managed `RuntimeType`, or accessors and a monitor that handle type descriptors, before the header shrink;
+  the chunk map replaces `iron_domain_is_type_descriptor` only for values known to be managed references, untrusted
+  handles keep the exact check (section 3.1).
+- Explicit layouts that overlap or misalign references are rejected at load, after checking ECMA-335 II.10.7 and
+  CoreCLR (section 12).
+- Finalization lists without allocation during a collection, suppressed entries removed, the ready queue a root, a
+  finalizer thread in `ctx->threads` flagged as a runtime thread, and a stop protocol that runs before the host's
+  abandon-or-destroy choice (section 8). `GC.WaitForPendingFinalizers` suspends execution and returns at once on the
+  finalizer thread, as the .NET probe showed. The finalizer thread starts lazily, after the first collection that
+  queues an object and outside the marker, and a failed start keeps the objects queued for the next collection.
+  Registration counts follow CoreCLR (one `NO_FINALIZE` flag, one entry per registration), as the .NET probes showed.
+- Per-type allocation class set only when the finalizer is known, budget per block, a fast path that only bumps over
+  zeroed cells, and the slow path for swept blocks, arrays and strings (section 4.5).
+- Arenas instead of per-chunk over-reservation; zeroness reported by commit, `aligned_alloc` plus clearing for the
+  fallback; a `zeroed` flag per block (section 4.1). Page-rounded charging and decommitted tails for large objects;
+  own reservations for objects larger than an arena (section 4.6).
+- Heap internals in a private header and an opaque GC state behind a pointer in the context (section 4.2); 64-bit
+  statistics counters under one lock (section 7); step 5 split in three (section 13).
+- Low items: the pacing intent (section 7), size-class waste (section 4.3), page rounding of medium objects (section
+  4.6), shadow-frame debug checks (section 6.5), the execution-lock assertion in the slow path (section 4.5), the card
+  table's place decided with the generational step (section 9), one copy of the measurement table (gc-memory.md).

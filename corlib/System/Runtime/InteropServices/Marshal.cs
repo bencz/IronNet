@@ -5,6 +5,13 @@ namespace System.Runtime.InteropServices
     /// </summary>
     public static class Marshal
     {
+        // Whether obj can be pinned by a GCHandle: null, or an object whose fields (or array elements) hold no reference,
+        // as CoreCLR's Marshal.IsPinnable decides from MethodTable.ContainsGCPointers.
+        internal static bool IsPinnable(object obj) => obj == null || !ContainsReferencesCore(obj);
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.InternalCall)]
+        private static extern bool ContainsReferencesCore(object obj);
+
         public static int SizeOf(Type t)
         {
             if (t == null)

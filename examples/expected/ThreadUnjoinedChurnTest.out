@@ -1,0 +1,4 @@
+threads finished: 500
+Task.Run results: 198
+ContinueWith chain: 200
+await Task.Yield loop: 19900

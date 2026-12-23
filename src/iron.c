@@ -69,9 +69,12 @@ iron_result_t iron_host_run(iron_host_t *host, iron_assembly_t *assembly, int ar
         return IRON_ERROR(IRON_ERR_METHOD_NOT_FOUND, "The assembly has no entry point");
     }
     result = iron_exec_entry_point(host->ctx, entry_point, argv, argc, exit_code);
-    /* .NET waits for foreground threads only when Main returns; an unhandled exception ends the process at once. */
+    /* .NET waits for foreground threads only when Main returns; an unhandled exception ends the process at once. Queued
+     * finalizers do not run at exit; one still running makes the host abandon the context, as a background thread
+     * does. */
     if (IRON_RESULT_OK(result)) {
         host->abandon = iron_exec_wait_foreground_threads(host->ctx);
+        host->abandon = !iron_gc_finalizer_stop(&host->ctx->gc, IRON_FALSE) || host->abandon;
     }
     return result;
 }

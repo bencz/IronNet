@@ -17,16 +17,20 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - **Blocking calls release the lock by hand.** `Sleep`, `Join`, monitor waits and console reads suspend it around their
   wait; each new blocking internal call must do the same.
 - **Thread lifecycle is partly .NET-compatible.** When `Main` returns, the host waits for the foreground threads only
-  and exits with `Main`'s exit code while background threads still run; a concurrent `Join` kills the process. A
-  finished thread releases its roots, evaluation stack and frame memory, but its context and native handle stay until
-  the runtime shuts down.
-- **Async is one OS thread per event.** Every `Task.Run`, `Task.Delay`, `CancelAfter` and non-inline `await`
-  continuation creates a thread that is never joined. A 32-bit process dies or hangs after roughly 250-400 of them.
+  and exits with `Main`'s exit code while background threads still run. A finished thread releases its roots,
+  evaluation stack and frame memory, and its context no longer keeps its `Thread` object alive; its native thread is
+  joined by `Join`, by the first thread start after it stopped, or at shutdown, but its context stays until the
+  runtime shuts down.
+- **Async runs on a managed thread pool.** `Task.Run`, `Task.Start`, non-inline `await` continuations and
+  `SynchronizationContext.Post` queue work items to the corlib's `ThreadPool` (one global FIFO queue, background
+  workers that end after an idle timeout); `Task.Delay` and `CancelAfter` register timers of one timer thread
+  (`TimerQueue`). There is no runtime pool and no I/O poller.
 - **Monitors are fat-only.** Each locked object gets a malloc'd mutex plus two condvars, behind a global lookup lock,
   and the GIL is dropped and retaken even when uncontended. `Wait` reports "signaled" after a timeout; misuse errors
   kill the process instead of throwing.
 - **Absent from the area:** ThreadPool, Timer, `Volatile`, `SpinWait`, the `*Slim` primitives,
-  `WaitAny`/`WaitAll`, `Interrupt`, safepoints, and a finalizer thread.
+  `WaitAny`/`WaitAll`, `Interrupt`, and safepoints. Finalizers run on a runtime finalizer thread
+  ([design/gc.md](../design/gc.md) section 8).
 - **Platform layer is small and sound.** The build selects one OS backend (`src/platform/posix`, `windows`) and one
   compiler backend (`gnu`, `msvc`); the Windows backend compiles and runs with mingw for both word sizes. The LE readers
   are inline, byte-wise and correct on every byte order and alignment. Weak spots: every atomic is seq_cst, and timed
@@ -57,34 +61,41 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   thread has taken the lock or nobody waits. It is not FIFO: which waiter gets the lock is up to the mutex.
 - Fix: see section 4 for the target design (a safepoint protocol instead of one lock).
 
-### [HIGH] Threads are never reclaimed: zombie pthreads, leaked contexts, permanent GC roots
+### [MEDIUM] Thread contexts are never freed
 - Category: memory / resource leak, performance. Status: **CONFIRMED**.
-- Where: `exec.c:1669-1721` (`managed_thread_entry` releases only the start delegate, parameter, exception, evaluation
-  stack and frame memory at exit), `:1788-1808` (`iron_thread_destroy` is called only from `iron_exec_destroy` and one
-  start failure path in `threading.c`), `gc.c:780-808` (every context ever created is a root for its `Thread`
-  object). The native thread is joined only if managed code calls `Join`; it is never
-  detached.
-- Repro P12: 400 short threads that are never joined kill the process ("Execution error") under a 4 GB address-space
-  limit; 200 succeed. A real `-m32` build with no limit dies the same way at 600.
-- Repro P18b: 200 finished and joined threads each capturing 64 KiB leave 12.8 MiB reachable after
-  `GC.GetTotalMemory(true)`; .NET reports 0.
+- Where: `exec.c` (`managed_thread_entry` releases the start delegate, parameter, exception, evaluation stack, frame
+  memory and thread statics at exit; `iron_thread_destroy` is called only from `iron_exec_destroy` and one start
+  failure path in `threading.c`). Each context stays in `ctx->threads` until the runtime shuts down.
+- A stopped thread's context is no longer a GC root for its `Thread` object (`gc.c`, `gc_mark_thread_roots`): the
+  object lives only while managed code references it, and the collector clears the context's pointer to it when it
+  dies (`gc_forget_dead_threads`).
+- The native thread is joined by `Join` (`iron_thread_ctx_join`) or, once it has stopped, by the next
+  `iron_thread_ctx_start` (`join_stopped_native_threads`), so its stack is unmapped; both join under `thread_lock`.
+  `examples/ThreadUnjoinedChurnTest.cs` runs 500 threads nobody joins, then `Task.Run`, `ContinueWith` and
+  `await Task.Yield()` churn; a `-m32` build used to fail it when thread creation ran out of address space.
+- Repro P18b (`examples/ThreadContextReleaseTest.cs`): 200 finished and joined threads each capturing a finalizable
+  64 KiB object; all 200 are finalized after a collection, as on .NET. Before, every one stayed reachable.
 - Also quadratic: `iron_exec_find_managed_thread` (`exec.c:1415-1435`) scans every context under a global lock on each
   `Start`, `Join` and `IsAlive`.
 - Fix: at thread exit, under the lock, unregister the context, clear its roots and free the stacks. Detach the native
   thread and signal a per-thread "exited" event that `Join` waits on. Store the context pointer in a native-int field of
   the managed `Thread` and null it at exit.
 
-### [HIGH] One OS thread per task, delay, cancellation timer and await continuation
-- Category: performance / design / missing-feature. Status: **CONFIRMED**.
-- Where: `corlib/System/Threading/Tasks/Task.cs:132` and `:459`,
-  `corlib/System/Runtime/CompilerServices/AsyncContinuation.cs:40` and `:76`,
-  `corlib/System/Threading/CancellationTokenSource.cs` (`CancelAfter`),
-  `corlib/System/Threading/SynchronizationContext.cs:31`.
-- Repro P13: 300 sequential `await Task.Delay(1)` take 1499 ms on x86-64 (about 5 ms each, at least two thread creations
-  per await). Combined with the previous finding, 250 awaits **hang** under a 4 GB address-space limit and 300 hang in
-  the `-m32` build: thread creation fails on a background thread and the task never completes.
-- Fix: a runtime thread pool plus a timer queue (design in section 4). `Task.Run`, continuations and `Post` enqueue work
-  items; `Task.Delay` and `CancelAfter` register timer nodes.
+### [MEDIUM] The thread pool and the timers are managed code over OS threads
+- Category: performance / design. Status: **CONFIRMED** by reading.
+- Where: `corlib/System/Threading/ThreadPool.cs` (workers started with `new Thread`), `TimerQueue.cs` (one timer
+  thread), `Task.cs` (`UnsafeQueueUserWorkItemInternal`, `TimerQueueTimer` for `Delay`),
+  `corlib/System/Runtime/CompilerServices/AsyncContinuation.cs`, `CancellationTokenSource.cs` (`CancelAfter`),
+  `SynchronizationContext.cs` (`Post`).
+- Work items and timers no longer create a thread each. The pool's workers and the timer thread are ordinary managed
+  threads that share the execution lock; there is no work stealing, no I/O poller, and every hand-off between threads
+  goes through the lock's batch hand-over.
+- Repro P13: 300 sequential `await Task.Delay(1)` take about 1,000 ms on a Debug build on x86-64 (about 3.3 ms each).
+- When a thread cannot be created, `Thread.Start` throws `OutOfMemoryException` (`IRON_ERR_THREAD_CREATE` in
+  `g_error_exceptions`, `exec.c`), as CoreCLR does: in `src/coreclr/vm/comsynchronizable.cpp` (tag `v10.0.0`) a
+  `CreateNewThread` failure calls `COMPlusThrowOM()`. A task that cannot be queued faults with a
+  `TaskSchedulerException`, which `Start` also throws (`Task.cs`).
+- Fix: the runtime thread pool, timer queue and I/O poller of section 4.
 
 ### Process exit with background threads
 - `Thread.IsBackground` set before `Start` is passed to the runtime's thread (`Thread.StartInternal`), later through
@@ -112,14 +123,11 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   - `IRON_ERR_DEADLOCK` and `IRON_ERR_THREAD_JOIN` are not mapped and surface as `InvalidProgramException`.
 - Fix: library checks in the corlib, and distinct error codes for initialization failures.
 
-### [HIGH] Two threads joining the same thread: data race, then process death
-- Category: concurrency. Status: **CONFIRMED**.
-- Where: `exec.c:1753-1786` (`iron_thread_ctx_join`). `native_joined` is checked before the lock is suspended, so both
-  joiners reach `iron_thread_join` on the same handle (`src/platform/posix/thread.c`). That is a double `pthread_join`,
-  or an unmapped `IRON_ERR_THREAD_JOIN` for the loser.
-- Repro P16: main plus two joiners on one target fails in 3/3 runs with "Execution error". TSan flags
-  `src/platform/posix/thread.c`. Legal and common in .NET.
-- `Join` also polls with `iron_thread_sleep(1)` (`exec.c:1770-1778`), so every join costs at least 1 ms.
+### [LOW] Join polls the thread state
+- Category: performance. Status: CONFIRMED by code.
+- Where: `exec.c` (`iron_thread_ctx_join`). `Join` polls with `iron_thread_sleep(1)`, so every join costs at least
+  1 ms. Joiners of one thread join its native thread once, under `thread_lock`
+  (`examples/ThreadConcurrentJoinTest.cs`: three threads join one target at once).
 - Fix: a per-thread exited event (mutex, condvar, flag); joiners wait on it with a monotonic timeout and never touch the
   native handle.
 
@@ -140,18 +148,6 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   every later access, also by the threads that were waiting, rethrows that same object
   (`examples/TypeInitFailureTest.cs`).
 - Fix: a per-type wait record (or the per-thread park object of section 4) when initializers become frequent.
-
-### [HIGH] Finalizers run inline on the mutator that triggered the collection, mid-collection
-- Category: gc-safety / concurrency. Status: **CONFIRMED** (re-entrancy), PLAUSIBLE (mid-collection lock release).
-- Where: `gc.c:900-941` (`gc_run_finalizers`), called at `gc.c:970` between mark and sweep.
-- Repro P17: main holds `lock (gate)` and sets `inCritical`; the finalizer takes `lock (gate)` and checks the flag.
-  IronNet runs 200 of 200 finalizers inside the owner's critical section, because the monitor is re-entrant for the same
-  thread. .NET: 0.
-- A finalizer that blocks (`lock`, `Sleep`, `WaitOne`) calls `iron_exec_suspend_execution` while
-  `collection_in_progress` is set. Other threads then run and allocate inside a half-finished collection, and their own
-  collections are skipped. A finalizer that blocks forever disables GC for the rest of the process.
-- Fix: a dedicated finalizer thread with a freachable queue. The collector only moves objects to the queue, and
-  `GC.WaitForPendingFinalizers` (today a no-op, correct only because finalizers run inline) waits on it.
 
 ### [MEDIUM] Monitor.Wait returns true after a timeout; one Pulse can release several waiters
 - Category: correctness. Status: **CONFIRMED**.
@@ -264,8 +260,7 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   flow.
 
 **Runtime**
-- Safepoints and thread suspension, a finalizer thread and `GC.WaitForPendingFinalizers`, unhandled-exception
-  policy.
+- Safepoints and thread suspension, unhandled-exception policy.
 
 **Platform**
 - High-resolution monotonic clock (for `Stopwatch`, which is missing), UTC offset and time-zone query (the only
@@ -351,8 +346,7 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 2. `enter_blocking` / `leave_blocking` around console and file I/O, sleep and join; a FIFO hand-over of the GIL.
 3. Thread lifecycle: unregister and detach at exit, per-thread exited event for `Join`, the
    remaining error-to-exception mapping.
-4. A finalizer thread and
-   `GC.WaitForPendingFinalizers`.
+4. A finalizer thread and `GC.WaitForPendingFinalizers`: done.
 5. Monitor rewrite: per-thread park object, FIFO wait and entry queues (fixes the `Wait` return value), thin lock word,
    monotonic timed waits.
 6. Runtime ThreadPool and timer queue; move `Task`, continuations, `Delay`, `CancelAfter` and `Post` onto them; then

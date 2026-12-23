@@ -10,6 +10,9 @@
 #include "iron/debug.h"
 #include "../runtime/exec_internal.h"
 #include "array_layout.h"
+#include "gc_internal.h"
+#include "iron/atomic.h"
+#include "iron/thread.h"
 #include <limits.h>
 #include <string.h>
 
@@ -33,7 +36,7 @@ static const iron_i32 *array_const_lower_bounds(const iron_array_payload_t *arra
     return (const iron_i32 *)(array_const_lengths(array) + array->rank);
 }
 
-static iron_bool gc_prepare_allocation(iron_gc_t *gc, iron_runtime_type_t *type);
+static iron_bool gc_prepare_allocation(iron_gc_t *gc, iron_runtime_type_t *type, iron_bool *finalizable);
 
 /* ============================================================================
  * GC Initialization
@@ -68,14 +71,20 @@ iron_result_t iron_gc_init(iron_gc_t *gc, iron_exec_context_t *ctx,
     gc->collection_generation = 0;
     gc->next_collection_heap = gc->config.threshold;
     iron_hashmap_init(&gc->live_objects, gc->allocator, sizeof(void *), sizeof(iron_u8), iron_hash_ptr, iron_ptr_eq);
-    
+    if (gc->config.enable_finalization) {
+        iron_result_t result = iron_gc_finalization_init(gc);
+
+        if (!IRON_RESULT_OK(result)) {
+            iron_hashmap_destroy(&gc->live_objects);
+            return result;
+        }
+    }
     return IRON_SUCCESS;
 }
 
 void iron_gc_shutdown(iron_gc_t *gc)
 {
     iron_gc_header_t *obj, *next;
-    iron_gc_handle_t *handle, *next_handle;
     iron_u32 freed_objects;
     
     if (!gc) return;
@@ -99,12 +108,8 @@ void iron_gc_shutdown(iron_gc_t *gc)
         IRON_ERROR_GC("GC allocation list is cyclic or corrupted after %u objects", freed_objects);
     }
     
-    /* Free all handles */
-    for (handle = gc->handles; handle; handle = next_handle) {
-        next_handle = handle->next;
-        iron_free(gc->allocator, handle, sizeof(iron_gc_handle_t));
-    }
-    
+    iron_gc_handles_destroy(gc);
+    iron_gc_finalization_destroy(gc);
     if (gc->mark_stack) {
         iron_free(gc->allocator, gc->mark_stack, gc->mark_stack_capacity * sizeof(*gc->mark_stack));
     }
@@ -121,6 +126,7 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
 {
     iron_gc_header_t *header;
     iron_size total_size;
+    iron_bool finalizable;
     void *obj;
     
     if (!gc || !gc->allocator) return NULL;
@@ -140,8 +146,15 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
             size = type->instance_size;
         }
     }
-    if (type && !gc_prepare_allocation(gc, type)) {
+    finalizable = IRON_FALSE;
+    if (type && !gc_prepare_allocation(gc, type, &finalizable)) {
         IRON_ERROR_GC("Failed to prepare type %s for allocation", type->name ? type->name : "<unnamed>");
+        gc->allocation_failed = IRON_TRUE;
+        return NULL;
+    }
+    /* The registration's room is reserved first, so the object is never created without it. */
+    finalizable = finalizable && gc->finalization;
+    if (finalizable && !iron_gc_finalization_reserve(gc)) {
         gc->allocation_failed = IRON_TRUE;
         return NULL;
     }
@@ -174,8 +187,6 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     header->type = type;
     header->size = size;
     header->flags = 0;
-    /* An object born while a collection runs (a finalizer allocating) is already marked, so the sweep keeps it. */
-    header->mark = gc->collection_in_progress ? gc->collection_generation : 0;
     
     obj = (void *)(header + 1);
     {
@@ -191,6 +202,9 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     /* Add to object list */
     header->next = gc->all_objects;
     gc->all_objects = header;
+    if (finalizable) {
+        iron_gc_finalization_register(gc, obj);
+    }
     
     /* Update stats */
     gc->stats.total_allocated += total_size;
@@ -699,11 +713,145 @@ iron_result_t iron_gc_type_prepare(iron_allocator_t *allocator, iron_runtime_typ
     return gc_type_prepare_at_depth(allocator, type, 0);
 }
 
+static iron_bool gc_type_contains_references_at_depth(const iron_runtime_type_t *type, iron_u32 depth)
+{
+    const iron_runtime_type_t *current;
+    iron_u32 index;
+
+    if (!type || depth >= GC_PREPARE_MAX_DEPTH) {
+        return IRON_FALSE;
+    }
+    if (type->gc_descriptor) {
+        return type->gc_descriptor->reference_count != 0 ||
+               (type->gc_descriptor->flags & (GC_DESCRIPTOR_ARRAY_OF_REFERENCES | GC_DESCRIPTOR_ARRAY_OF_VALUES)) != 0;
+    }
+    if (type->kind == IRON_KIND_ARRAY) {
+        return type->element && (iron_type_is_managed_reference(type->element) ||
+                                 (gc_type_is_value(type->element) && gc_type_contains_references_at_depth(type->element, depth + 1)));
+    }
+    for (current = type; current; current = current->base_type) {
+        for (index = 0; index < current->field_count; index++) {
+            const iron_runtime_field_t *field = current->fields[index];
+
+            if (!field || (field->attrs & IRON_FIELD_STATIC) != 0) {
+                continue;
+            }
+            if (gc_field_is_reference(field) ||
+                (gc_type_is_value(field->field_type) && field->field_type != type && gc_type_contains_references_at_depth(field->field_type, depth + 1))) {
+                return IRON_TRUE;
+            }
+        }
+    }
+    return IRON_FALSE;
+}
+
+iron_bool iron_gc_type_contains_references(const iron_runtime_type_t *type)
+{
+    return gc_type_contains_references_at_depth(type, 0);
+}
+
+/* What the collector needs of the statics of a type (docs/design/gc.md, section 6.3): the byte offsets of the reference
+ * slots of its static data (shared_count of them), then of each thread's block of its [ThreadStatic] fields
+ * (thread_count), those of value-type fields flattened in. A type without one (a value-type static's layout was
+ * provisional) has its statics scanned through its field metadata. */
+struct iron_gc_statics_descriptor {
+    iron_u32 shared_count;
+    iron_u32 thread_count;
+    iron_u32 offsets[];
+};
+
+static iron_size gc_statics_descriptor_size(iron_u32 shared_count, iron_u32 thread_count)
+{
+    return sizeof(struct iron_gc_statics_descriptor) + ((iron_size)shared_count + thread_count) * sizeof(iron_u32);
+}
+
+/* Writes into offsets, when not NULL, the offsets of the reference slots of the statics of type stored per thread
+ * (thread_static) or shared, from the descriptors of their value types (prepared first); returns how many there are. */
+static iron_u32 gc_collect_static_offsets(const iron_runtime_type_t *type, iron_bool thread_static, iron_u32 *offsets)
+{
+    iron_u32 count = 0;
+    iron_u32 index;
+
+    for (index = 0; index < type->field_count; index++) {
+        const iron_runtime_field_t *field = type->fields[index];
+
+        if (!field || !iron_field_has_static_storage(field) || iron_field_is_thread_static(field) != thread_static) {
+            continue;
+        }
+        if (gc_field_is_reference(field)) {
+            if (offsets) {
+                offsets[count] = field->offset;
+            }
+            count++;
+        } else if (gc_type_is_value(field->field_type)) {
+            const struct iron_gc_descriptor *nested = field->field_type->gc_descriptor;
+            iron_u32 nested_index;
+
+            for (nested_index = 0; nested_index < nested->reference_count; nested_index++) {
+                if (offsets) {
+                    offsets[count] = field->offset + nested->offsets[nested_index];
+                }
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+iron_result_t iron_gc_type_prepare_statics(iron_allocator_t *allocator, iron_runtime_type_t *type)
+{
+    struct iron_gc_statics_descriptor *descriptor;
+    iron_u32 shared_count;
+    iron_u32 thread_count;
+    iron_u32 index;
+
+    if (!type || type->gc_statics_descriptor) {
+        return IRON_SUCCESS;
+    }
+    for (index = 0; index < type->field_count; index++) {
+        iron_runtime_field_t *field = type->fields[index];
+        iron_result_t result;
+
+        if (!field || !iron_field_has_static_storage(field) || !gc_type_is_value(field->field_type)) {
+            continue;
+        }
+        result = iron_gc_type_prepare(allocator, field->field_type);
+        if (!IRON_RESULT_OK(result)) {
+            return result;
+        }
+        if (!field->field_type->gc_descriptor) {
+            return IRON_SUCCESS;
+        }
+    }
+    shared_count = gc_collect_static_offsets(type, IRON_FALSE, NULL);
+    thread_count = gc_collect_static_offsets(type, IRON_TRUE, NULL);
+    descriptor = (struct iron_gc_statics_descriptor *)iron_alloc(allocator, gc_statics_descriptor_size(shared_count, thread_count));
+    if (!descriptor) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the collector's descriptor of a type's statics");
+    }
+    descriptor->shared_count = shared_count;
+    descriptor->thread_count = thread_count;
+    (void)gc_collect_static_offsets(type, IRON_FALSE, descriptor->offsets);
+    (void)gc_collect_static_offsets(type, IRON_TRUE, descriptor->offsets + shared_count);
+    type->gc_statics_descriptor = descriptor;
+    return IRON_SUCCESS;
+}
+
+iron_bool iron_gc_statics_have_references(const iron_runtime_type_t *type)
+{
+    return !type->gc_statics_descriptor || type->gc_statics_descriptor->shared_count != 0;
+}
+
 void iron_gc_type_release(iron_allocator_t *allocator, iron_runtime_type_t *type)
 {
     if (type && type->gc_descriptor) {
         iron_free(allocator, type->gc_descriptor, gc_descriptor_size(type->gc_descriptor->reference_count));
         type->gc_descriptor = NULL;
+    }
+    if (type && type->gc_statics_descriptor) {
+        iron_free(allocator, type->gc_statics_descriptor,
+                  gc_statics_descriptor_size(type->gc_statics_descriptor->shared_count, type->gc_statics_descriptor->thread_count));
+        type->gc_statics_descriptor = NULL;
     }
 }
 
@@ -747,15 +895,18 @@ static iron_runtime_method_t *gc_vtable_finalizer(const iron_gc_t *gc, const iro
 }
 
 /* Readies type for its first instance: its descriptor, and its method table so the finalizer is known before a
- * collection needs it. IRON_FALSE when the descriptor cannot be allocated. */
-static iron_bool gc_prepare_allocation(iron_gc_t *gc, iron_runtime_type_t *type)
+ * collection needs it; *finalizable tells whether instances have a finalizer. IRON_FALSE when the descriptor cannot
+ * be allocated. */
+static iron_bool gc_prepare_allocation(iron_gc_t *gc, iron_runtime_type_t *type, iron_bool *finalizable)
 {
     struct iron_gc_descriptor *descriptor;
     iron_u32 slot;
 
     if (type->gc_descriptor && (type->gc_descriptor->flags & GC_DESCRIPTOR_FINALIZER_KNOWN) != 0) {
+        *finalizable = type->gc_descriptor->finalizer != NULL;
         return IRON_TRUE;
     }
+    *finalizable = IRON_FALSE;
     if (!IRON_RESULT_OK(iron_gc_type_prepare(gc->exec_ctx && gc->exec_ctx->domain ? gc->exec_ctx->domain->allocator : gc->allocator, type))) {
         return IRON_FALSE;
     }
@@ -774,12 +925,14 @@ static iron_bool gc_prepare_allocation(iron_gc_t *gc, iron_runtime_type_t *type)
     if (descriptor) {
         descriptor->finalizer = gc_vtable_finalizer(gc, type);
         descriptor->flags |= GC_DESCRIPTOR_FINALIZER_KNOWN;
+        *finalizable = descriptor->finalizer != NULL;
+    } else {
+        *finalizable = gc_vtable_finalizer(gc, type) != NULL;
     }
     return IRON_TRUE;
 }
 
-/* The finalizer of a dead object of type, as allocation recorded it. */
-static iron_runtime_method_t *gc_type_finalizer(const iron_gc_t *gc, const iron_runtime_type_t *type)
+iron_runtime_method_t *iron_gc_type_finalizer(const iron_gc_t *gc, const iron_runtime_type_t *type)
 {
     if (type->gc_descriptor && (type->gc_descriptor->flags & GC_DESCRIPTOR_FINALIZER_KNOWN) != 0) {
         return type->gc_descriptor->finalizer;
@@ -833,18 +986,24 @@ static void gc_mark_object(iron_gc_t *gc, void *obj)
     }
 }
 
-/* Marks the objects the reference slots of descriptor reach in storage. */
-static void gc_mark_slots(iron_gc_t *gc, const iron_u8 *storage, const struct iron_gc_descriptor *descriptor)
+/* Marks the objects that the count reference slots at offsets in storage refer to. */
+static void gc_mark_offsets(iron_gc_t *gc, const iron_u8 *storage, const iron_u32 *offsets, iron_u32 count)
 {
     iron_u32 index;
 
-    for (index = 0; index < descriptor->reference_count; index++) {
+    for (index = 0; index < count; index++) {
         void *reference;
 
         /* A packed layout (ClassLayout.PackingSize below the pointer size) may leave a reference misaligned. */
-        memcpy(&reference, storage + descriptor->offsets[index], sizeof(reference));
+        memcpy(&reference, storage + offsets[index], sizeof(reference));
         gc_mark_object(gc, reference);
     }
+}
+
+/* Marks the objects the reference slots of descriptor reach in storage. */
+static void gc_mark_slots(iron_gc_t *gc, const iron_u8 *storage, const struct iron_gc_descriptor *descriptor)
+{
+    gc_mark_offsets(gc, storage, descriptor->offsets, descriptor->reference_count);
 }
 
 /* Marks what a value of type (or an instance of it) at storage refers to through its field metadata: the path for a
@@ -1017,7 +1176,18 @@ static void gc_sweep(iron_gc_t *gc)
  * IRON_FALSE) or one thread's block of its [ThreadStatic] fields (IRON_TRUE). */
 static void gc_mark_static_fields(iron_gc_t *gc, iron_runtime_type_t *type, iron_u8 *storage, iron_bool thread_static)
 {
+    const struct iron_gc_statics_descriptor *descriptor = type->gc_statics_descriptor;
     iron_u32 f;
+
+    if (descriptor) {
+        if (thread_static) {
+            gc_mark_offsets(gc, storage, descriptor->offsets + descriptor->shared_count, descriptor->thread_count);
+        } else {
+            gc_mark_offsets(gc, storage, descriptor->offsets, descriptor->shared_count);
+        }
+        gc_drain(gc);
+        return;
+    }
 
     for (f = 0; f < type->field_count; f++) {
         iron_runtime_field_t *field = type->fields[f];
@@ -1070,6 +1240,14 @@ static void gc_visit_ir_root(void *gc, void **ref_slot)
     iron_gc_mark((iron_gc_t *)gc, *ref_slot);
 }
 
+/* Whether thread has ended. A stopped thread's context holds no roots (managed_thread_entry released them) and its
+ * Thread object is reachable only through references to that object (iron_exec_find_managed_thread compares them), so
+ * the context does not keep it alive: gc_forget_dead_threads clears it once it dies (review/gc-memory.md H5). */
+static iron_bool gc_thread_stopped(iron_thread_context_t *thread)
+{
+    return iron_atomic_load_i32((const volatile iron_i32 *)&thread->state) == IRON_THREAD_STOPPED;
+}
+
 static void gc_mark_thread_roots(iron_gc_t *gc, iron_thread_context_t *thread)
 {
     iron_stack_frame_t *frame;
@@ -1079,7 +1257,9 @@ static void gc_mark_thread_roots(iron_gc_t *gc, iron_thread_context_t *thread)
         return;
     }
 
-    iron_gc_mark(gc, thread->managed_thread);
+    if (!gc_thread_stopped(thread)) {
+        iron_gc_mark(gc, thread->managed_thread);
+    }
     iron_gc_mark(gc, thread->start_delegate);
     iron_gc_mark(gc, thread->start_parameter);
     iron_gc_mark(gc, thread->exception_state.current_exception);
@@ -1151,49 +1331,18 @@ static void gc_mark_roots(iron_gc_t *gc)
         }
     }
     
-    /* Mark from GC handles */
-    {
-        iron_gc_handle_t *handle;
-        for (handle = gc->handles; handle; handle = handle->next) {
-            if (handle->type != IRON_GC_HANDLE_WEAK &&
-                handle->type != IRON_GC_HANDLE_WEAK_TRACK) {
-                iron_gc_mark(gc, handle->target);
-            }
-        }
-    }
+    iron_gc_handles_mark(gc);
+    iron_gc_finalization_mark_roots(gc);
     
-    /* Mark static fields */
     if (ctx->domain) {
         for (i = 0; i < ctx->domain->assembly_count; i++) {
-            iron_assembly_t *assembly = ctx->domain->assemblies[i];
-            iron_u32 t;
-
-            if (!assembly) {
-                continue;
-            }
-
-            iron_gc_mark(gc, assembly->managed_object);
-            if (!assembly->module) {
-                continue;
-            }
-            
-            for (t = 0; t < assembly->module->type_count; t++) {
-                gc_mark_type_statics(gc, assembly->module->types[t]);
+            if (ctx->domain->assemblies[i]) {
+                iron_gc_mark(gc, ctx->domain->assemblies[i]->managed_object);
             }
         }
-
-        /* Generic instantiations own their statics and are reachable only through the table of constructed types. */
-        for (i = 0; i < ctx->domain->constructed_types.capacity; i++) {
-            const void *value = iron_hashmap_slot_value(&ctx->domain->constructed_types, i);
-            iron_runtime_type_t *type;
-
-            if (!value) {
-                continue;
-            }
-            memcpy(&type, value, sizeof(type));
-            if (type && type->is_generic_instance) {
-                gc_mark_type_statics(gc, type);
-            }
+        /* The types whose static data may hold references register there when it is allocated (statics.c). */
+        for (i = 0; i < ctx->domain->static_root_type_count; i++) {
+            gc_mark_type_statics(gc, ctx->domain->static_root_types[i]);
         }
     }
     
@@ -1203,65 +1352,33 @@ static void gc_mark_roots(iron_gc_t *gc)
     }
 }
 
-static void gc_update_weak_refs(iron_gc_t *gc, iron_gc_handle_type_t handle_type)
+/* Clears the Thread object of each stopped thread the collection found dead, before the sweep frees it. A thread that
+ * stopped after marking began had its Thread object marked, so the test of the mark decides. thread_lock guards
+ * managed_thread for iron_exec_find_managed_thread, which runs without the execution lock. */
+static void gc_forget_dead_threads(iron_gc_t *gc)
 {
-    iron_gc_handle_t *handle;
-    
-    for (handle = gc->handles; handle; handle = handle->next) {
-        iron_gc_header_t *header;
+    iron_exec_context_t *ctx = gc->exec_ctx;
+    iron_u32 index;
 
-        if (handle->type != handle_type || !handle->target) {
-            continue;
-        }
+    if (!ctx->thread_lock) {
+        return;
+    }
+    iron_mutex_lock((iron_mutex_t *)ctx->thread_lock);
+    for (index = 0; index < ctx->thread_count; index++) {
+        iron_thread_context_t *thread = ctx->threads[index];
 
-        header = gc_find_object_header(gc, handle->target);
-        if (!header || header->mark != gc->collection_generation) {
-            handle->target = NULL;
+        if (thread && thread->managed_thread && gc_thread_stopped(thread) && iron_gc_object_is_unmarked(gc, thread->managed_thread)) {
+            thread->managed_thread = NULL;
         }
     }
+    iron_mutex_unlock((iron_mutex_t *)ctx->thread_lock);
 }
 
-static void gc_run_finalizers(iron_gc_t *gc)
+iron_bool iron_gc_object_is_unmarked(const iron_gc_t *gc, const void *object)
 {
-    iron_gc_header_t *header;
+    const iron_gc_header_t *header = gc_find_object_header(gc, object);
 
-    for (header = gc->all_objects; header;) {
-        iron_gc_header_t *next;
-        iron_runtime_method_t *finalizer;
-
-        next = header->next;
-        if (header->mark == gc->collection_generation || (header->flags & (IRON_GC_FINALIZED | IRON_GC_NO_FINALIZE)) != 0) {
-            header = next;
-            continue;
-        }
-
-        finalizer = header->type ? gc_type_finalizer(gc, header->type) : NULL;
-        if (finalizer) {
-            iron_stack_value_t argument;
-            iron_stack_value_t result_value;
-            iron_result_t result;
-            void *object;
-
-            object = IRON_GC_OBJECT(header);
-            iron_gc_mark(gc, object);
-            header->flags |= IRON_GC_FINALIZED;
-
-            memset(&argument, 0, sizeof(argument));
-            argument.type = IRON_VAL_OBJ;
-            argument.value.obj = object;
-
-            result = iron_exec_method(gc->exec_ctx, finalizer, &argument, 1, &result_value);
-            if (!IRON_RESULT_OK(result)) {
-                IRON_ERROR_GC("Finalizer %s.%s failed: %s",
-                              header->type && header->type->full_name ? header->type->full_name : "<unknown>",
-                              finalizer->name,
-                              result.message ? result.message : "unknown execution error");
-            }
-            gc->stats.finalized_count++;
-        }
-
-        header = next;
-    }
+    return header && header->mark != gc->collection_generation;
 }
 
 void iron_gc_collect(iron_gc_t *gc)
@@ -1278,6 +1395,7 @@ void iron_gc_collect(iron_gc_t *gc)
     IRON_DEBUG_GC("Heap: %lu bytes, Objects: %u", 
                   (unsigned long)heap_before, objects_before);
     
+    iron_gc_finalization_prepare(gc);
     gc->collection_in_progress = IRON_TRUE;
     gc->collection_generation++;
     
@@ -1287,19 +1405,16 @@ void iron_gc_collect(iron_gc_t *gc)
     
     /* Short weak references are cleared before finalization. */
     IRON_TRACE_GC("Updating short weak references...");
-    gc_update_weak_refs(gc, IRON_GC_HANDLE_WEAK);
+    iron_gc_handles_clear_unmarked(gc, IRON_GC_HANDLE_WEAK);
 
-    if (gc->config.enable_finalization) {
-        IRON_TRACE_GC("Running finalizers...");
-        gc_run_finalizers(gc);
-
-        /* Finalizers can resurrect objects or publish newly allocated objects. */
-        gc_mark_roots(gc);
-    }
+    /* Registered objects found dead move to the ready queue and keep what they reach alive for their finalizers, which
+     * the finalizer thread runs after the collection. */
+    iron_gc_finalization_scan(gc);
 
     /* Resurrection-tracking handles survive until the object is truly reclaimable. */
     IRON_TRACE_GC("Updating resurrection-tracking weak references...");
-    gc_update_weak_refs(gc, IRON_GC_HANDLE_WEAK_TRACK);
+    iron_gc_handles_clear_unmarked(gc, IRON_GC_HANDLE_WEAK_TRACK);
+    gc_forget_dead_threads(gc);
     
     /* Sweep phase */
     IRON_TRACE_GC("Sweep phase...");
@@ -1307,6 +1422,7 @@ void iron_gc_collect(iron_gc_t *gc)
     
     gc->stats.collection_count++;
     gc->collection_in_progress = IRON_FALSE;
+    iron_gc_finalization_after_collection(gc);
     /* The next collection waits until the heap has doubled past what survived (stress mode, threshold 0, keeps
      * collecting before every allocation). */
     if (gc->config.threshold == 0) {
@@ -1346,55 +1462,6 @@ void iron_gc_get_stats(iron_gc_t *gc, iron_gc_stats_t *stats)
 }
 
 /* ============================================================================
- * GC Handles
- * ============================================================================ */
-
-iron_gc_handle_t *iron_gc_handle_alloc(iron_gc_t *gc, void *target,
-                                       iron_gc_handle_type_t type)
-{
-    iron_gc_handle_t *handle;
-    
-    if (!gc) return NULL;
-    
-    handle = (iron_gc_handle_t *)iron_alloc(gc->allocator, sizeof(iron_gc_handle_t));
-    if (!handle) return NULL;
-    
-    handle->target = target;
-    handle->type = type;
-    handle->next = gc->handles;
-    gc->handles = handle;
-    
-    return handle;
-}
-
-void iron_gc_handle_free(iron_gc_t *gc, iron_gc_handle_t *handle)
-{
-    iron_gc_handle_t **prev;
-    
-    if (!gc || !handle) return;
-    
-    prev = &gc->handles;
-    while (*prev) {
-        if (*prev == handle) {
-            *prev = handle->next;
-            iron_free(gc->allocator, handle, sizeof(iron_gc_handle_t));
-            return;
-        }
-        prev = &(*prev)->next;
-    }
-}
-
-void *iron_gc_handle_get_target(iron_gc_handle_t *handle)
-{
-    return handle ? handle->target : NULL;
-}
-
-void iron_gc_handle_set_target(iron_gc_handle_t *handle, void *target)
-{
-    if (handle) handle->target = target;
-}
-
-/* ============================================================================
  * Object Operations
  * ============================================================================ */
 
@@ -1414,44 +1481,48 @@ iron_size iron_gc_get_size(void *obj)
     return header->size;
 }
 
-void iron_gc_pin(void *obj)
-{
-    iron_gc_header_t *header;
-    if (!obj) return;
-    header = ((iron_gc_header_t *)obj) - 1;
-    header->flags |= IRON_GC_PINNED;
-}
-
-void iron_gc_unpin(void *obj)
-{
-    iron_gc_header_t *header;
-    if (!obj) return;
-    header = ((iron_gc_header_t *)obj) - 1;
-    header->flags &= ~IRON_GC_PINNED;
-}
-
-iron_bool iron_gc_is_pinned(void *obj)
-{
-    iron_gc_header_t *header;
-    if (!obj) return IRON_FALSE;
-    header = ((iron_gc_header_t *)obj) - 1;
-    return (header->flags & IRON_GC_PINNED) != 0;
-}
-
+/* GC.SuppressFinalize and GC.ReRegisterForFinalize follow CoreCLR: suppression is one header flag, which the
+ * collector and the finalizer thread consume (iron_gc_take_finalize_suppressed) when they meet a registration of the
+ * object; re-registering a suppressed object clears the flag, re-registering any other object adds a registration
+ * (examples/FinalizerRegistrationTest.cs). */
 void iron_gc_suppress_finalize(void *obj)
 {
-    iron_gc_header_t *header;
-    if (!obj) return;
-    header = ((iron_gc_header_t *)obj) - 1;
-    header->flags |= IRON_GC_NO_FINALIZE;
+    if (obj) {
+        IRON_GC_HEADER(obj)->flags |= IRON_GC_NO_FINALIZE;
+    }
 }
 
-void iron_gc_reregister_finalize(void *obj)
+iron_bool iron_gc_reregister_finalize(iron_gc_t *gc, void *obj)
 {
     iron_gc_header_t *header;
-    if (!obj) return;
-    header = ((iron_gc_header_t *)obj) - 1;
-    header->flags &= ~(IRON_GC_NO_FINALIZE | IRON_GC_FINALIZED);
+
+    if (!gc || !obj) {
+        return IRON_TRUE;
+    }
+    header = IRON_GC_HEADER(obj);
+    if ((header->flags & IRON_GC_NO_FINALIZE) != 0) {
+        header->flags &= ~(iron_u32)IRON_GC_NO_FINALIZE;
+        return IRON_TRUE;
+    }
+    if (!gc->finalization || !header->type || !iron_gc_type_finalizer(gc, header->type)) {
+        return IRON_TRUE;
+    }
+    if (!iron_gc_finalization_reserve(gc)) {
+        return IRON_FALSE;
+    }
+    iron_gc_finalization_register(gc, obj);
+    return IRON_TRUE;
+}
+
+iron_bool iron_gc_take_finalize_suppressed(void *object)
+{
+    iron_gc_header_t *header = IRON_GC_HEADER(object);
+
+    if ((header->flags & IRON_GC_NO_FINALIZE) == 0) {
+        return IRON_FALSE;
+    }
+    header->flags &= ~(iron_u32)IRON_GC_NO_FINALIZE;
+    return IRON_TRUE;
 }
 
 /* ============================================================================

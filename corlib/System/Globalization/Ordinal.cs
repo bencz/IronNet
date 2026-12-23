@@ -2,7 +2,8 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 // Origin: https://github.com/dotnet/runtime, tag v10.0.0,
 // src/libraries/System.Private.CoreLib/src/System/Globalization/InvariantModeCasing.cs and Ordinal.cs (adapted for
-// IronNet: the ignore-case operations of globalization-invariant mode, over strings and indices).
+// IronNet: the ignore-case operations of globalization-invariant mode, over strings and indices; runs of ASCII go
+// through native SpanHelpers loops).
 
 namespace System.Globalization
 {
@@ -25,12 +26,23 @@ namespace System.Globalization
             return c;
         }
 
+        // The count of leading code units of strA[indexA..] and strB[indexB..], at most length, that are ASCII and equal
+        // ignoring case (the native fast path; the Unicode loops below continue after it).
+        private static unsafe int EqualsIgnoreCaseAsciiPrefix(string strA, int indexA, string strB, int indexB, int length)
+        {
+            fixed (char* a = strA)
+            fixed (char* b = strB)
+            {
+                return SpanHelpers.EqualsIgnoreCaseAsciiPrefix(a + indexA, b + indexB, length);
+            }
+        }
+
         internal static int CompareIgnoreCase(string strA, int indexA, int lengthA, string strB, int indexB, int lengthB)
         {
             int length = Math.Min(lengthA, lengthB);
             int endA = indexA + lengthA;
             int endB = indexB + lengthB;
-            int index = 0;
+            int index = EqualsIgnoreCaseAsciiPrefix(strA, indexA, strB, indexB, length);
 
             while (index < length)
             {
@@ -62,8 +74,8 @@ namespace System.Globalization
         // pairs as whole code points).
         private static bool MatchesIgnoreCase(string source, int position, string value)
         {
-            int valueIndex = 0;
-            int sourceIndex = position;
+            int valueIndex = EqualsIgnoreCaseAsciiPrefix(value, 0, source, position, value.Length);
+            int sourceIndex = position + valueIndex;
             while (valueIndex < value.Length)
             {
                 char v = value[valueIndex];
@@ -138,15 +150,24 @@ namespace System.Globalization
         {
             int length = s.Length;
             int first = 0;
-            while (first < length)
+            fixed (char* source = s)
             {
-                uint codePoint = GetScalar(s, first, length, out int codePointLength);
-                uint mapped = toUpper ? CharUnicodeInfo.ToUpper(codePoint) : CharUnicodeInfo.ToLower(codePoint);
-                if (mapped != codePoint)
+                while (true)
                 {
-                    break;
+                    first += SpanHelpers.IndexOfAsciiCaseChange(source + first, length - first, toUpper);
+                    if (first == length)
+                    {
+                        break;
+                    }
+
+                    uint codePoint = GetScalar(s, first, length, out int codePointLength);
+                    uint mapped = toUpper ? CharUnicodeInfo.ToUpper(codePoint) : CharUnicodeInfo.ToLower(codePoint);
+                    if (mapped != codePoint)
+                    {
+                        break;
+                    }
+                    first += codePointLength;
                 }
-                first += codePointLength;
             }
 
             if (first == length)
@@ -162,6 +183,12 @@ namespace System.Globalization
                 int index = first;
                 while (index < length)
                 {
+                    index += SpanHelpers.ChangeCaseAscii(source + index, destination + index, length - index, toUpper);
+                    if (index == length)
+                    {
+                        break;
+                    }
+
                     uint codePoint = GetScalar(s, index, length, out int codePointLength);
                     uint mapped = toUpper ? CharUnicodeInfo.ToUpper(codePoint) : CharUnicodeInfo.ToLower(codePoint);
                     if (codePointLength == 2)

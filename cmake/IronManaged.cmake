@@ -188,6 +188,11 @@ if(TARGET ironnet)
                                                ${iron_forwarding_facade})
         set_tests_properties(iron.type-system PROPERTIES TIMEOUT 120 LABELS native)
     endif()
+    if(TARGET iron_context_tests)
+        # FinalizerTest starts the finalizer thread; two contexts in turn must each stop and join theirs.
+        add_test(NAME iron.contexts COMMAND iron_context_tests "${IRON_CORLIB}" "${IRON_MANAGED_DIR}/FinalizerTest.exe")
+        set_tests_properties(iron.contexts PROPERTIES TIMEOUT 120 LABELS native)
+    endif()
 
     foreach(name IN LISTS iron_fatal_example_names)
         add_test(NAME managed.fatal.${name}

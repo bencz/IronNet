@@ -166,6 +166,12 @@ struct iron_domain {
     iron_runtime_type_t **thread_static_types;
     iron_u32 thread_static_type_count;
     iron_u32 thread_static_type_capacity;
+
+    /* The types whose static data may hold references (iron_gc_statics_have_references), added when it is allocated:
+     * the collector scans these statics and no others (statics.c, gc.c). Grown under the execution lock. */
+    iron_runtime_type_t **static_root_types;
+    iron_u32 static_root_type_count;
+    iron_u32 static_root_type_capacity;
 };
 
 /* Domain API */
@@ -454,6 +460,8 @@ struct iron_runtime_type {
     
     /* The reference slots and finalizer of instances, built by the collector on first use (gc.c) */
     struct iron_gc_descriptor *gc_descriptor;
+    /* The reference slots of the statics, built by the collector when they are laid out (gc.c, statics.c) */
+    struct iron_gc_statics_descriptor *gc_statics_descriptor;
 
     /* Static fields storage, laid out on the first static access (statics.c) */
     void *static_data;

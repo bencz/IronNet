@@ -123,6 +123,7 @@ namespace System
         internal const string Arg_VersionString = "Version string portion was too short or too long.";
         internal const string Arg_WrongType = "The value \"{0}\" is not of type \"{1}\" and cannot be used in this generic collection.";
         internal const string Arg_WrongType_Collections = "The value '{0}' is not of type '{1}' and cannot be used in this generic collection.";
+        internal const string ArgumentException_NotIsomorphic = "Object contains references.";
         internal const string ArgumentException_OtherNotArrayOfCorrectLength = "The object is not an array with the same number of elements as the array to compare it to.";
         internal const string ArgumentException_TupleIncorrectType = "Argument must be of type {0}.";
         internal const string ArgumentException_TupleLastArgumentNotATuple = "The last element of an eight element tuple must be a Tuple.";
@@ -284,6 +285,7 @@ namespace System
         internal const string InvalidOperation_EnumNotStarted = "Enumeration has not started. Call MoveNext.";
         internal const string InvalidOperation_EnumOpCantHappen = "Enumeration has either not started or has already finished.";
         internal const string InvalidOperation_HandleIsNotInitialized = "Handle is not initialized.";
+        internal const string InvalidOperation_HandleIsNotPinned = "Handle is not pinned.";
         internal const string InvalidOperation_HashInsertFailed = "Hashtable insert failed. Load factor too high. The most common cause is multiple threads writing to the Hashtable simultaneously.";
         internal const string InvalidOperation_IComparerFailed = "Failed to compare two elements in the array.";
         internal const string InvalidOperation_InvalidHandle = "The handle is invalid.";
@@ -324,6 +326,7 @@ namespace System
         internal const string ObjectDisposed_Generic = "Cannot access a disposed object.";
         internal const string ObjectDisposed_ObjectName_Name = "Object name: '{0}'.";
         internal const string ObjectDisposed_ReaderClosed = "Cannot read from a closed TextReader.";
+        internal const string ObjectDisposed_StreamClosed = "Cannot access a closed Stream.";
         internal const string ObjectDisposed_WriterClosed = "Cannot write to a closed TextWriter.";
         internal const string ObservableCollectionReentrancyNotAllowed = "Cannot change ObservableCollection during a CollectionChanged event.";
         internal const string OperationCanceled = "The operation was canceled.";
@@ -355,6 +358,7 @@ namespace System
         internal const string Security_InvalidAssemblyPublicKey = "Invalid assembly public key.";
         internal const string SortedSet_LowerValueGreaterThanUpperValue = "Must be less than or equal to upperValue.";
         internal const string TaskCanceledException_ctor_DefaultMessage = "A task was canceled.";
+        internal const string TaskSchedulerException_ctor_DefaultMessage = "An exception was thrown by a TaskScheduler.";
         internal const string Task_MultiTaskContinuation_EmptyTaskList = "The tasks argument contains no tasks.";
         internal const string Task_MultiTaskContinuation_NullTask = "The tasks argument included a null value.";
         internal const string Task_WaitMulti_NullTask = "The tasks array included at least one null element.";

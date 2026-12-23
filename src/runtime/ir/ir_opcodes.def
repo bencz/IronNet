@@ -315,7 +315,8 @@ IR_STORE(REF, void *, p, IR_STORE_REF)
  * NEWOBJ A, B (and NEWOBJ_INIT, guarded like CALL_INIT): allocates an object of the site's type, moves the constructor
  * arguments at slot A up one slot, stores the object at slot A and in the hidden slot B, and calls the constructor; the
  * emitter follows it with MOV A, B and LDNULL B (design 7.1).
- * LDNULL A; LDSTR A [string]: the interned literal, rooted by the intern table. LDLEN A, B: S(A) = length of the vector
+ * LDNULL A; LDSTR A [string]: the interned literal, rooted by the intern table; LDSTR_INIT A, token: the user string
+ * token of the method's assembly, interned at the first execution, which rewrites it into LDSTR (III.4.16). LDLEN A, B: S(A) = length of the vector
  * S(B) as a native int. NEWARR A, B [element type]: a vector of S(B).i4 elements. CASTCLASS A, B, C [type site] and
  * ISINST A, B, C: the tests of III.4.3 and III.4.6 of S(B), C holding IR_MAYBE_DESCRIPTOR. BOX A, B [type]: a box of
  * the number in S(B). UNBOX_ANY A, B, C [type]: the number in the box S(B), read as access kind C, after the type test
@@ -336,6 +337,7 @@ IR_SPECIAL(NEWOBJ, 2)
 IR_SPECIAL(NEWOBJ_INIT, 2)
 IR_SPECIAL(LDNULL, 1)
 IR_SPECIAL(LDSTR, 2)
+IR_SPECIAL(LDSTR_INIT, 2)
 IR_SPECIAL(LDLEN, 1)
 IR_SPECIAL(NEWARR, 2)
 IR_SPECIAL(CASTCLASS, 2)

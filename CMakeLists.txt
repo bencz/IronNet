@@ -73,6 +73,8 @@ set(IRON_SOURCES
     src/runtime/ir/ir_gcmap.c
     src/runtime/ir/ir_run.c
     src/gc/gc.c
+    src/gc/handles.c
+    src/gc/finalizer.c
     src/corlib/value.c
     src/corlib/string.c
     src/corlib/object.c
@@ -185,6 +187,15 @@ if(IRON_BUILD_TESTS)
     )
     target_link_libraries(iron_type_system_tests PRIVATE IronNet::iron)
     iron_enable_strict_warnings(iron_type_system_tests)
+
+    add_executable(iron_context_tests tests/test_contexts.c)
+    set_target_properties(iron_context_tests PROPERTIES
+        C_STANDARD 11
+        C_STANDARD_REQUIRED YES
+        C_EXTENSIONS NO
+    )
+    target_link_libraries(iron_context_tests PRIVATE IronNet::iron)
+    iron_enable_strict_warnings(iron_context_tests)
 
     add_executable(iron_ir_check_tests tests/test_ir_check.c)
     set_target_properties(iron_ir_check_tests PROPERTIES

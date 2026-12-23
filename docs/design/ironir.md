@@ -1,8 +1,9 @@
 # IronIR: the prepared internal representation
 
-Status: **migration steps 1 and 2 are implemented** (section 14): the front end (`src/runtime/ir/ir_check.c`), the
-translator (`ir_emit.c`) and the loop with its frame stack (`ir_run.c`) run the static methods over numbers that have
-no exception clauses; every other method runs on the old interpreter, which decodes raw IL on every instruction
+Status: **migration steps 1 and 2 and the object part of step 3 are implemented** (section 14): the front end
+(`src/runtime/ir/ir_check.c`), the translator (`ir_emit.c`), the loop with its frame stack (`ir_run.c`) and the root
+maps (`ir_gcmap.c`) run the static and instance methods over numbers and object references that have no exception
+clauses; every other method runs on the old interpreter, which decodes raw IL on every instruction
 (`src/runtime/exec.c`, `iron_exec_instructions`, and `src/runtime/exec_method.c`, `iron_exec_method`). The rest of the
 design is planned. The old interpreter's state and defects are in
 [review/perf-interpreter.md](../review/perf-interpreter.md) and
@@ -94,7 +95,7 @@ the conversions and the type-initializer triggers (`ir_arith.h` holds the conver
 | `(int)double.NaN`, `(int)1e20`, `(uint)-5.0`, `(ulong)-1e20` | 0, `Int32.MaxValue`, 0, 0 (saturating) | C conversions (undefined behavior in C; `Int32.MinValue` on x86) | saturating, section 6.5 |
 | Filter of an outer frame and `finally` of an inner frame | filter runs first (two passes, I.12.4.2.5) | inner `finally` first | two passes |
 | Static method call or `newobj` of a type with a type initializer, no `beforefieldinit` | initializer runs first (I.8.9.5) | only static field accesses trigger it | precise triggers, section 10 |
-| `object.ReferenceEquals` of two loads of the same literal | `True` | `True` (interned per method) | `True` (interned at translation) |
+| `object.ReferenceEquals` of two loads of the same literal | `True` | `True` (interned per method) | `True` (interned at the first execution of each `ldstr`) |
 
 An unhandled exception on .NET (measured with a filter, an inner and an outer `finally`): pass 1 runs the filter, the
 runtime prints `Unhandled exception.` and the stack trace on stderr, then pass 2 runs the inner and the outer
@@ -137,12 +138,12 @@ delegate operation (section 7).
    shapes per safepoint (section 4.4), the per-method object constant table.
 7. **Publish**: the `iron_ir_method_t` is complete before `method->ir` is set (section 11.6).
 
-Translation can allocate (interned literals), so it can trigger a collection, and today's collector runs finalizers,
-which can call the very method being translated. Each method therefore has a translation state (untranslated,
-translating by thread T, translated). A request for a method in the translating state from the same thread translates
-a private copy and runs it; when several translations of one method complete, the first one published wins and the
-others are kept on the method's list of retired copies (an activation may still run one) and freed with the domain.
-In Stage 4 a second thread waits for the first translation instead.
+Translation never allocates on the managed heap: the native caller that asks for a method (the host's entry point
+with its `string[]` argument, an internal call) may hold references the GC cannot see, so a literal is interned at the
+first execution of its `ldstr` (`LDSTR_INIT`, which then rewrites itself to `LDSTR`), not at translation. Each method
+has a translation state (untranslated, being translated, translated or unsupported, the markers of `method->ir`); a
+request for a method that is being translated runs it on the old interpreter. In Stage 4 a second thread waits for the
+first translation instead.
 
 A translation failure (invalid IL, an unresolvable token, a frame that exceeds the limits of section 5.1) throws at
 the call site that asked for the method, as .NET does: `InvalidProgramException` ("Common Language Runtime detected an
@@ -165,8 +166,9 @@ validation and abstract interpretation; its state, shared with the emitter, is i
 assignment, emission), `ir_run.c` (the loop, the frame stack, the entries from the old interpreter and the calls out
 of IronIR), `ir_arith.h` (the arithmetic, comparison and conversion rules as `static inline` functions, used by the
 handlers and by the emitter's constant folding), `ir_opcodes.def` (the instruction set) and `ir_internal.h` (slots,
-units, frame records, `iron_ir_method_t`). Planned as they are needed: `ir_eh.c` (the two-pass exception
-dispatcher), `ir_gcmap.c` (frame descriptors, stack shapes), `ir_calls.c` (inline caches, delegate stubs), and
+units, frame records, `iron_ir_method_t`), `ir_gcmap.c` (the root enumeration over frame descriptors and stack
+shapes). Planned as they are needed: `ir_eh.c` (the two-pass exception dispatcher), `ir_calls.c` (inline caches,
+delegate stubs), and
 `ir_intrinsics.c`; the frame stack and the internal-call marshaling move out of `ir_run.c` when they grow.
 `iron_ir_method_t` is opaque outside them: `runtime.h` only declares the pointer field of `iron_runtime_method_t`.
 
@@ -295,9 +297,9 @@ The roadmap requires precise roots from Stage 2 (Stage 3, item 3). Each method's
 
 A **safepoint** is every instruction that can allocate, call, throw, block or poll: calls of every kind, `newobj`,
 `newarr`, `box`, casts that throw, every instruction that can raise a runtime exception (the exception object is
-allocated), back-edge polls, class-init guards. `ldstr` is not one: its string is interned at translation. The handler
-of a safepoint instruction stores the current IR offset into the frame record before it reaches the runtime
-(`SAVE_PC()`, one store); the GC walks the frame records, looks up each frame's shape and marks precisely. Between
+allocated), back-edge polls, class-init guards, and the first execution of an `ldstr` (`LDSTR_INIT` interns). The
+handler of a safepoint instruction stores the current IR offset into the frame record before it reaches the runtime
+(`IR_SAVE_PC()`, which also records the thread's top slot); the GC walks the frame records, looks up each frame's shape and marks precisely. Between
 safepoints the GC cannot run: the execution lock (and later the safepoint protocol of Stage 4) guarantees it.
 
 Invariants the emitter keeps so shapes stay true:
@@ -321,10 +323,19 @@ object, a range test per chunk), then resolved to their containing object by the
 are not roots: III.1.5, Table III.8, says the value stops being tracked after `conv.i`/`conv.u` from `&`, and pinned
 locals keep their object alive because a pinned local is a managed-pointer slot in the frame descriptor.
 
-The interface to the GC is one function the GC calls per thread instead of its loops over `eval_stack`, frame
-arguments and frame locals (`gc.c`, `gc_mark_thread_roots`): `iron_ir_enumerate_roots(thread, visitor)`, where the
-visitor receives object references, managed pointers and value-type storage with its type. This needs a change in
-`src/gc` by its owner (section 13).
+The interface to the GC is one function the GC calls per thread beside its loops over the old interpreter's
+`eval_stack`, frame arguments and frame locals (`gc.c`, `gc_mark_thread_roots`): `iron_ir_enumerate_roots(thread,
+visit, context)` in `ir_gcmap.c`. **Implemented** for object references: it walks the frame records from the thread's
+top record through their callers and passes the address of every slot that the frame descriptor (`ref_homes`:
+arguments, locals and the hidden `newobj` slot of reference type) or the stack shape at the record's saved IR offset
+lists. A call saves the offset of the call instruction itself (the callee returns to `pc + IR_CALL_UNITS`); while
+the callee is a translated frame of the same activation, the caller's temporaries from the call's first argument slot
+up overlap the callee's arguments and are skipped there, so each slot is visited once and a temporary the callee has
+since overwritten is never read as the caller's. Shapes are recorded at every block start, before every safepoint
+and before every arithmetic instruction that can throw, sorted by IR offset (equal offsets merged), and looked up by
+binary search (`iron_ir_find_shape`). Planned: managed pointers and value-type storage with its type, for which the
+visitor gains two callbacks in `src/gc` (section 13); until then a method whose frame would hold them is not
+translated.
 
 Every store of a reference into managed memory goes through one macro, `IR_STORE_REF(owner, address, value)`: `stfld`,
 `stsfld`, `stelem.ref`, `stind.ref`, `stobj`, `cpobj` and value-type copies whose type holds references, the
@@ -666,6 +677,15 @@ the top of the frame stack.
 A sealed class, a sealed method, or a receiver whose static class from the abstract stack is exact (just allocated
 with `newobj`) makes the call direct at translation.
 
+Implemented so far (step 3): a `callvirt` of a virtual method whose class or method is not sealed or final is
+`CALLVIRT` with a monomorphic cache for class and interface methods alike: the call site holds the last receiver type
+and its implementation, a hit is one type compare, and a miss rebinds the site through `iron_exec_resolve_virtual` (the
+old interpreter's resolution, with its per-type `dispatch_cache`). The vtable-slot form, the polymorphic cell and the
+exact-receiver rule are planned. A sealed or final target, and a `callvirt` of a non-virtual method, are a direct
+`CALL` with a null check (`IR_CALL_NULL_CHECK`). A receiver whose static type can be `System.Type` may be a runtime
+type descriptor rather than a heap object (section 13); the site then carries `IR_MAYBE_DESCRIPTOR` and reads the
+receiver's type through `iron_managed_reference_get_type` instead of the object header.
+
 ### 7.3 Interface calls
 
 The inline cache of section 7.2, keyed by the receiver's type; the miss path asks the interface map
@@ -833,7 +853,7 @@ as a known failure.
 | `sizeof` | constant at translation |
 | `localloc` | allocates from the thread's `localloc` arena (section 8.1), zeroed; an `I4` or `I` size; when the memory cannot be allocated, III.3.47 specifies `StackOverflowException`, and IronIR does what .NET does for it, recorded by a test |
 | `cpblk`, `initblk` | `memmove`/`memset`; `volatile.` adds full fences before and after, as today |
-| `ldstr` | the interned string object, resolved at translation into the object constant table (III.4.16) |
+| `ldstr` | the interned string object (III.4.16), resolved at the first execution (`LDSTR_INIT`) and kept in the instruction; a literal the runtime does not intern is loaded at every execution |
 | `box` | value types allocate and copy; `Nullable<T>` boxes `null` or the `T` (I.8.2.4); a reference-type token returns the value unchanged without a check (III.4.1) |
 | `unbox` | type check (exact type, or enum and its underlying type per I.8.7, which fixes the enum unbox defect) and a controlled-mutability pointer to the box's data; `Nullable<T>` unboxes through a hidden temporary |
 | `unbox.any` | `unbox` + copy for value types, `castclass` for reference types (III.4.33) |
@@ -948,7 +968,9 @@ first call of an instance or virtual method of a value type, or the first constr
   **rewrites its own opcode** to the unguarded form (a 16-bit store of the opcode field). Every guarded opcode has
   the same length and operand layout as its unguarded form, so the rewrite changes nothing but the opcode.
   Initialization errors surface exactly as today.
-- Implemented so far: `CALL_INIT`, the guarded static call (step 2), and the precise triggers in the old
+- Implemented so far: `CALL_INIT`, the guarded static call (step 2); `NEWOBJ_INIT` and the guarded static field
+  forms `LDSFLD_INIT_*`/`STSFLD_INIT_*` (step 3), whose second unit holds the field until the type is initialized and
+  its static address afterwards; and the precise triggers in the old
   interpreter's `call_method` (static method, constructor, instance method of a value type, through
   `iron_type_init_required`); `examples/PreciseInitTest.cs` and `examples/IrCallTest.cs` check them against .NET.
 
@@ -1188,7 +1210,8 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
    **Implemented**, with these choices and limits:
    - Engines: `iron_exec_config_t::engine` (`IRON_EXEC_ENGINE_IR`, the default, or `IRON_EXEC_ENGINE_OLD`), set by
      the host's `--engine ir|old`. `iron_exec_method` asks `iron_ir_prepare` for the method's IR (translated at its
-     first call, under the execution lock) and runs it with `iron_ir_execute` when every argument is a plain number;
+     first call, under the execution lock) and runs it with `iron_ir_execute` when every argument is a plain number
+     (or, since step 3, an object reference);
      otherwise, and for every method the translator does not support, the old interpreter runs it. `method->ir` holds
      a marker for "being translated" (a re-entrant request runs the method on the old interpreter) and one for
      "unsupported", so a method is translated once; `domain->method_ir_release` frees the IR with the method.
@@ -1196,8 +1219,7 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
      `int64`, native int, unmanaged pointers, `float32`, `float64`, small integers and enums of them), without
      exception clauses, prefixes, `synchronized` or varargs. The checks that need only the signature
      (`iron_ir_unsupported_signature`) run before the front end, so most methods the step leaves out cost no
-     translation work. Their frames hold no references, so the GC has nothing to
-     find in them: `iron_ir_enumerate_roots`, which `gc.c` calls for every thread, visits nothing yet. Instructions:
+     translation work (step 3 adds object references and instance methods). Instructions:
      everything of the first subset except `break`, `ckfinite` and `jmp`; calls are `call` of static methods over
      numbers. Not translated yet as well: a join that changes a stack kind (section 6.2), a branch displacement beyond
      16 bits (section 5.1), `switch` on a native int.
@@ -1214,6 +1236,34 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
      library is installed (testing.md), so big-endian is not verified.
 3. **Fields, arrays, objects**: `ldfld`/`stfld`/statics with class-init guards, `newobj`, `newarr`, array access,
    `box`/`unbox`, casts, `ldstr`, value types inline, virtual and interface calls with inline caches, delegates.
+   **Implemented so far**, the object-reference part:
+   - Frames: arguments, locals and stack values may be object references (`IR_REP_REF`, a pointer in its slot), and
+     instance methods of reference types translate (`this` is argument 0). The GC finds them through the frame
+     descriptor and the stack shapes of section 4.4 (`ir_gcmap.c`); `iron_ir_arguments_supported` accepts a tagged
+     `IRON_VAL_OBJ` argument from the old interpreter.
+   - Instructions: `ldnull`; `ldfld`/`stfld` on reference-type owners (an offset of at most 65,535, the owner's layout
+     computed at translation) and `ldsfld`/`stsfld` (the address resolved at translation, or the guarded form of
+     section 10.1), one opcode per access kind (`I1`, `U1`, `I2`, `U2`, 4 and 8 bytes, native, reference);
+     `ldelem.*`/`stelem.*` (including `ldelem`/`stelem` with a type token) on vectors with an `int32` index, and
+     `ldlen`, through `src/gc/array_layout.h`, with the III.4.33 element-type check of `stelem.ref`; `newarr` with an
+     `int32` length; `ldstr` (section 3); `castclass`/`isinst` with a per-site pass/fail type cache; `box` of numbers
+     (of a reference type, nothing) and `unbox.any` to a number or reference type; `throw`; `newobj` of reference
+     types (the new object lives in a hidden local, a root of the frame descriptor, from allocation until the
+     constructor returns); `callvirt` (section 7.2); calls of instance methods. Faults raise the exception .NET
+     raises: null reference, index out of range, array type mismatch, invalid cast, out of memory, a negative array
+     length (`OverflowException`) and an array too long (`OutOfMemoryException`).
+   - Calls to the old interpreter marshal references as `IRON_VAL_OBJ`, and `iron_exec_frame_method(thread, depth)`
+     walks the old frames and the IronIR records together, so `Assembly.GetCallingAssembly` and
+     `GetExecutingAssembly` see translated frames.
+   - Not translated yet: managed pointers and value types in frames (`ldflda`, `ldelema`, `ldloca`, struct locals,
+     instance methods of value types), which need the visitor of section 4.4; thread statics, RVA and literal
+     fields; `ldtoken`, `ldftn`/`ldvirtftn` and delegates; `constrained.` and the other prefixes; `newobj` of arrays,
+     strings, value types and abstract types; a native-int array index or length; the checked forms of section 6.4.
+     An exception still leaves every frame of its activation (step 4).
+   - Tests: `examples/IrObjectTest.cs` (fields of every width, statics and type initializers, virtual and interface
+     calls, arrays and covariance, casts, boxing, literals, `System.Type` receivers, and the faults, caught by an old
+     frame), `examples/AssemblyCallerTest.cs` (calling and executing assembly across translated frames), the
+     `--gc-stress` run of every example, and the translation count of `iron.ir-check`.
 4. **Exceptions**: two-pass dispatch, filters, `leave` expansion, `rethrow`; methods with clauses move to IronIR; across
    engine boundaries pass 1 stops at an old frame (the transitional limitation, gone in step 6).
 5. **The rest**: prefixes, `calli`, `jmp`, `tail.`, `localloc`, `cpblk`/`initblk`, typed references, `arglist`,

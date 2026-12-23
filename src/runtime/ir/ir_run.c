@@ -17,6 +17,7 @@
 #include "ir_arith.h"
 #include "../exec_internal.h"
 #include "../loader.h"
+#include "../../gc/array_layout.h"
 #include "iron/debug.h"
 #include "iron/compiler.h"
 #include <string.h>
@@ -243,6 +244,12 @@ static int call_slow(iron_thread_context_t *thread, struct iron_ir_thread *state
         }
         site->native = IRON_TRUE;
     }
+    /* A virtual call's implementation may not have its signature loaded yet. */
+    result = iron_method_load_signature(method);
+    if (!IRON_RESULT_OK(result)) {
+        *failure = result;
+        return IR_CALL_THREW;
+    }
     if (stack->capacity - stack->size < site->arg_slots + 1u) {
         iron_fail_fast("Stack overflow.");
     }
@@ -332,7 +339,7 @@ static iron_size primitive_element_size(const iron_runtime_type_t *element)
  * (a reference access needs reference elements and a primitive one primitive elements of its size, so no IL can read
  * a reference as a number or write a number over one), or for a reference store (value not NULL) an object the
  * element type does not admit (ArrayTypeMismatchException). */
-static void *vector_element(iron_exec_context_t *ctx, void *array, int32_t index, iron_size size, iron_bool reference, void *value,
+static inline void *vector_element(iron_exec_context_t *ctx, void *array, int32_t index, iron_size size, iron_bool reference, void *value,
                             int *fault)
 {
     iron_runtime_type_t *type;
@@ -348,16 +355,17 @@ static void *vector_element(iron_exec_context_t *ctx, void *array, int32_t index
         *fault = IR_FAULT_INVALID_PROGRAM;
         return NULL;
     }
-    if ((uint32_t)index >= iron_array_get_length(array)) {
+    if ((uint32_t)index >= iron_array_length_inline(array)) {
         *fault = IR_FAULT_INDEX;
         return NULL;
     }
-    if (value && element != IRON_GC_HEADER(value)->type && !iron_type_is_well_known(element, IRON_WELL_KNOWN_OBJECT) &&
-        !iron_managed_reference_is_assignable(ctx->domain, value, element)) {
+    /* The value may be a runtime type descriptor, which has no object header: its type comes from
+     * iron_managed_reference_is_assignable. */
+    if (value && !iron_type_is_well_known(element, IRON_WELL_KNOWN_OBJECT) && !iron_managed_reference_is_assignable(ctx->domain, value, element)) {
         *fault = IR_FAULT_ARRAY_TYPE;
         return NULL;
     }
-    return (iron_u8 *)iron_array_get_data(array) + (iron_size)(uint32_t)index * size;
+    return (iron_u8 *)iron_vector_data_inline(array) + (iron_size)(uint32_t)index * size;
 }
 
 /* The address of the static field of a guarded access (LDSFLD_INIT_*, STSFLD_INIT_*) after running its type's
@@ -781,6 +789,22 @@ ir_dispatch:
             S(IR_A).p = pc[1].u.p;
             IR_NEXT(2);
         }
+        IR_CASE(LDSTR_INIT) {
+            void *literal;
+
+            IR_SAVE_PC();
+            literal = iron_exec_load_literal(thread, record->ir->method, (iron_token_t)(uint32_t)pc->u.ri.i);
+            if (!literal) {
+                IR_THROW(ctx->gc.allocation_failed ? IR_FAULT_OUT_OF_MEMORY : IR_FAULT_INVALID_PROGRAM);
+            }
+            /* Only an interned literal is kept alive by the intern table, and only it may be embedded in the code. */
+            if (iron_exec_find_interned_string(ctx, literal) == literal) {
+                pc[1].u.p = literal;
+                pc->u.r.op = IR_OP_LDSTR;
+            }
+            S(pc->u.ri.a).p = literal;
+            IR_NEXT(2);
+        }
         IR_CASE(BR) {
             IR_JUMP(ir_s16(IR_C));
         }
@@ -797,7 +821,7 @@ ir_dispatch:
             if (!S(IR_B).p) {
                 IR_THROW(IR_FAULT_NULL);
             }
-            set_native(&fp[IR_A], (iron_i64)iron_array_get_length(S(IR_B).p));
+            set_native(&fp[IR_A], (iron_i64)iron_array_length_inline(S(IR_B).p));
             IR_NEXT(1);
         }
         IR_CASE(NEWARR) {
@@ -1105,12 +1129,48 @@ iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_meth
     memset(&value, 0, sizeof(value));
     entry->ret = &value;
     entry->flags = IR_FRAME_ENTRY;
+    entry->old_frame = thread->current_frame;
     status = run(thread, state, entry);
     state->top = below;
     if (IRON_RESULT_OK(status) && result && ir->return_rep != IR_REP_VOID) {
         slot_to_tagged(&value, ir->method->return_type, ir->return_rep, result);
     }
     return status;
+}
+
+iron_runtime_method_t *iron_exec_frame_method(iron_thread_context_t *thread, iron_u32 depth)
+{
+    const iron_ir_frame_t *record = thread->ir ? thread->ir->top : NULL;
+    iron_stack_frame_t *old = thread->current_frame;
+
+    for (;;) {
+        const iron_ir_frame_t *entry = record;
+
+        /* Old frames newer than the innermost IronIR activation were called from it; they end at the frame that was
+         * innermost when the activation started. */
+        while (entry && (entry->flags & IR_FRAME_ENTRY) == 0) {
+            entry = entry->caller;
+        }
+        for (; old && (!entry || old != entry->old_frame); old = old->prev) {
+            if (depth-- == 0) {
+                return old->method;
+            }
+        }
+        if (!record) {
+            return NULL;
+        }
+        for (;;) {
+            const iron_ir_frame_t *current = record;
+
+            if (depth-- == 0) {
+                return current->ir->method;
+            }
+            record = current->caller;
+            if ((current->flags & IR_FRAME_ENTRY) != 0) {
+                break;
+            }
+        }
+    }
 }
 
 struct iron_ir_method *iron_ir_prepare(iron_thread_context_t *thread, iron_runtime_method_t *method)

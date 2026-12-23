@@ -2,12 +2,12 @@
 
 Declared public/protected types and member signatures, including property/event accessors. Presence is not behavioral or binary conformance.
 
-Types present: 401/2417. Member signatures present: 5185/32559.
+Types present: 406/2417. Member signatures present: 5264/32559.
 
 | Namespace | Types present | Types required | Signatures present | Signatures required |
 | --- | ---: | ---: | ---: | ---: |
 | Microsoft.Win32.SafeHandles | 0 | 11 | 0 | 23 |
-| System | 169 | 256 | 2339 | 3770 |
+| System | 171 | 256 | 2354 | 3770 |
 | System.CodeDom.Compiler | 0 | 2 | 0 | 50 |
 | System.Collections | 25 | 25 | 361 | 365 |
 | System.Collections.Concurrent | 0 | 10 | 0 | 145 |
@@ -29,7 +29,7 @@ Types present: 401/2417. Member signatures present: 5185/32559.
 | System.Drawing | 0 | 7 | 0 | 513 |
 | System.Dynamic | 0 | 20 | 0 | 180 |
 | System.Globalization | 10 | 41 | 315 | 1002 |
-| System.IO | 10 | 49 | 175 | 936 |
+| System.IO | 10 | 49 | 213 | 936 |
 | System.IO.Compression | 0 | 9 | 0 | 107 |
 | System.IO.IsolatedStorage | 0 | 6 | 0 | 128 |
 | System.IO.MemoryMappedFiles | 0 | 6 | 0 | 62 |
@@ -54,7 +54,7 @@ Types present: 401/2417. Member signatures present: 5185/32559.
 | System.Runtime.CompilerServices | 33 | 91 | 105 | 265 |
 | System.Runtime.ConstrainedExecution | 0 | 5 | 0 | 17 |
 | System.Runtime.ExceptionServices | 1 | 3 | 4 | 8 |
-| System.Runtime.InteropServices | 12 | 77 | 109 | 607 |
+| System.Runtime.InteropServices | 14 | 77 | 131 | 607 |
 | System.Runtime.InteropServices.ComTypes | 0 | 59 | 0 | 427 |
 | System.Runtime.Serialization | 0 | 50 | 0 | 434 |
 | System.Runtime.Serialization.Formatters | 0 | 3 | 0 | 10 |
@@ -72,7 +72,7 @@ Types present: 401/2417. Member signatures present: 5185/32559.
 | System.Text | 10 | 26 | 250 | 418 |
 | System.Text.RegularExpressions | 0 | 12 | 0 | 197 |
 | System.Threading | 26 | 67 | 185 | 688 |
-| System.Threading.Tasks | 7 | 18 | 114 | 419 |
+| System.Threading.Tasks | 8 | 18 | 118 | 419 |
 | System.Timers | 0 | 4 | 0 | 35 |
 | System.Transactions | 0 | 34 | 0 | 180 |
 | System.Web | 0 | 1 | 0 | 31 |
