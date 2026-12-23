@@ -38,7 +38,7 @@ namespace System.Threading
                 // Task.Delay or CancelAfter); the next timer tries again.
                 Thread thread = new Thread(TimerThreadLoop);
                 thread.IsBackground = true;
-                thread.Start();
+                thread.UnsafeStart();
                 s_threadStarted = true;
             }
             else if (s_heap[0] == timer)
@@ -180,10 +180,17 @@ namespace System.Threading
     // One timer of TimerQueue: Timer's state, and the timers of Task.Delay, CancelAfter and the thread pool.
     internal sealed class TimerQueueTimer : IThreadPoolWorkItem
     {
+        private static readonly ContextCallback s_run = state =>
+        {
+            TimerQueueTimer timer = (TimerQueueTimer)state;
+            timer._callback(timer._state);
+        };
+
         private readonly TimerCallback _callback;
         private readonly object _state;
-        private readonly bool _flowCultures;
-        private readonly FlowedCultures _cultures;
+
+        // The ExecutionContext of a Timer, captured when it was created; null when it does not flow or is the default.
+        private readonly ExecutionContext _context;
         internal readonly bool _fireOnTimerThread;
 
         // Guarded by TimerQueue.s_lock.
@@ -194,15 +201,19 @@ namespace System.Threading
         private int _callbacksRunning;
         private WaitHandle _notifyWhenNoCallbacksRunning;
 
-        internal TimerQueueTimer(TimerCallback callback, object state, bool fireOnTimerThread = false, bool flowCultures = false)
+        // A timer that flows its context fires on the thread pool, never on the timer thread.
+        internal TimerQueueTimer(TimerCallback callback, object state, bool fireOnTimerThread = false, bool flowExecutionContext = false)
         {
             _callback = callback;
             _state = state;
             _fireOnTimerThread = fireOnTimerThread;
-            _flowCultures = flowCultures;
-            if (flowCultures)
+            if (flowExecutionContext && !fireOnTimerThread)
             {
-                _cultures = FlowedCultures.Capture();
+                ExecutionContext context = ExecutionContext.Capture();
+                if (context != null && !context.IsDefault)
+                {
+                    _context = context;
+                }
             }
         }
 
@@ -280,21 +291,13 @@ namespace System.Threading
 
             try
             {
-                if (_flowCultures)
+                if (_context == null)
                 {
-                    FlowedCultures previous = _cultures.Apply();
-                    try
-                    {
-                        _callback(_state);
-                    }
-                    finally
-                    {
-                        previous.Apply();
-                    }
+                    _callback(_state);
                 }
                 else
                 {
-                    _callback(_state);
+                    ExecutionContext.RunForThreadPoolUnsafe(_context, s_run, this);
                 }
             }
             finally

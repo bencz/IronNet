@@ -9,9 +9,7 @@
 
 iron_endian_t iron_detect_endian(void)
 {
-    const iron_u32 test = 0x01020304;
-    const iron_u8 *bytes = (const iron_u8 *)&test;
-    return (bytes[0] == 0x04) ? IRON_ENDIAN_LITTLE : IRON_ENDIAN_BIG;
+    return iron_host_endian();
 }
 
 iron_bool iron_calendar_to_ticks(const iron_calendar_time_t *calendar, iron_i32 nanosecond, iron_i64 *ticks)

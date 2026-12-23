@@ -68,15 +68,6 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
 - Fix: have exactly one stack representation for native int (I64 on 64-bit, I32 on 32-bit); keep a separate tag only for
   values the GC must treat as interior pointers.
 
-### [high] `constrained. callvirt` of a non-virtual method on a value type does not box
-- Category: correctness. Status: CONFIRMED.
-- `exec.c`, the `callvirt` case: boxing only happens when `requires_virtual_dispatch` is true.
-- Scenario: `static Type GenType<T>(T t) => t.GetType();` with `T = int`. Roslyn emits `ldarga; constrained. !!T;
-  callvirt Object::GetType`. IronNet passes the byref as `this` to the icall and throws `InvalidCastException: Object
-  reference is not managed by this execution domain`. .NET returns `System.Int32`.
-- Fix: follow ECMA-335 III.2.1 literally: value type that implements the method -> pass the pointer; otherwise box,
-  regardless of the virtual flag.
-
 ### [high] Storing a reference performs a runtime type check, which rejects valid stores
 - Category: correctness. Status: CONFIRMED.
 - `store_storage_value` (`exec.c`), reached from `stfld`, `stsfld`, `stelem` and `stelem.ref`.
@@ -295,7 +286,7 @@ poll; blocking icalls mark themselves as in a GC-safe region. `volatile.` then n
 1. Type initialization: triggers on `call`/`newobj`.
 2. Vtables and interface maps; delete name-based dispatch. Make `ldelema` raise `ArrayTypeMismatchException`; drop the
    type check from field stores.
-3. Single native-int representation; `constrained.` boxing rule; enum/underlying array cast equivalence; 64-bit
+3. Single native-int representation; enum/underlying array cast equivalence; 64-bit
    index/length checks; `ldtoken` MemberRef; function-pointer identity.
 4. Pre-decode pass with validation and token resolution (4.1), then the new frame layout with inline value types (4.2).
 5. Non-recursive calls, `tail.`, stack-overflow detection (4.3), then two-pass exception handling (4.4).

@@ -42,7 +42,17 @@ typedef enum iron_endian {
     IRON_ENDIAN_BIG    = 1
 } iron_endian_t;
 
-/* The byte order of the host, measured at run time. */
+/* The host's byte order. The optimizer folds it to a constant, so hot paths may call it; iron_detect_endian exports
+ * the same rule. */
+static inline iron_endian_t iron_host_endian(void)
+{
+    const iron_u32 test = 0x01020304;
+    iron_u8 first;
+
+    memcpy(&first, &test, sizeof(first));
+    return first == 0x04 ? IRON_ENDIAN_LITTLE : IRON_ENDIAN_BIG;
+}
+
 IRON_API iron_endian_t iron_detect_endian(void);
 
 /* Little-endian access to unaligned memory, the only way data read from an assembly is decoded. They assemble the
@@ -157,6 +167,18 @@ IRON_API iron_bool iron_platform_random_bytes(void *buffer, iron_size count);
 IRON_API void *iron_platform_alloc_hglobal(iron_size size);
 IRON_API void iron_platform_free_hglobal(void *memory);
 IRON_API iron_i32 iron_platform_get_last_error(void);
+
+/* Virtual memory for the collector's heap (design/gc.md section 4.1). iron_platform_reserve reserves size bytes of
+ * address space, a multiple of the page size, starting at a multiple of alignment (a power of two), with no memory
+ * behind it; NULL when the arguments are invalid or the space is not available. iron_platform_commit makes a
+ * page-aligned range of a reservation that is not committed readable and writable, and that range then reads as zero,
+ * also after a decommit. iron_platform_decommit gives a committed range's memory back to the system; on IRON_FALSE the
+ * range is in an unknown state and may only be released with its reservation. iron_platform_release frees a whole
+ * reservation: memory is what iron_platform_reserve returned and size what it was given. */
+IRON_API void *iron_platform_reserve(iron_size size, iron_size alignment);
+IRON_API iron_bool iron_platform_commit(void *memory, iron_size size);
+IRON_API iron_bool iron_platform_decommit(void *memory, iron_size size);
+IRON_API void iron_platform_release(void *memory, iron_size size);
 
 /* Writes the current working directory as NUL-terminated UTF-8 and returns its length. A result >= size means the
  * buffer is too small (retry with at least result + 1 bytes); 0 means the directory cannot be read. */

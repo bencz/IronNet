@@ -278,17 +278,16 @@ iron_result_t icall_Thread_StartInternal(iron_exec_context_t *ctx, iron_stack_va
     iron_thread_context_t *thread;
     void *managed_thread;
     void *start_delegate;
-    void *parameter;
     iron_result_t create_result;
+    iron_result_t stack_result;
     iron_result_t start_result;
 
-    if (!ctx || !args || arg_count < 5) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.StartInternal requires a thread, delegate, parameter, parameter flag and background flag");
+    if (!ctx || !args || arg_count < 4 || args[3].value.i32 < 0) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.StartInternal requires a thread, a delegate, a background flag and a stack size of 0 or more");
     }
 
     managed_thread = iron_corlib_object_argument(&args[0]);
     start_delegate = iron_corlib_object_argument(&args[1]);
-    parameter = iron_corlib_object_argument(&args[2]);
     if (!managed_thread || !start_delegate) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread.StartInternal received an invalid managed thread or delegate");
     }
@@ -296,7 +295,7 @@ iron_result_t icall_Thread_StartInternal(iron_exec_context_t *ctx, iron_stack_va
         return IRON_ERROR(IRON_ERR_INVALID_STATE, "The managed thread has already been started");
     }
 
-    create_result = iron_thread_create_delegate(&thread, ctx, managed_thread, start_delegate, parameter, args[3].value.i32 != 0);
+    create_result = iron_thread_create_delegate(&thread, ctx, managed_thread, start_delegate, NULL, IRON_FALSE);
     if (!IRON_RESULT_OK(create_result)) {
         return create_result;
     }
@@ -307,7 +306,13 @@ iron_result_t icall_Thread_StartInternal(iron_exec_context_t *ctx, iron_stack_va
     }
 
     /* Thread.IsBackground set before Start: the process does not wait for this thread at exit. */
-    iron_atomic_store_i32(&thread->background, args[4].value.i32 != 0 ? 1 : 0);
+    iron_atomic_store_i32(&thread->background, args[2].value.i32 != 0 ? 1 : 0);
+
+    stack_result = iron_thread_set_max_stack_size(thread, (iron_size)args[3].value.i32);
+    if (!IRON_RESULT_OK(stack_result)) {
+        iron_thread_destroy(thread);
+        return stack_result;
+    }
 
     start_result = iron_thread_ctx_start(thread);
     if (!IRON_RESULT_OK(start_result)) {

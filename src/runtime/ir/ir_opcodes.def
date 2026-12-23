@@ -320,13 +320,22 @@ IR_STORE(REF, void *, p, IR_STORE_REF)
  * B: S(A) = length of the vector S(B) as a native int. NEWARR A, B [element type]: a vector of S(B).i4 elements. CASTCLASS A, B, C [type site] and
  * ISINST A, B, C: the tests of III.4.3 and III.4.6 of S(B), C holding IR_MAYBE_DESCRIPTOR. BOX A, B [type]: a box of
  * the number in S(B). UNBOX_ANY A, B, C [type]: the number in the box S(B), read as access kind C, after the type test
- * of III.4.33. THROW A: throws S(A) (III.4.34).
+ * of III.4.33. THROW A: throws S(A) (III.4.31).
  * Managed pointers: LDA A, B: S(A) = the address of slot B (ldloca, ldarga). LDFLDA A, B, C: S(A) = S(B) + C after a
  * null check of S(B), an object or a pointer (III.4.11). LDSFLDA A [address], and LDSFLDA_INIT A [field] guarded like
- * the static loads (III.4.29). LDELEMA A, B, C [type site]: the address of element S(C).i4 of the vector S(B) after
- * the checks of III.4.10, the element type compared with the type in the second unit when it is not null (a reference
+ * the static loads (III.4.15). LDELEMA A, B, C [type site]: the address of element S(C).i4 of the vector S(B) after
+ * the checks of III.4.9, the element type compared with the type in the second unit when it is not null (a reference
  * type; .NET checks no value type). STELEM_REF_HEAP A, B, C: STELEM_REF of a value whose static type admits no runtime
- * type descriptor, so its object header can be read for the exact-type check before the assignability walk. */
+ * type descriptor, so its object header can be read for the exact-type check before the assignability walk.
+ * Value types (design 4.1), which take consecutive slots: COPY A, B, C copies C slots from slot B to slot A (the
+ * ranges may overlap); ZERO A, C zeroes C slots from slot A. LDOBJ_VT A, B, C copies C bytes from the address S(B) to
+ * slot A, STOBJ_VT A, B, C C bytes from slot B to the address S(A), INITOBJ A, C zeroes C bytes at the address S(A)
+ * (III.4.13, III.4.29, III.4.5); each throws NullReferenceException for a null address. RET_VT A, C returns the C
+ * bytes from slot A. BOX_VT A, B, C [type]: a box of the C bytes from slot B; BOX_PTR A, B [type]: a box of the value
+ * at the address S(B), the receiver of a constrained. call (III.2.1), a Nullable<T> boxed as its T and one without a
+ * value throwing NullReferenceException, as a null address does. UNBOX_VT A, B, C [type]: the C bytes of
+ * the box S(B) after the type test of III.4.33; UNBOX A, B [type]: the address of the value in the box S(B) after the
+ * same test (III.4.32). */
 IR_SPECIAL(MOV, 1)
 IR_SPECIAL(LDC_I4, 1)
 IR_SPECIAL(LDC_I8, 2)
@@ -357,3 +366,13 @@ IR_SPECIAL(LDSFLDA, 2)
 IR_SPECIAL(LDSFLDA_INIT, 2)
 IR_SPECIAL(LDELEMA, 2)
 IR_SPECIAL(STELEM_REF_HEAP, 1)
+IR_SPECIAL(COPY, 1)
+IR_SPECIAL(ZERO, 1)
+IR_SPECIAL(LDOBJ_VT, 1)
+IR_SPECIAL(STOBJ_VT, 1)
+IR_SPECIAL(INITOBJ, 1)
+IR_SPECIAL(RET_VT, 1)
+IR_SPECIAL(BOX_VT, 2)
+IR_SPECIAL(BOX_PTR, 2)
+IR_SPECIAL(UNBOX_VT, 2)
+IR_SPECIAL(UNBOX, 2)

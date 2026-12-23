@@ -21,12 +21,12 @@ namespace System.Runtime.CompilerServices
 
         public void OnCompleted(Action continuation)
         {
-            _task.RegisterAwaitContinuation(continuation, true);
+            _task.RegisterAwaitContinuation(continuation, true, true);
         }
 
         public void UnsafeOnCompleted(Action continuation)
         {
-            OnCompleted(continuation);
+            _task.RegisterAwaitContinuation(continuation, true, false);
         }
     }
 
@@ -53,12 +53,17 @@ namespace System.Runtime.CompilerServices
                 throw new ArgumentNullException("continuation");
             }
 
-            _task.RegisterAwaitContinuation(continuation, true);
+            _task.RegisterAwaitContinuation(continuation, true, true);
         }
 
         public void UnsafeOnCompleted(Action continuation)
         {
-            OnCompleted(continuation);
+            if (continuation == null)
+            {
+                throw new ArgumentNullException("continuation");
+            }
+
+            _task.RegisterAwaitContinuation(continuation, true, false);
         }
     }
 }

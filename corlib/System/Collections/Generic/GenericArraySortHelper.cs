@@ -221,11 +221,29 @@ namespace System.Collections.Generic
                 }
                 else
                 {
-                    while (GreaterThan(pivot, keys[lo + ArraySortHelper<TKey, TValue>.PartitionIndex(++left, length)]))
+                    while (true)
                     {
+                        left++;
+                        if ((uint)left >= (uint)length)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+                        if (!GreaterThan(pivot, keys[lo + left]))
+                        {
+                            break;
+                        }
                     }
-                    while (LessThan(pivot, keys[lo + ArraySortHelper<TKey, TValue>.PartitionIndex(--right, length)]))
+                    while (true)
                     {
+                        right--;
+                        if ((uint)right >= (uint)length)
+                        {
+                            throw new IndexOutOfRangeException();
+                        }
+                        if (!LessThan(pivot, keys[lo + right]))
+                        {
+                            break;
+                        }
                     }
                 }
 

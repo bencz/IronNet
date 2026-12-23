@@ -1,12 +1,12 @@
 # IronIR: the prepared internal representation
 
-Status: **migration steps 1 and 2 and the object and managed-pointer parts of step 3 are implemented** (section 14): the
-front end (`src/runtime/ir/ir_check.c`), the translator (`ir_emit.c`), the loop with its frame stack (`ir_run.c`) and
-the root maps (`ir_gcmap.c`) run the static and instance methods over numbers, object references and managed pointers
-that have no exception clauses; every other method runs on the old interpreter, which decodes raw IL on every
-instruction (`src/runtime/exec.c`, `iron_exec_instructions`, and `src/runtime/exec_method.c`, `iron_exec_method`). The
-rest of the design is planned. The old interpreter's state and defects are in
-[review/perf-interpreter.md](../review/perf-interpreter.md) and
+Status: **migration steps 1 and 2 and the object, managed-pointer and value-type parts of step 3 are implemented**
+(section 14): the front end (`src/runtime/ir/ir_check.c`), the translator (`ir_emit.c`), the loop with its frame stack
+(`ir_run.c`) and the root maps (`ir_gcmap.c`) run the static and instance methods over numbers, object references,
+managed pointers and value types that have no exception clauses; every other method runs on the old interpreter,
+which decodes raw IL on every instruction (`src/runtime/exec.c`, `iron_exec_instructions`, and
+`src/runtime/exec_method.c`, `iron_exec_method`). The rest of the design is planned. The old interpreter's state and
+defects are in [review/perf-interpreter.md](../review/perf-interpreter.md) and
 [review/interpreter-semantics.md](../review/interpreter-semantics.md). This document is the design of Stage 2 of the
 [roadmap](../roadmap.md): what replaces that loop, why each choice was made, and the order in which it lands. When a
 part is implemented, the text describing it becomes the description of the code and loses the "planned" label.
@@ -274,10 +274,46 @@ the full slot, a rounding of an `R8` into an `R4` view); the copying form conver
 - The **managed stack limit** is a field of `iron_exec_config_t` (default 64 MB of slots and records per thread on
   64-bit targets, 16 MB on 32-bit), checked at every call: one pointer comparison of the callee's frame end against the
   chunk end, and a slow path that opens the next chunk or ends the process with "Stack overflow." as today and as .NET
-  does (`examples/fatal/StackOverflowTest.cs`). With a 1-argument method a frame is about 4 slots plus a 48-byte
-  record, so the default allows more than 500,000 frames (.NET reaches more than 200,000, interpreter-semantics.md).
+  does (`examples/fatal/StackOverflowTest.cs`). With a 1-argument method a frame is about 4 slots plus a 48-byte record,
+  so the default allows more than 500,000 frames (.NET reaches more than 200,000, interpreter-semantics.md). A thread
+  given a maximum stack size (`iron_thread_set_max_stack_size`, raised to `IRON_EXEC_MIN_THREAD_STACK`, 256 KiB) has its
+  frame stack bounded by that size too when it is below the context's limit (`stack_limit` in `ir_run.c`), in chunks of
+  at most an eighth of it, and its native thread is started with that size (`iron_thread_start`), rounded up by the
+  platform backend to its page size and minimum.
 - Native C stack: managed-to-managed calls do not recurse in C. Only **nested activations** (section 7.10) recurse,
-  and they keep the native stack check of `ensure_call_stack_space`.
+  and they keep the native stack check of `ensure_call_stack_space`: a call fails fast below the thread's
+  `native_stack_limit`, its stack's low bound plus a reserve (`IRON_NATIVE_STACK_RESERVE`, 256 KiB, or a quarter of
+  the stack left at the thread's first managed call when that is less). The old interpreter recurses in C on every
+  call, so the same check bounds its depth.
+- **Sufficient execution stack** (`iron_exec_sufficient_execution_stack`, the rule of
+  `RuntimeHelpers.TryEnsureSufficientExecutionStack`, whose internal call is in `src/corlib/runtime_helpers.c`): true
+  when `IRON_EXEC_SUFFICIENT_STACK` (CoreCLR's `MinExecutionStackSize`, 128 KiB on 64-bit hosts and 64 KiB on 32-bit
+  ones, from `Thread::SetStackLimits` in `src/coreclr/vm/threads.cpp`) is left both above `native_stack_limit` and in
+  the frame stack. CoreCLR asks the margin of the native stack above its lower bound, and its interpreter of the
+  interpreter's own stack; IronNet measures from the points where it fails fast, so the margin is what a caller can
+  still use. On the native side the margin also scales with `native_call_bytes`, the running average (weight 1/8, so
+  one unusually deep call such as a reflection invoke or a type initializer fades) of the native stack a call made by
+  an old-interpreter frame takes, measured by `ensure_call_stack_space` from the caller frame's `native_stack` and not
+  counting calls from IronIR code, whose activation's frames lie in between. Those frames differ by build (about 4 KiB
+  on a 64-bit Release build, about 26 KiB under AddressSanitizer), so the native margin is the largest of
+  `IRON_EXEC_SUFFICIENT_STACK`, `IRON_EXEC_GUARD_CALLS` (8) average calls, the nested calls that creating and throwing
+  `InsufficientExecutionStackException` take with room left, and `IRON_EXEC_SUFFICIENT_CALLS` (32) average calls
+  capped at half of `native_stack_span`, the native stack above `native_stack_limit` at the thread's first managed
+  call; the cap keeps a small thread (`maxStackSize`) usable. The frame-stack side (`iron_ir_stack_sufficient`) looks
+  above the thread's innermost record (`top`): the room left in its slot and record chunks, the chunks after them
+  (their frames are dead and `next_chunk` reuses them) and the part of `stack_limit` no chunk reserves yet, added up
+  because both chunk lists share that limit. The native side is a few compares; the frame-stack side walks the chunks
+  above `top`. The old interpreter's evaluation stack, which also ends the process when a call needs more than is left,
+  is not part of the rule.
+- Measured depths of a recursion that stops at the first false result, on 64-bit Linux, Release (.NET 10 in
+  parentheses): on the main thread about 598,000 translated frames and about 2,700 old-interpreter frames (171,651);
+  on a 256 KiB thread 1,165 translated and 17 old-interpreter frames (2,618); on a 512 KiB thread 3,504 and 84
+  (8,080); on a 1 MiB thread 8,186 and 217 (19,002). The old interpreter's depth is bounded by its native frames,
+  which move to the frame stack with the methods in step 4 (section 14). A debug build without optimization is
+  deeper in native frames: compiled by clang at `-O0` with AddressSanitizer, one activation of `run` takes about 80
+  KiB, so a chain of calls that alternates between the engines reaches the native margin after about 20 levels of a
+  synchronous `await` resume, and an `async` recursion 100 calls deep overflows the 8 MiB main thread, where the
+  optimized builds and .NET complete it.
 
 ### 4.4 GC roots without tags
 
@@ -337,13 +373,19 @@ the callee is a translated frame of the same activation, the caller's temporarie
 up overlap the callee's arguments and are skipped there, so each slot is visited once and a temporary the callee has
 since overwritten is never read as the caller's. Shapes are recorded at every block start, before every safepoint
 and before every arithmetic instruction that can throw, sorted by IR offset (equal offsets merged), and looked up by
-binary search (`iron_ir_find_shape`). Planned: value-type storage with its type through `value`; until then a method
-whose frame would hold a value type is not translated.
+binary search (`iron_ir_find_shape`). A value type whose type holds references (`iron_gc_type_contains_references`) is
+passed to `value` with its first slot and its type: from the frame descriptor (`value_homes`) and from the shape's
+value section (`shape_values`); the translator builds the GC descriptor of each such type
+(`iron_gc_type_prepare`).
 
 Every store of a reference into managed memory goes through one macro, `IR_STORE_REF(owner, address, value)`: `stfld`,
-`stsfld`, `stelem.ref`, `stind.ref`, `stobj`, `cpobj` and value-type copies whose type holds references, the
-interlocked intrinsics, and the internal-call marshaling of results into managed memory. Today the macro is a plain
-store; the card-marking write barrier of Stage 3 goes into it, in one place.
+`stsfld`, `stelem.ref` and `stind.ref` of a reference, and (planned) the interlocked intrinsics and the internal-call
+marshaling of results into managed memory. Every copy of a value type goes through `IR_STORE_VALUE(address, source,
+size)` (`iron_ir_copy_value` in `ir_internal.h`): the value-type `stobj`, `stfld`, `stsfld` and `stelem`, `box` and
+the return copy. It moves pointer-aligned values in pointer-sized words, one access each, so an aligned reference
+field is never torn (I.12.6.6), and the other copies with `memmove`. Today both are plain stores; the card-marking
+write barrier of Stage 3 goes into these two macros (planned: the value copy marks the cards of a heap destination
+when its type holds references).
 
 ### 4.5 Byte order, word size and alignment on every target
 
@@ -697,7 +739,8 @@ leaves to the VM: the array bridges map them to `Array`'s generic helper methods
 
 ### 7.4 `constrained.`
 
-Folded into the `callvirt` it prefixes (III.2.1), resolved at translation where the type is known:
+Folded into the `callvirt` it prefixes (III.2.1), resolved at translation where the type is known (implemented:
+`constrained_receiver` in `ir_emit.c`, the box made from the address by `BOX_PTR`):
 
 - `thisType` is a reference type: the pointer is dereferenced and the call is an ordinary `callvirt`;
 - `thisType` is a value type that implements the method (its own override, or a method it declares): direct call with
@@ -865,7 +908,7 @@ as a known failure.
 | `castclass`, `isinst` | per-site cache of the last exact type that passed and of the last that failed (a negative entry, so a failing `isinst` in a loop does not search again); miss path is the type system's assignability (arrays, variance, `Nullable<T>`, interfaces); failure throws `InvalidCastException` with .NET's message |
 | `newarr` | `I4` or `I` length; negative throws `OverflowException`, above `Array.MaxLength` throws `OutOfMemoryException` "Array dimensions exceeded supported range." (as today) |
 | `ldlen` | `I` result |
-| `ldelem*`, `stelem*`, `ldelema` | bounds check against the `I4` or `I` index compared as unsigned native int, so a 64-bit index above the length throws `IndexOutOfRangeException` instead of wrapping; `stelem.ref` and `stelem` on reference arrays check covariance (`ArrayTypeMismatchException`), with a fast path when the value is null, when the element type is `System.Object`, or when the value's static type rules out a runtime type descriptor and its exact type equals the element type; `ldelema` checks the exact element type for reference arrays unless `readonly.` (III.2.3); `no.` prefixes are accepted and ignored (III.2.2 makes skipping optional) |
+| `ldelem*`, `stelem*`, `ldelema` | bounds check against the `I4` or `I` index compared as unsigned native int, so a 64-bit index above the length throws `IndexOutOfRangeException` instead of wrapping; `stelem.ref` and `stelem` on reference arrays check covariance (`ArrayTypeMismatchException`), with a fast path when the value is null, when the element type is `System.Object`, or when the value's static type rules out a runtime type descriptor and its exact type equals the element type; `ldelema` with a reference-type token checks that the element type is exactly the token's unless `readonly.` (III.2.3), and with a value-type token checks nothing, as on .NET; `no.` prefixes are accepted and ignored (III.2.2 makes skipping optional) |
 | `ckfinite` | `ArithmeticException` for NaN or infinity on `R4`/`R8`; other kinds are invalid IL |
 | `switch` | `switch.i4 src, n` followed by `n` targets and the fall-through, as units; index compared unsigned |
 | `br*`, `b<cond>*` | typed branches, fused compare-and-branch, immediate forms; every backward transfer polls (section 11.1) |
@@ -1213,13 +1256,13 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
    both kinds of frames. First subset: constants, locals, arguments, arithmetic, conversions, comparisons, branches,
    `switch`, static calls, `ret`. Gate before this step: the suite passes under qemu-user on one big-endian target.
    **Implemented**, with these choices and limits:
-   - Engines: `iron_exec_config_t::engine` (`IRON_EXEC_ENGINE_IR`, the default, or `IRON_EXEC_ENGINE_OLD`), set by
-     the host's `--engine ir|old`. `iron_exec_method` asks `iron_ir_prepare` for the method's IR (translated at its
-     first call, under the execution lock) and runs it with `iron_ir_execute` when every argument is a plain number
-     (or, since step 3, an object reference);
-     otherwise, and for every method the translator does not support, the old interpreter runs it. `method->ir` holds
-     a marker for "being translated" (a re-entrant request runs the method on the old interpreter) and one for
-     "unsupported", so a method is translated once; `domain->method_ir_release` frees the IR with the method.
+   - Engines: `iron_exec_config_t::engine` (`IRON_EXEC_ENGINE_IR`, the default, or `IRON_EXEC_ENGINE_OLD`), set by the
+     host's `--engine ir|old`. `iron_exec_method` asks `iron_ir_prepare` for the method's IR (translated at its first
+     call, under the execution lock) and runs it with `iron_ir_execute` when every argument is a plain number (or, since
+     step 3, an object reference or a managed pointer, tagged `IRON_VAL_BYREF` or `IRON_VAL_PTR`); otherwise, and for
+     every method the translator does not support, the old interpreter runs it. `method->ir` holds a marker for "being
+     translated" (a re-entrant request runs the method on the old interpreter) and one for "unsupported", so a method is
+     translated once; `domain->method_ir_release` frees the IR with the method.
    - Subset: static methods whose arguments, locals, return value and every stack value are numbers (`int32`,
      `int64`, native int, unmanaged pointers, `float32`, `float64`, small integers and enums of them), without
      exception clauses, prefixes, `synchronized` or varargs. The checks that need only the signature
@@ -1250,12 +1293,13 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
      slot, listed in `byref_homes` and the shapes' byref section), and instance methods of value types translate (`this`
      is a managed pointer, II.13.3). `ldloca`/`ldarga` (`LDA`; a local or argument whose address is taken is read from
      its home at every load, never from a cached copy), `ldflda` and `ldsflda` (guarded when the class needs
-     initialization), `ldelema` (with the exact-type check of III.4.9 for reference elements), the `ldind`/`stind`
+     initialization), `ldelema` (with the exact-type check of III.4.9 for a reference-type token), the `ldind`/`stind`
      family and `ldobj`/`stobj` of numbers and references, and `ldfld`/`stfld` through a managed or unmanaged pointer to
      a value type. A small integer home is stored at its own width, so a managed pointer to it addresses its bytes on
      either byte order. The old interpreter keeps a local or argument narrower than `int32` in the low-order bytes of
-     its slot's `int32`, hands out their address (`iron_stack_push_slot_byref`) and extends them as the declared type
-     says at every load (`push_variable_value`), so either engine may write through the pointer. Calls to the old
+     its slot's `int32`, hands out their address (`iron_stack_push_slot_byref`), and once a frame has handed out such an
+     address (`IRON_FRAME_NARROW_ADDRESSED`) extends them as the declared type says at every load of an argument or
+     local (`push_variable_value`) and before a `jmp`, so either engine may write through the pointer. Calls to the old
      interpreter pass a managed pointer as `IRON_VAL_BYREF` without a stack slot; the old interpreter passes
      `IRON_VAL_BYREF` or `IRON_VAL_PTR`. A virtual call's receiver is tagged by the declared method, so an object
      reaches a value type's implementation boxed, as the old interpreter expects.
@@ -1275,18 +1319,33 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
    - Calls to the old interpreter marshal references as `IRON_VAL_OBJ`, and `iron_exec_frame_method(thread, depth)`
      walks the old frames and the IronIR records together, so `Assembly.GetCallingAssembly` and `GetExecutingAssembly`
      see translated frames.
-   - Not translated yet: value types in frames (struct locals, arguments and returns, `ldobj`/`stobj`/`initobj` of
-     structs, `ldfld` of a struct on the stack), which need the `value` callback of section 4.4; thread statics, RVA and
-     literal fields; `ldtoken`, `ldftn`/`ldvirtftn` and delegates; `constrained.` and the other prefixes; `newobj` of
-     arrays, strings, value types and abstract types; a native-int array index or length; the checked forms of section
-     6.4. An exception still leaves every frame of its activation (step 4).
+   - Value types (section 4.1): an argument, local or temporary of a value type other than the primitives takes
+     `iron_ir_value_slots` consecutive slots (its storage rounded up to 8 bytes) and keeps the type loader's layout; a
+     stack entry's temporary starts after those of the entries below it. Copies are `COPY` (a `memmove` of slots);
+     `ldobj`/`stobj` and the `ldfld`/`stfld`/`ldsfld`/`stsfld`/`ldelem`/`stelem` of a value-type field or element are
+     the address followed by `LDOBJ_VT`/`STOBJ_VT` (a copy of the type's storage size); `ldfld` of a value type on the
+     stack takes its address (`LDA`); `initobj` zeroes the storage at the address; `sizeof` is a constant; `box`,
+     `unbox` and `unbox.any` copy and test the type as III.4.1, III.4.32 and III.4.33 say; `newobj` of a value type
+     zeroes the value in the temporary of the result, moves the arguments past it and calls the constructor with its
+     address (`emit_value_newobj`); `ret` copies the bytes to the caller's temporary (`RET_VT`). A value type crosses
+     into the old interpreter as the boxed copy it uses (`IRON_VAL_VALUETYPE`), made on the evaluation stack in
+     `call_slow`; a value-type result of a method the old interpreter calls is written into a box allocated before the
+     method runs. `constrained. callvirt` (section 7.4) is translated. Value types wider than 65,535 bytes, aligned past
+     8, typed references, and `box`, `unbox` and `unbox.any` of `Nullable<T>` are not; the box of a `constrained.`
+     receiver is a boxed `T` or a null reference for a `Nullable<T>` (`BOX_PTR`, `iron_box_storage_value`).
+   - Not translated yet: thread statics, RVA and literal fields; `ldtoken`, `ldftn`/`ldvirtftn` and delegates; the
+     prefixes other than `constrained.`; `newobj` of arrays, strings and abstract types; a native-int array index or
+     length; the checked forms of section 6.4. An exception still leaves every frame of its activation (step 4).
    - Tests: `examples/IrPointerTest.cs` (managed pointers to locals, arguments, fields, statics and elements of every
      width, value-type instance methods, writes through callees, and the faults), `examples/SmallRefTest.cs` (pointers
      to `bool`, `byte`, `sbyte`, `short`, `ushort` and `char` locals and arguments in both engines, written to by the
      other engine, meaningful on big-endian), `examples/IrObjectTest.cs` (fields of every width, statics and type
      initializers, virtual and interface calls, arrays and covariance, casts, boxing, literals, `System.Type` receivers,
-     and the faults, caught by an old frame), `examples/AssemblyCallerTest.cs` (calling and executing assembly across
-     translated frames), the `--gc-stress` run of every example, and the translation count of `iron.ir-check`.
+     and the faults, caught by an old frame), `examples/IrValueTest.cs` (value types of one to four slots, with and
+     without references, as locals, arguments, returns, fields, statics and elements, through pointers, boxed, built by
+     `newobj`, in generic collections, across both engines, and the faults), `examples/AssemblyCallerTest.cs` (calling
+     and executing assembly across translated frames), the `--gc-stress` run of every example, and the translation
+     count of `iron.ir-check`.
 4. **Exceptions**: two-pass dispatch, filters, `leave` expansion, `rethrow`; methods with clauses move to IronIR; across
    engine boundaries pass 1 stops at an old frame (the transitional limitation, gone in step 6).
 5. **The rest**: prefixes, `calli`, `jmp`, `tail.`, `localloc`, `cpblk`/`initblk`, typed references, `arglist`,

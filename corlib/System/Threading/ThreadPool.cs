@@ -38,18 +38,18 @@ namespace System.Threading
             return QueueUserWorkItem(callBack, null);
         }
 
-        // The work item runs with the cultures current here, as .NET flows its ExecutionContext.
+        // The work item runs under the ExecutionContext current here; the Unsafe variant does not flow it.
         public static bool QueueUserWorkItem(WaitCallback callBack, object state)
         {
             ArgumentNullException.ThrowIfNull(callBack);
-            UnsafeQueueUserWorkItemInternal(new QueueUserWorkItemCallback(callBack, state, flowCultures: true));
+            UnsafeQueueUserWorkItemInternal(new QueueUserWorkItemCallback(callBack, state, ExecutionContext.Capture()));
             return true;
         }
 
         public static bool UnsafeQueueUserWorkItem(WaitCallback callBack, object state)
         {
             ArgumentNullException.ThrowIfNull(callBack);
-            UnsafeQueueUserWorkItemInternal(new QueueUserWorkItemCallback(callBack, state, flowCultures: false));
+            UnsafeQueueUserWorkItemInternal(new QueueUserWorkItemCallback(callBack, state, null));
             return true;
         }
 
@@ -163,7 +163,7 @@ namespace System.Threading
             {
                 Thread worker = new Thread(WorkerLoop);
                 worker.IsBackground = true;
-                worker.Start();
+                worker.UnsafeStart();
             }
             catch (Exception)
             {
@@ -225,6 +225,7 @@ namespace System.Threading
 
         private static void WorkerLoop()
         {
+            Thread currentThread = Thread.CurrentThread;
             while (true)
             {
                 IThreadPoolWorkItem workItem;
@@ -254,6 +255,12 @@ namespace System.Threading
                 {
                     // An exception that escapes a work item ends the process, as on .NET.
                     workItem.Execute();
+
+                    // Every work item starts on the default contexts, whatever the previous one left.
+                    if (currentThread._executionContext != null || currentThread._synchronizationContext != null)
+                    {
+                        ExecutionContext.ResetThreadPoolThread(currentThread);
+                    }
                 }
                 finally
                 {
@@ -267,38 +274,37 @@ namespace System.Threading
 
         private sealed class QueueUserWorkItemCallback : IThreadPoolWorkItem
         {
+            private static readonly ContextCallback s_run = state =>
+            {
+                QueueUserWorkItemCallback item = (QueueUserWorkItemCallback)state;
+                item._callback(item._state);
+            };
+
             private readonly WaitCallback _callback;
             private readonly object _state;
-            private readonly bool _flowCultures;
-            private readonly FlowedCultures _cultures;
 
-            internal QueueUserWorkItemCallback(WaitCallback callback, object state, bool flowCultures)
+            // null when the context did not flow (Unsafe queueing or suppressed flow), and for the default context.
+            private readonly ExecutionContext _context;
+
+            internal QueueUserWorkItemCallback(WaitCallback callback, object state, ExecutionContext context)
             {
                 _callback = callback;
                 _state = state;
-                _flowCultures = flowCultures;
-                if (flowCultures)
+                if (context != null && !context.IsDefault)
                 {
-                    _cultures = FlowedCultures.Capture();
+                    _context = context;
                 }
             }
 
             public void Execute()
             {
-                if (!_flowCultures)
-                {
-                    _callback(_state);
-                    return;
-                }
-
-                FlowedCultures previous = _cultures.Apply();
-                try
+                if (_context == null)
                 {
                     _callback(_state);
                 }
-                finally
+                else
                 {
-                    previous.Apply();
+                    ExecutionContext.RunForThreadPoolUnsafe(_context, s_run, this);
                 }
             }
         }

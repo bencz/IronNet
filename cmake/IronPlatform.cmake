@@ -53,7 +53,13 @@ function(iron_platform_sources out_variable)
         check_symbol_exists(getentropy "unistd.h" IRON_HAVE_GETENTROPY)
         check_struct_has_member("struct tm" tm_gmtoff "time.h" IRON_HAVE_TM_GMTOFF LANGUAGE C)
         check_symbol_exists(syslog "syslog.h" IRON_HAVE_SYSLOG)
+        check_symbol_exists(MAP_ANONYMOUS "sys/mman.h" IRON_HAVE_MAP_ANONYMOUS)
         cmake_pop_check_state()
+
+        if(NOT IRON_HAVE_MAP_ANONYMOUS)
+            message(FATAL_ERROR "The POSIX backend needs MAP_ANONYMOUS from sys/mman.h (the collector's heap mappings); "
+                "add the system's visibility macro to iron_posix_definitions")
+        endif()
 
         if(IRON_HAVE_PTHREAD_GETATTR_NP)
             set(stack_bound stack_bound_getattr_np.c)
@@ -99,6 +105,17 @@ function(iron_platform_sources out_variable)
             COMPILE_DEFINITIONS "WIN32_LEAN_AND_MEAN;_WIN32_WINNT=0x0A00")
     endif()
     set(${out_variable} ${sources} PARENT_SCOPE)
+endfunction()
+
+# The file of gc_directory that tells the build's leak checker about the collector's mapped memory: root regions when
+# LeakSanitizer's interface links with the C flags of the build (AddressSanitizer or LeakSanitizer), nothing otherwise.
+function(iron_leak_roots_source gc_directory out_variable)
+    check_symbol_exists(__lsan_register_root_region "sanitizer/lsan_interface.h" IRON_HAVE_LSAN_ROOT_REGIONS)
+    if(IRON_HAVE_LSAN_ROOT_REGIONS)
+        set(${out_variable} "${gc_directory}/leak_roots_lsan.c" PARENT_SCOPE)
+    else()
+        set(${out_variable} "${gc_directory}/leak_roots_none.c" PARENT_SCOPE)
+    endif()
 endfunction()
 
 option(IRON_ENABLE_COMPUTED_GOTO "Dispatch the IronIR loop with computed goto where the compiler backend supports it" ON)

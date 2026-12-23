@@ -1,0 +1,28 @@
+main shallow: True
+main guard stopped a deep recursion: True, Ensure threw: True
+main after unwinding: True
+thread shallow: True
+thread guard stopped a deep recursion: True, Ensure threw: True
+thread after unwinding: True
+4 MiB thread shallow: True
+4 MiB thread guard stopped a deep recursion: True, Ensure threw: True
+4 MiB thread after unwinding: True
+2 MiB thread shallow: True
+2 MiB thread guard stopped a deep recursion: True, Ensure threw: True
+2 MiB thread after unwinding: True
+0-byte thread shallow: True
+0-byte thread guard stopped a deep recursion: True, Ensure threw: True
+0-byte thread after unwinding: True
+maxStackSize: maxStackSize ('-1') must be a non-negative value. (Parameter 'maxStackSize')
+Actual value was -1.
+maxStackSize: maxStackSize ('-2147483648') must be a non-negative value. (Parameter 'maxStackSize')
+Actual value was -2147483648.
+ArgumentNullException start
+ArgumentNullException start
+Insufficient stack to continue executing the program safely. This can happen from having too many functions on the call stack or function on the stack using too much stack space.
+80131578
+True
+custom
+True
+inner
+True

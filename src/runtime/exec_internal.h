@@ -12,6 +12,15 @@
 
 #include "iron/exec.h"
 
+/* The element type an array must have exactly for ldelema of token type type without readonly. (III.4.9: "if array
+ * doesn't hold elements of the required type"), NULL when ldelema checks none. As on .NET, only a reference-type token
+ * is checked, so a store through the address cannot break array covariance; for a value-type token, an array of
+ * another element type is unverifiable IL that .NET runs unchecked. */
+static inline iron_runtime_type_t *iron_exec_ldelema_exact_type(iron_runtime_type_t *type)
+{
+    return type && iron_type_is_managed_reference(type) ? type : NULL;
+}
+
 /* The type a TypeDef, TypeRef or TypeSpec token names; NULL when it does not resolve. */
 iron_runtime_type_t *iron_exec_resolve_type_token(iron_thread_context_t *thread, iron_token_t token);
 
@@ -42,5 +51,21 @@ iron_bool iron_exec_unbox_compatible(iron_runtime_type_t *boxed, iron_runtime_ty
 /* Reports the object references and managed pointers held in the IronIR frames of thread to visitor
  * (docs/design/ironir.md, section 4.4); the GC calls it for each thread it scans. */
 void iron_ir_enumerate_roots(iron_thread_context_t *thread, const iron_gc_root_visitor_t *visitor);
+
+/* The stack a thread must have left for RuntimeHelpers.TryEnsureSufficientExecutionStack to succeed: CoreCLR's
+ * MinExecutionStackSize (src/coreclr/vm/threads.cpp, Thread::SetStackLimits), 128 KiB on 64-bit hosts and 64 KiB on
+ * 32-bit ones, which CoreCLR asks of the native stack and its interpreter of its own stack. */
+#define IRON_EXEC_SUFFICIENT_STACK ((iron_size)(sizeof(void *) == 8 ? 128u : 64u) * 1024u)
+
+/* The native side of that margin in old-interpreter calls of the thread's native_call_bytes, whose native frames differ
+ * by build (AddressSanitizer makes them about ten times larger): IRON_EXEC_SUFFICIENT_CALLS of them where the stack
+ * allows, never more than half the thread's native_stack_span, and never fewer than IRON_EXEC_GUARD_CALLS, the nested
+ * calls that creating and throwing InsufficientExecutionStackException after the guard fails takes with room left. */
+#define IRON_EXEC_SUFFICIENT_CALLS 32u
+#define IRON_EXEC_GUARD_CALLS 8u
+
+/* Whether IronIR frames can take bytes more of frame stack above the thread's innermost IronIR frame (the whole stack
+ * when it has none) before reaching the thread's frame-stack limit; linear in the chunks above that frame. */
+iron_bool iron_ir_stack_sufficient(const iron_thread_context_t *thread, iron_size bytes);
 
 #endif /* IRON_EXEC_INTERNAL_H */

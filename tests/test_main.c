@@ -391,8 +391,58 @@ TEST(hashmap)
     iron_hashmap_destroy(&map);
 }
 
-/* Many keys through growth, then removal of every third one: backward-shift deletion must keep every probe run
- * reachable, and the slot iteration must see exactly the live entries. */
+/* True when every byte of the range is zero. */
+static iron_bool range_is_zero(const unsigned char *memory, iron_size size)
+{
+    iron_size i;
+
+    for (i = 0; i < size; i++) {
+        if (memory[i] != 0) {
+            return IRON_FALSE;
+        }
+    }
+    return IRON_TRUE;
+}
+
+TEST(platform_virtual_memory)
+{
+    const iron_size alignment = (iron_size)1 << 20;
+    const iron_size size = 4 * alignment;
+    iron_platform_info_t info;
+    unsigned char *memory;
+    iron_size page;
+
+    iron_get_platform_info(&info);
+    page = info.page_size;
+    ASSERT(iron_platform_reserve(0, alignment) == NULL);
+    ASSERT(iron_platform_reserve(size, 3 * page) == NULL);
+    ASSERT(iron_platform_reserve(size + 1, alignment) == NULL);
+
+    memory = (unsigned char *)iron_platform_reserve(size, alignment);
+    ASSERT(memory != NULL);
+    ASSERT_EQ((iron_size)((uintptr_t)memory & (alignment - 1)), 0);
+
+    /* Freshly committed memory, and memory committed again after a decommit, reads as zero. */
+    ASSERT(iron_platform_commit(memory, alignment));
+    ASSERT(range_is_zero(memory, alignment));
+    memset(memory, 0xA5, alignment);
+    ASSERT(iron_platform_commit(memory + size - page, page));
+    memory[size - 1] = 0x5A;
+    ASSERT(iron_platform_decommit(memory, alignment));
+    ASSERT(iron_platform_commit(memory, alignment));
+    ASSERT(range_is_zero(memory, alignment));
+    ASSERT_EQ(memory[size - 1], 0x5A);
+    iron_platform_release(memory, size);
+
+    /* An alignment below the page size gives a page-aligned reservation. */
+    memory = (unsigned char *)iron_platform_reserve(page, 1);
+    ASSERT(memory != NULL);
+    ASSERT_EQ((iron_size)((uintptr_t)memory & (page - 1)), 0);
+    ASSERT(iron_platform_commit(memory, page));
+    ASSERT(range_is_zero(memory, page));
+    iron_platform_release(memory, page);
+}
+
 /* The pointer set: members found, others not, removal keeps every other member of a probe run reachable (runs wrap
  * around the end of the array once it is crowded), and growth keeps every member. */
 TEST(pointer_set)
@@ -431,6 +481,8 @@ TEST(pointer_set)
     ASSERT(!iron_pointer_set_contains(&set, &storage[1]));
 }
 
+/* Many keys through growth, then removal of every third one: backward-shift deletion must keep every probe run
+ * reachable, and the slot iteration must see exactly the live entries. */
 TEST(hashmap_many_keys)
 {
     iron_hashmap_t map;
@@ -614,7 +666,7 @@ TEST(thread_lifecycle)
     void *thread_result;
 
     value = 0;
-    result = iron_thread_start(&thread, increment_thread, (void *)&value);
+    result = iron_thread_start(&thread, increment_thread, (void *)&value, 0);
     ASSERT(IRON_RESULT_OK(result));
 
     thread_result = NULL;
@@ -622,6 +674,40 @@ TEST(thread_lifecycle)
     ASSERT(IRON_RESULT_OK(result));
     ASSERT_EQ(thread_result, (void *)&value);
     ASSERT_EQ(iron_atomic_load_i32(&value), 1);
+}
+
+/* The distance from a frame of the thread to its stack's low bound, or 0 when the platform cannot tell the bound. */
+static void *measure_stack(void *argument)
+{
+    iron_size *depth = (iron_size *)argument;
+    uintptr_t low;
+
+    *depth = iron_thread_get_stack_low_bound(&low) ? (iron_size)(iron_thread_stack_address() - low) : 0;
+    return NULL;
+}
+
+/* A thread started with a stack size gets that size, rounded up to whole pages (POSIX) or allocation granules
+ * (Windows), which divide 16 MiB, and to the platform's minimum (Wine reserves at least 1 MiB): 16 MiB is above every
+ * default stack, and a 256 KiB stack is smaller. A size whose rounding overflows starts no thread. */
+TEST(thread_stack_size)
+{
+    const iron_size small = (iron_size)256 << 10;
+    const iron_size large = (iron_size)16 << 20;
+    iron_thread_t thread;
+    iron_result_t result;
+    iron_size small_depth = 0;
+    iron_size large_depth = 0;
+
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&thread, measure_stack, &small_depth, small)));
+    ASSERT(IRON_RESULT_OK(iron_thread_join(&thread, NULL)));
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&thread, measure_stack, &large_depth, large)));
+    ASSERT(IRON_RESULT_OK(iron_thread_join(&thread, NULL)));
+    if (large_depth != 0) {
+        ASSERT(large_depth > large / 2 && large_depth <= large);
+        ASSERT(small_depth < large_depth);
+    }
+    result = iron_thread_start(&thread, measure_stack, &small_depth, (iron_size)-1);
+    ASSERT_EQ(result.error, IRON_ERR_INVALID_ARGUMENT);
 }
 
 /* A thread that waits until released, then counts itself done. */
@@ -659,7 +745,7 @@ TEST(thread_detach)
     iron_atomic_store_i32(&gate.done, 0);
 
     /* Detached while it runs: it cannot be joined, and it still runs to its end. */
-    ASSERT(IRON_RESULT_OK(iron_thread_start(&running, wait_at_gate, &gate)));
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&running, wait_at_gate, &gate, 0)));
     ASSERT(IRON_RESULT_OK(iron_thread_detach(&running)));
     ASSERT(!IRON_RESULT_OK(iron_thread_join(&running, NULL)));
     ASSERT(!IRON_RESULT_OK(iron_thread_detach(&running)));
@@ -673,7 +759,7 @@ TEST(thread_detach)
     ASSERT_EQ(iron_atomic_load_i32(&gate.done), 1);
 
     /* Detached after it ended. */
-    ASSERT(IRON_RESULT_OK(iron_thread_start(&ended, increment_thread, (void *)&value)));
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&ended, increment_thread, (void *)&value, 0)));
     for (waited = 0; waited < 10000 && iron_atomic_load_i32(&value) == 0; waited++) {
         iron_thread_sleep(1);
     }
@@ -691,7 +777,7 @@ TEST(mutex)
     ASSERT(IRON_RESULT_OK(iron_mutex_init(&mutex)));
     counter.mutex = &mutex;
     counter.value = 0;
-    ASSERT(IRON_RESULT_OK(iron_thread_start(&thread, add_under_mutex, &counter)));
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&thread, add_under_mutex, &counter, 0)));
     for (i = 0; i < 100000; i++) {
         iron_mutex_lock(&mutex);
         counter.value++;
@@ -809,6 +895,133 @@ TEST(gc_copy_collects_and_keeps_source)
         intact = half[j] == (iron_u8)((j + 32) * 7 + 1);
     }
     ASSERT(intact);
+
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
+}
+
+/* Whether the collector knows object and every address of it (its payload, the padding of its cell, and its end) finds
+ * it, and no address of its header does. */
+static iron_bool object_lookups_hold(iron_gc_t *gc, iron_u8 *object, iron_size extent)
+{
+    iron_size k;
+
+    if (!iron_gc_is_heap_object(gc, object) || iron_gc_is_heap_object(gc, object + 8)) {
+        return IRON_FALSE;
+    }
+    for (k = 0; k <= extent; k++) {
+        if (iron_gc_find_containing_object(gc, object + k) != object) {
+            return IRON_FALSE;
+        }
+    }
+    for (k = 1; k < sizeof(iron_gc_header_t); k++) {
+        if (iron_gc_find_containing_object(gc, object - k) != NULL) {
+            return IRON_FALSE;
+        }
+    }
+    return IRON_TRUE;
+}
+
+/* The lookups of the collector against what the objects cover (object_lookups_hold), for payload sizes that fill a
+ * cell of the small-object heap exactly (whose end is the next cell's start, a block's or a chunk's end), that leave
+ * padding or a block tail, that are empty (the end pointer is the start), and that are too large for the heap (charged
+ * their own size, allocated one by one). After a collection no address of a dead object finds anything, an end
+ * pointer whose cell is free finds nothing, and the freed cells are handed out again cleared, with the same lookups. */
+TEST(gc_heap_lookups)
+{
+    enum { COUNT = 6000 };
+    static iron_u8 *objects[COUNT];
+    static iron_size sizes[COUNT];
+    static iron_size extents[COUNT];
+    const iron_size header = sizeof(iron_gc_header_t);
+    const iron_size cells[] = { 48, 64, 80, 96, 320, 1280, 8192 };
+    const iron_size adjacent_cell = 160;
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    iron_gc_handle_t *kept[3];
+    iron_u8 *adjacent[3];
+    iron_u8 *empty;
+    iron_size i;
+    iron_size k;
+    iron_size reused = 0;
+    iron_bool found = IRON_TRUE;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-heap";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+
+    /* Three cells in a row of a class nothing else uses: the middle one dies, its neighbours are kept. */
+    for (i = 0; i < 3; i++) {
+        adjacent[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, adjacent_cell - header);
+        ASSERT(adjacent[i] != NULL);
+    }
+    ASSERT(adjacent[1] == adjacent[0] + adjacent_cell && adjacent[2] == adjacent[1] + adjacent_cell);
+    empty = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 0);
+    ASSERT(empty != NULL);
+    ASSERT(object_lookups_hold(&ctx->gc, empty, 0));
+
+    for (i = 0; i < COUNT; i++) {
+        iron_size cell = cells[i % (sizeof(cells) / sizeof(cells[0]))];
+        iron_size before = ctx->gc.stats.current_heap_size;
+
+        sizes[i] = i % 3 == 0 ? cell - header : i % 3 == 1 ? (i * 37) % 9000 : cell > header + 8 ? cell - header - 8 : 8;
+        objects[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, sizes[i]);
+        ASSERT(objects[i] != NULL);
+        extents[i] = ctx->gc.stats.current_heap_size - before - header;
+        memset(objects[i], 0xA5, sizes[i]);
+    }
+    for (i = 0; i < COUNT && found; i++) {
+        found = object_lookups_hold(&ctx->gc, objects[i], extents[i]);
+    }
+    ASSERT(found);
+    ASSERT(!iron_gc_is_heap_object(&ctx->gc, &found));
+    ASSERT(iron_gc_find_containing_object(&ctx->gc, &found) == NULL);
+
+    kept[0] = iron_gc_handle_alloc(&ctx->gc, objects[1], IRON_GC_HANDLE_NORMAL);
+    kept[1] = iron_gc_handle_alloc(&ctx->gc, adjacent[0], IRON_GC_HANDLE_NORMAL);
+    kept[2] = iron_gc_handle_alloc(&ctx->gc, adjacent[2], IRON_GC_HANDLE_NORMAL);
+    ASSERT(kept[0] != NULL && kept[1] != NULL && kept[2] != NULL);
+    iron_gc_collect(&ctx->gc);
+    ASSERT(object_lookups_hold(&ctx->gc, objects[1], extents[1]));
+    ASSERT(object_lookups_hold(&ctx->gc, adjacent[0], adjacent_cell - header));
+    ASSERT(object_lookups_hold(&ctx->gc, adjacent[2], adjacent_cell - header));
+    ASSERT(!iron_gc_is_heap_object(&ctx->gc, adjacent[1]));
+    ASSERT(iron_gc_find_containing_object(&ctx->gc, adjacent[1] + 1) == NULL);
+    ASSERT(iron_gc_find_containing_object(&ctx->gc, adjacent[2] - header) == NULL);
+    ASSERT(!iron_gc_is_heap_object(&ctx->gc, empty) && iron_gc_find_containing_object(&ctx->gc, empty) == NULL);
+    for (i = 0; i < COUNT && found; i++) {
+        if (i == 1) {
+            continue;
+        }
+        found = !iron_gc_is_heap_object(&ctx->gc, objects[i]);
+        for (k = 0; k <= extents[i] && found; k++) {
+            found = iron_gc_find_containing_object(&ctx->gc, objects[i] + k) == NULL;
+        }
+    }
+    ASSERT(found);
+
+    for (i = 2; i < COUNT && found; i++) {
+        iron_u8 *object = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, sizes[i]);
+
+        ASSERT(object != NULL);
+        for (k = 0; k < sizes[i] && found; k++) {
+            found = object[k] == 0;
+        }
+        if (found) {
+            found = object_lookups_hold(&ctx->gc, object, extents[i]);
+            reused += object == objects[i];
+        }
+    }
+    ASSERT(found);
+    ASSERT(reused > 0);
+    for (i = 0; i < 3; i++) {
+        iron_gc_handle_free(&ctx->gc, kept[i]);
+    }
 
     iron_exec_destroy(ctx);
     iron_domain_destroy(domain);
@@ -1367,6 +1580,7 @@ int main(void)
     RUN_TEST(hashmap);
     RUN_TEST(hashmap_many_keys);
     RUN_TEST(pointer_set);
+    RUN_TEST(platform_virtual_memory);
     printf("\n");
     
     printf("Type Tests:\n");
@@ -1384,6 +1598,7 @@ int main(void)
     printf("Stack Tests:\n");
     RUN_TEST(eval_stack);
     RUN_TEST(gc_copy_collects_and_keeps_source);
+    RUN_TEST(gc_heap_lookups);
     RUN_TEST(gc_marks_deep_chain);
     RUN_TEST(gc_handle_table);
     RUN_TEST(gc_type_contains_references);
@@ -1401,6 +1616,7 @@ int main(void)
 
     printf("Threading Tests:\n");
     RUN_TEST(thread_lifecycle);
+    RUN_TEST(thread_stack_size);
     RUN_TEST(thread_detach);
     RUN_TEST(mutex);
     RUN_TEST(thread_local_storage);

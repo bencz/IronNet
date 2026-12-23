@@ -96,6 +96,18 @@
       "inherits": "default",
       "displayName": "Linux AArch64 (cross, run under qemu-aarch64)",
       "toolchainFile": "${sourceDir}/cmake/toolchains/linux-aarch64.cmake"
+    },
+    {
+      "name": "cross-windows-x86_64",
+      "inherits": "default",
+      "displayName": "Windows x86-64 (mingw-w64, run under wine)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/windows-mingw-x86_64.cmake"
+    },
+    {
+      "name": "cross-windows-i686",
+      "inherits": "default",
+      "displayName": "Windows x86 (mingw-w64, run under wine)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/windows-mingw-i686.cmake"
     }
   ],
   "buildPresets": [
@@ -146,6 +158,14 @@
     {
       "name": "cross-aarch64",
       "configurePreset": "cross-aarch64"
+    },
+    {
+      "name": "cross-windows-x86_64",
+      "configurePreset": "cross-windows-x86_64"
+    },
+    {
+      "name": "cross-windows-i686",
+      "configurePreset": "cross-windows-i686"
     }
   ],
   "testPresets": [
@@ -229,6 +249,20 @@
     {
       "name": "cross-aarch64",
       "configurePreset": "cross-aarch64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-windows-x86_64",
+      "configurePreset": "cross-windows-x86_64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-windows-i686",
+      "configurePreset": "cross-windows-i686",
       "output": {
         "outputOnFailure": true
       }

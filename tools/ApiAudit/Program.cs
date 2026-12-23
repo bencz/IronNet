@@ -10,15 +10,25 @@ internal static class Program
 
     private static int Main(string[] args)
     {
-        if (args.Length != 3)
+        bool notices = args.Length == 2 && args[0] == "--notices";
+        if (!notices && args.Length != 3)
         {
             Console.Error.WriteLine("Usage: ApiAudit <reference-assembly> <implementation-assembly> <report-directory>");
+            Console.Error.WriteLine("       ApiAudit --notices <repository-root>");
             return 2;
         }
 
         try
         {
-            WriteReport(args[0], args[1], args[2]);
+            if (notices)
+            {
+                Console.WriteLine($"Files listed in THIRD-PARTY-NOTICES.md: {ThirdPartyNotices.Update(args[1])}.");
+            }
+            else
+            {
+                WriteReport(args[0], args[1], args[2]);
+            }
+
             return 0;
         }
         catch (Exception exception)

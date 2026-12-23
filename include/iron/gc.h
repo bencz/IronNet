@@ -17,7 +17,8 @@
 
 /* Flags of an object header */
 typedef enum iron_gc_flags {
-    IRON_GC_NO_FINALIZE  = 0x10        /* GC.SuppressFinalize (gc.c) */
+    IRON_GC_NO_FINALIZE  = 0x10,       /* GC.SuppressFinalize (gc.c) */
+    IRON_GC_FREE_CELL    = 0x20        /* a free cell of the small-object heap, not an object (heap.c) */
 } iron_gc_flags_t;
 
 /* Header in front of every managed object; IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. Only src/gc
@@ -148,7 +149,9 @@ typedef struct iron_gc {
     /* Configuration */
     iron_gc_config_t config;
     
-    /* Object lists */
+    /* Objects: the small-object heap (heap.c), and the list of the objects allocated one by one (larger ones, or any
+     * when the heap cannot grow) */
+    struct iron_gc_heap *heap;
     iron_gc_header_t *all_objects;
     
     /* Handles: the handle table, created with the first handle (handles.c) */
@@ -165,7 +168,7 @@ typedef struct iron_gc {
     iron_bool collection_in_progress;
     iron_u32 collection_generation;
     iron_gc_copy_source_t *copy_sources;    /* copies in progress, under the execution lock */
-    iron_pointer_set_t live_objects;        /* the address of every live object: validates references in O(1) */
+    iron_pointer_set_t live_objects;        /* the objects of all_objects: validates references to them in O(1) */
     iron_size next_collection_heap;         /* heap size that starts the next collection (adaptive trigger) */
     iron_bool allocation_failed;            /* an allocation ran out of memory; cleared by whoever reports it */
 
@@ -289,8 +292,13 @@ IRON_API iron_gc_handle_t *iron_gc_handle_from_value(const iron_gc_t *gc, uintpt
  * Object Operations
  * ============================================================================ */
 
-/* Resolve an exact or interior managed address to its owning object (a walk of every object). */
+/* The object whose payload holds address, its end included (an end pointer of an array), or NULL. O(1) in the
+ * small-object heap, where the padding of a cell after its payload also belongs to the object; a walk of the objects
+ * allocated one by one otherwise. */
 IRON_API void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *address);
+
+/* Whether object is a live managed object of gc (not a type descriptor, a static or native memory): O(1). */
+IRON_API iron_bool iron_gc_is_heap_object(const iron_gc_t *gc, const void *object);
 
 /* owner when it is a live object whose payload holds address (its end included), else NULL; O(1). */
 IRON_API void *iron_gc_object_containing(const iron_gc_t *gc, void *owner, const void *address);

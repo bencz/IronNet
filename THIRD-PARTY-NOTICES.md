@@ -114,6 +114,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Exception.cs`
 - `corlib/System/FieldAccessException.cs`
 - `corlib/System/FormatException.cs`
+- `corlib/System/FormattableString.cs`
 - `corlib/System/GC.cs`
 - `corlib/System/GCCollectionMode.cs`
 - `corlib/System/Globalization/CharUnicodeInfo.cs`
@@ -135,6 +136,7 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/HResults.cs`
 - `corlib/System/IConvertible.cs`
 - `corlib/System/IndexOutOfRangeException.cs`
+- `corlib/System/InsufficientExecutionStackException.cs`
 - `corlib/System/Int16.cs`
 - `corlib/System/Int32.cs`
 - `corlib/System/Int64.cs`
@@ -260,7 +262,11 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Reflection/TargetException.cs`
 - `corlib/System/Reflection/TargetInvocationException.cs`
 - `corlib/System/Reflection/TargetParameterCountException.cs`
+- `corlib/System/Runtime/CompilerServices/AsyncStateMachineBox.cs`
+- `corlib/System/Runtime/CompilerServices/AsyncTaskMethodBuilder.cs`
+- `corlib/System/Runtime/CompilerServices/AsyncTaskMethodBuilderOfTResult.cs`
 - `corlib/System/Runtime/CompilerServices/DecimalConstantAttribute.cs`
+- `corlib/System/Runtime/CompilerServices/FormattableStringFactory.cs`
 - `corlib/System/Runtime/CompilerServices/ITuple.cs`
 - `corlib/System/Runtime/CompilerServices/TupleElementNamesAttribute.cs`
 - `corlib/System/Runtime/ExceptionServices/ExceptionDispatchInfo.cs`
@@ -290,13 +296,19 @@ Files of the managed corlib that contain code or data from it (each file names i
 - `corlib/System/Text/UnicodeEncoding.cs`
 - `corlib/System/Text/UTF32Encoding.cs`
 - `corlib/System/Text/UTF8Encoding.cs`
+- `corlib/System/Threading/AsyncLocal.cs`
+- `corlib/System/Threading/ExecutionContext.cs`
 - `corlib/System/Threading/LazyThreadSafetyMode.cs`
+- `corlib/System/Threading/SemaphoreFullException.cs`
+- `corlib/System/Threading/SemaphoreSlim.cs`
 - `corlib/System/Threading/SynchronizationLockException.cs`
+- `corlib/System/Threading/Tasks/TaskCache.cs`
 - `corlib/System/Threading/Tasks/TaskCanceledException.cs`
 - `corlib/System/Threading/Tasks/TaskSchedulerException.cs`
 - `corlib/System/Threading/Thread.cs`
 - `corlib/System/Threading/ThreadStateException.cs`
 - `corlib/System/Threading/Timeout.cs`
+- `corlib/System/Threading/TimeoutHelper.cs`
 - `corlib/System/Threading/Timer.cs`
 - `corlib/System/ThreadStaticAttribute.cs`
 - `corlib/System/ThrowHelper.cs`

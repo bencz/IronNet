@@ -118,7 +118,7 @@ token resolution leaves the hot path.
 ## Stage 3: memory manager
 
 Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.md](design/gc.md) (reviewed;
-steps 1 to 4 implemented), which also gives the migration order.
+steps 1 to 4, 5a and 5b.1 implemented), which also gives the migration order.
 
 1. Two-word object header (method table, sync word with thin lock, hash or monitor index); precomputed GC descriptors.
 2. Size-class heap in aligned chunks, thread-local allocation, O(1) address-to-object lookup, large-object space,
@@ -139,8 +139,9 @@ Reports: [threading-platform](review/threading-platform.md), [managed-corlib](re
 3. Monitors: thin locks, inflation to fat monitors with FIFO queues, one park object per thread, monotonic timeouts;
    `WaitAny`/`WaitAll`, `Interrupt`.
 4. Runtime thread pool with work-stealing queues, one timer queue, an I/O poller (epoll, kqueue, IOCP, poll fallback).
-5. Task layer on the pool: the state-machine box is the task, cached completed tasks, `ExecutionContext` and
-   `AsyncLocal<T>`, `TaskScheduler`, `TaskFactory`, `Timer`, the `*Slim` primitives.
+5. Task layer on the pool. Done: the state-machine box is the task, cached completed tasks, the first await
+   continuation run inline behind a stack guard, `Timer`, `SemaphoreSlim`, `ExecutionContext` and `AsyncLocal<T>`
+   (managed-corlib section 2). Planned: `TaskScheduler`, `TaskFactory`, the other `*Slim` primitives.
 
 ## Stage 5: corlib
 

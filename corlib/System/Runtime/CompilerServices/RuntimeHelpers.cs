@@ -23,5 +23,18 @@ namespace System.Runtime.CompilerServices
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern void RunClassConstructorCore(Type type);
+
+        public static void EnsureSufficientExecutionStack()
+        {
+            if (!TryEnsureSufficientExecutionStack())
+            {
+                throw new InsufficientExecutionStackException();
+            }
+        }
+
+        // Whether the thread has the stack CoreCLR asks for to run an average .NET function: 128 KiB (64 KiB on 32-bit
+        // hosts) left on the native stack and on IronIR's frame stack (src/corlib/runtime_helpers.c).
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        public static extern bool TryEnsureSufficientExecutionStack();
     }
 }

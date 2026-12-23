@@ -1,0 +1,53 @@
+basic: Format="{0} has {1} items, ratio {2:F2}, {{braces}} [{3,6}] [{4,-5}] {5}" ArgumentCount=6 GetArguments().Length=6
+  argument 0: String Ada
+  argument 1: Int32 42
+  argument 2: Double 3.14159
+  argument 3: Int32 42
+  argument 4: String Ada
+  argument 5: null
+  ToString(): Ada has 42 items, ratio 3.14, {braces} [    42] [Ada  ] 
+  Invariant: Ada has 42 items, ratio 3.14, {braces} [    42] [Ada  ] 
+  CurrentCulture: Ada has 42 items, ratio 3.14, {braces} [    42] [Ada  ] 
+plain: Format="no holes {{here}}" ArgumentCount=0 GetArguments().Length=0
+  ToString(): no holes {here}
+  Invariant: no holes {here}
+  CurrentCulture: no holes {here}
+dated: Format="{0:yyyy-MM-dd HH:mm} {1:X4} {2:E3} {3:P1}" ArgumentCount=4 GetArguments().Length=4
+  argument 0: DateTime 02/29/2024 13:45:00
+  argument 1: Int32 42
+  argument 2: Double 3.14159
+  argument 3: Double -0.5
+  ToString(): 2024-02-29 13:45 002A 3.142E+000 -50.0 %
+  Invariant: 2024-02-29 13:45 002A 3.142E+000 -50.0 %
+  CurrentCulture: 2024-02-29 13:45 002A 3.142E+000 -50.0 %
+comma provider: 3,142 ~3,14 42
+null provider: 3.142 -3.14 42
+custom formatter: [-:Ada] has [-:42] items, ratio [F2:3.14159], {braces} [[-:42]] [[-:Ada]] [-:]
+IFormattable type is FormattableString: True
+IFormattable ignores format: 3,1 and 42
+IFormattable null format: 3.1 and 42
+created: Format="{0}-{1:D3}-{2}" ArgumentCount=3 GetArguments().Length=3
+  argument 0: String a
+  argument 1: Int32 7
+  argument 2: null
+  ToString(): a-007-
+  Invariant: a-007-
+  CurrentCulture: a-007-
+arguments array shared: True
+after changing the array: 1+40
+empty arguments: text only
+custom: Format="fixed {0}" ArgumentCount=1 GetArguments().Length=1
+  argument 0: String arg0
+  ToString(): Fixed(CultureInfo)
+  Invariant: Fixed(CultureInfo)
+  CurrentCulture: Fixed(CultureInfo)
+custom as IFormattable: Fixed(CultureInfo)
+custom in string.Format: <Fixed(null)>
+Create(null format): ArgumentNullException format
+Create(null arguments): ArgumentNullException arguments
+Invariant(null): ArgumentNullException formattable
+CurrentCulture(null): ArgumentNullException formattable
+GetArgument(5): IndexOutOfRangeException Index was outside the bounds of the array.
+GetArgument(-1): IndexOutOfRangeException Index was outside the bounds of the array.
+missing argument: FormatException Index (zero based) must be greater than or equal to zero and less than the size of the argument list.
+bad format: FormatException Input string was not in a correct format. Failure to parse near offset 2. Format item ends prematurely.

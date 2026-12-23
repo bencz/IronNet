@@ -6,7 +6,8 @@
  * innermost one (iron_ir_thread::top, kept at every exit of the loop to native code). Each frame contributes the
  * argument, local and hidden slots of its method's frame descriptor, and the temporaries of the stack shape at the IR
  * offset saved in its record: object references through the visitor's reference callback, managed pointers through
- * its interior callback, except those into the frame stack itself. While a frame calls another translated method,
+ * its interior callback, except those into the frame stack itself, and value types with references through its value
+ * callback. While a frame calls another translated method,
  * the arguments it passed belong to the callee's frame, whose descriptor covers them, so the caller lists only the
  * temporaries below them.
  */
@@ -73,6 +74,9 @@ void iron_ir_enumerate_roots(iron_thread_context_t *thread, const iron_gc_root_v
         for (index = 0; index < ir->byref_home_count; index++) {
             visit_interior(state, visitor, &record->fp[ir->byref_homes[index]]);
         }
+        for (index = 0; index < ir->value_home_count; index++) {
+            visitor->value(visitor->context, &record->fp[ir->value_homes[index].slot], ir->value_homes[index].type);
+        }
         if (!shape) {
             continue;
         }
@@ -90,6 +94,13 @@ void iron_ir_enumerate_roots(iron_thread_context_t *thread, const iron_gc_root_v
                 visitor->reference(visitor->context, &record->fp[slot].v.p);
             } else {
                 visit_interior(state, visitor, &record->fp[slot]);
+            }
+        }
+        for (index = 0; index < shape->value_count; index++) {
+            const iron_ir_value_home_t *value = &ir->shape_values[shape->value_first + index];
+
+            if (value->slot < limit) {
+                visitor->value(visitor->context, &record->fp[value->slot], value->type);
             }
         }
     }

@@ -10,6 +10,30 @@ namespace System.Threading
             public object State;
             public bool Active;
             public Thread ExecutingThread;
+
+            // Captured by CancellationToken.Register: the callback is sent to the context, and runs under the
+            // ExecutionContext, as in .NET; both are null for UnsafeRegister and the runtime's own registrations.
+            public SynchronizationContext SynchronizationContext;
+            public ExecutionContext ExecutionContext;
+        }
+
+        private static readonly ContextCallback s_runCallback = state =>
+        {
+            CallbackRegistration registration = (CallbackRegistration)state;
+            registration.Callback(registration.State);
+        };
+
+        private static void InvokeCallback(CallbackRegistration registration)
+        {
+            ExecutionContext context = registration.ExecutionContext;
+            if (context == null)
+            {
+                registration.Callback(registration.State);
+            }
+            else
+            {
+                ExecutionContext.RunInternal(context, s_runCallback, registration);
+            }
         }
 
         private readonly object _gate = new object();
@@ -135,8 +159,6 @@ namespace System.Threading
                 for (int i = callbacks.Length - 1; i >= 0; i--)
                 {
                     CallbackRegistration registration = callbacks[i];
-                    Action<object> callback;
-                    object state;
 
                     Monitor.Enter(_gate);
                     try
@@ -149,8 +171,6 @@ namespace System.Threading
                         // Claim the callback under the same lock used by registration disposal.
                         registration.Active = false;
                         registration.ExecutingThread = Thread.CurrentThread;
-                        callback = registration.Callback;
-                        state = registration.State;
                     }
                     finally
                     {
@@ -159,7 +179,15 @@ namespace System.Threading
 
                     try
                     {
-                        callback(state);
+                        SynchronizationContext context = registration.SynchronizationContext;
+                        if (context != null)
+                        {
+                            context.Send(new SendOrPostCallback(SendCallback), registration);
+                        }
+                        else
+                        {
+                            InvokeCallback(registration);
+                        }
                     }
                     catch (Exception exception)
                     {
@@ -182,6 +210,8 @@ namespace System.Threading
                             registration.ExecutingThread = null;
                             registration.Callback = null;
                             registration.State = null;
+                            registration.SynchronizationContext = null;
+                            registration.ExecutionContext = null;
                             Monitor.PulseAll(_gate);
                         }
                         finally
@@ -202,6 +232,8 @@ namespace System.Threading
                         callbacks[i].Active = false;
                         callbacks[i].Callback = null;
                         callbacks[i].State = null;
+                        callbacks[i].SynchronizationContext = null;
+                        callbacks[i].ExecutionContext = null;
                     }
                 }
                 finally
@@ -301,7 +333,7 @@ namespace System.Threading
             {
                 if (tokens[i].CanBeCanceled)
                 {
-                    CancellationTokenRegistration registration = tokens[i].Register(
+                    CancellationTokenRegistration registration = tokens[i].UnsafeRegister(
                         state => ((CancellationTokenSource)state).Cancel(false, false),
                         linkedSource);
                     linkedSource._linkedRegistrations.Add(registration);
@@ -311,7 +343,8 @@ namespace System.Threading
             return linkedSource;
         }
 
-        internal CancellationTokenRegistration Register(Action<object> callback, object state)
+        // A callback registered after the cancellation runs at once on this thread, without its contexts, as in .NET.
+        internal CancellationTokenRegistration Register(Action<object> callback, object state, SynchronizationContext synchronizationContext, ExecutionContext executionContext)
         {
             bool invokeImmediately;
             CallbackRegistration registration = null;
@@ -326,7 +359,9 @@ namespace System.Threading
                     registration = new CallbackRegistration {
                         Callback = callback,
                         State = state,
-                        Active = true
+                        Active = true,
+                        SynchronizationContext = synchronizationContext,
+                        ExecutionContext = executionContext
                     };
                     _callbacks.Add(registration);
                 }
@@ -345,6 +380,24 @@ namespace System.Threading
             return new CancellationTokenRegistration(this, registration);
         }
 
+        // A context's Send may run the callback on another thread; the callback's thread is the executing one, so a
+        // callback that disposes its own registration does not wait for itself (.NET's ThreadIDExecutingCallbacks).
+        private void SendCallback(object state)
+        {
+            CallbackRegistration registration = (CallbackRegistration)state;
+            Monitor.Enter(_gate);
+            try
+            {
+                registration.ExecutingThread = Thread.CurrentThread;
+            }
+            finally
+            {
+                Monitor.Exit(_gate);
+            }
+
+            InvokeCallback(registration);
+        }
+
         internal void Unregister(CallbackRegistration registration)
         {
             if (registration == null)
@@ -360,6 +413,8 @@ namespace System.Threading
                     registration.Active = false;
                     registration.Callback = null;
                     registration.State = null;
+                    registration.SynchronizationContext = null;
+                    registration.ExecutionContext = null;
                     _callbacks.Remove(registration);
                 }
 

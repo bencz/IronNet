@@ -1,0 +1,119 @@
+-- validation
+ctor(-1): System.ArgumentOutOfRangeException: The initialCount argument must be non-negative and less than or equal to the maximumCount. (Parameter 'initialCount')
+Actual value was -1. [initialCount]
+ctor(2, 1): System.ArgumentOutOfRangeException: The initialCount argument must be non-negative and less than or equal to the maximumCount. (Parameter 'initialCount')
+Actual value was 2. [initialCount]
+ctor(0, 0): System.ArgumentOutOfRangeException: The maximumCount argument must be a positive number. If a maximum is not required, use the constructor without a maxCount parameter. (Parameter 'maxCount')
+Actual value was 0. [maxCount]
+ctor(-1, 0): System.ArgumentOutOfRangeException: The initialCount argument must be non-negative and less than or equal to the maximumCount. (Parameter 'initialCount')
+Actual value was -1. [initialCount]
+Release(0): System.ArgumentOutOfRangeException: The releaseCount argument must be greater than zero. (Parameter 'releaseCount')
+Actual value was 0. [releaseCount]
+Release(2) over the maximum: System.Threading.SemaphoreFullException: Adding the specified count to the semaphore would cause it to exceed its maximum count.
+count after the failed release: 1
+Wait(-5, None): System.ArgumentOutOfRangeException: The timeout must represent a value between -1 and Int32.MaxValue, inclusive. (Parameter 'millisecondsTimeout')
+Actual value was -5. [millisecondsTimeout]
+Wait(TimeSpan -2 ms): System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), or be non-negative. (Parameter 'timeout')
+Actual value was -00:00:00.0020000. [timeout]
+WaitAsync(-2, None): System.ArgumentOutOfRangeException: The timeout must represent a value between -1 and Int32.MaxValue, inclusive. (Parameter 'millisecondsTimeout')
+Actual value was -2. [millisecondsTimeout]
+WaitAsync(TimeSpan -2 ms): System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), or be non-negative. (Parameter 'timeout')
+Actual value was -00:00:00.0020000. [timeout]
+count after the rejected waits: 1
+Wait(-2) with a count: True
+Wait(-2) without a count: False
+Wait(TimeSpan.MaxValue) with a count: True
+Wait(0.5 ms) without a count: False
+WaitAsync(-2) without a count: Faulted System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), 0, or a positive integer less than or equal to the maximum allowed timer duration. (Parameter 'timeout')
+WaitAsync(TimeSpan.MaxValue) without a count: Faulted System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), 0, or a positive integer less than or equal to the maximum allowed timer duration. (Parameter 'timeout')
+WaitAsync(4294967295 ms) without a count: Faulted System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), 0, or a positive integer less than or equal to the maximum allowed timer duration. (Parameter 'timeout')
+Release with three abandoned waiters returns 0, count 0
+WaitAsync(TimeSpan.MaxValue) with a count: RanToCompletion True
+WaitAsync(-1.5 ms) is infinite: WaitingForActivation
+-- counts
+Wait(0): True, count 1
+Wait(TimeSpan.Zero): True, count 0
+Wait(0) on zero: False, count 0
+Wait(30) on zero: False, count 0
+Release() returns 0, count 1
+Release(2) returns 1, count 3
+Release() at the maximum: System.Threading.SemaphoreFullException: Adding the specified count to the semaphore would cause it to exceed its maximum count.
+WaitAsync() with a count: RanToCompletion True, count 2
+WaitAsync(0) with a count: RanToCompletion True, count 1
+WaitAsync(TimeSpan.Zero) with a count: RanToCompletion True, count 0
+WaitAsync(0) on zero: RanToCompletion False, count 0
+same completed task for true: True
+unbounded Release(int.MaxValue) returns 0, count 2147483647
+unbounded Release() past int.MaxValue: System.Threading.SemaphoreFullException: Adding the specified count to the semaphore would cause it to exceed its maximum count.
+-- canceled tokens
+Wait(canceled): System.OperationCanceledException: The operation was canceled.
+Wait(0, canceled): System.OperationCanceledException: The operation was canceled.
+count after the canceled waits: 1
+WaitAsync(canceled): Canceled System.Threading.Tasks.TaskCanceledException: A task was canceled.
+WaitAsync(0, canceled): Canceled System.Threading.Tasks.TaskCanceledException: A task was canceled.
+count after the canceled asynchronous waits: 1
+-- blocking waits
+blocked waiter acquired: True, count 0
+canceled blocked waiter: System.OperationCanceledException, token matches: True, count 0
+timed blocked waiter acquired: False
+-- asynchronous waits
+queued: WaitingForActivation WaitingForActivation WaitingForActivation WaitingForActivation
+Release() returns 0, count 0
+after one release: RanToCompletion WaitingForActivation
+Release() returns 0, count 0
+second: RanToCompletion True
+third: Canceled System.Threading.Tasks.TaskCanceledException: A task was canceled.
+fourth: Canceled System.Threading.Tasks.TaskCanceledException: A task was canceled.
+Release() after the cancellations returns 0, count 1
+timed out: RanToCompletion False
+timed out with TimeSpan: RanToCompletion False
+Release() after the timeout returns 0, count 1
+Release(2) returns 0, count 0
+batch: RanToCompletion RanToCompletion WaitingForActivation
+Release(3) returns 0, count 2
+batch: RanToCompletion
+continuation ran on the releasing thread: False
+-- AvailableWaitHandle
+same handle: True
+signaled with a count: True
+signaled at zero: False
+count after WaitOne: 0
+signaled after Release(2): True
+WaitAsync: RanToCompletion True, signaled: True
+WaitAsync: RanToCompletion True, signaled: False
+created at zero: False
+-- disposal
+Wait(): System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'System.Threading.SemaphoreSlim'.
+Wait(0): System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'System.Threading.SemaphoreSlim'.
+WaitAsync(): System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'System.Threading.SemaphoreSlim'.
+Release(): System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'System.Threading.SemaphoreSlim'.
+AvailableWaitHandle: System.ObjectDisposedException: Cannot access a disposed object.
+Object name: 'System.Threading.SemaphoreSlim'.
+CurrentCount: 1
+Dispose() again: ok
+-- contention
+rounds: 400 asynchronous, 150 blocking
+never more than the limit inside: True
+count at the end: 3
+-- Semaphore and Task.Delay
+Semaphore(-1, 1): System.ArgumentOutOfRangeException: initialCount ('-1') must be a non-negative value. (Parameter 'initialCount')
+Actual value was -1. [initialCount]
+Semaphore(0, 0): System.ArgumentOutOfRangeException: maximumCount ('0') must be a non-negative and non-zero value. (Parameter 'maximumCount')
+Actual value was 0. [maximumCount]
+Semaphore(2, 1): System.ArgumentException: The initial count for the semaphore must be greater than or equal to zero and less than the maximum count. []
+Semaphore.Release(0): System.ArgumentOutOfRangeException: releaseCount ('0') must be a non-negative and non-zero value. (Parameter 'releaseCount')
+Actual value was 0. [releaseCount]
+Semaphore.Release(2): System.Threading.SemaphoreFullException: Adding the specified count to the semaphore would cause it to exceed its maximum count.
+Semaphore.Release() returns 0
+Semaphore.Release() at the maximum: System.Threading.SemaphoreFullException: Adding the specified count to the semaphore would cause it to exceed its maximum count.
+new SemaphoreFullException(null): System.Threading.SemaphoreFullException: Adding the specified count to the semaphore would cause it to exceed its maximum count.
+SemaphoreFullException HResult: 80131501
+Task.Delay(-2): System.ArgumentOutOfRangeException: The value needs to be either -1 (signifying an infinite timeout), 0 or a positive integer. (Parameter 'millisecondsDelay') [millisecondsDelay]
+Task.Delay(TimeSpan -2 ms): System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), 0, or a positive integer less than or equal to the maximum allowed timer duration. (Parameter 'delay') [delay]
+Task.Delay(4294967295 ms): System.ArgumentOutOfRangeException: The value needs to translate in milliseconds to -1 (signifying an infinite timeout), 0, or a positive integer less than or equal to the maximum allowed timer duration. (Parameter 'delay') [delay]
+Task.Delay(3e9 ms): WaitingForActivation
+after the cancellation: Canceled System.Threading.Tasks.TaskCanceledException: A task was canceled.

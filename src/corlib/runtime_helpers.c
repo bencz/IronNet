@@ -4,6 +4,7 @@
  */
 
 #include "iron/corlib.h"
+#include "iron/exec.h"
 #include <string.h>
 
 static iron_bool type_contains_managed_references(const iron_runtime_type_t *type, iron_u32 depth)
@@ -233,4 +234,21 @@ iron_result_t icall_RuntimeHelpers_RunClassConstructorCore(iron_exec_context_t *
         result->type = IRON_VAL_VOID;
     }
     return iron_type_contains_generic_parameters(type) ? IRON_SUCCESS : iron_type_init_static(type, ctx);
+}
+
+/* RuntimeHelpers.TryEnsureSufficientExecutionStack(): whether the calling thread has the stack CoreCLR asks for to run
+ * an average .NET function (iron_exec_sufficient_execution_stack). */
+iron_result_t icall_RuntimeHelpers_TryEnsureSufficientExecutionStack(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_thread_context_t *thread;
+
+    (void)args;
+    (void)arg_count;
+    thread = ctx ? iron_exec_get_current_thread(ctx) : NULL;
+    if (!thread || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "RuntimeHelpers.TryEnsureSufficientExecutionStack requires a thread and a result slot");
+    }
+    result->type = IRON_VAL_I32;
+    result->value.i32 = iron_exec_sufficient_execution_stack(thread) ? 1 : 0;
+    return IRON_SUCCESS;
 }

@@ -1,0 +1,80 @@
+-- synchronous completion
+Empty: RanToCompletion completed=True faulted=False canceled=False exception=null
+Empty is CompletedTask: True
+Empty twice same: True
+Empty is Task<object>: False
+Value(5).Result: 5
+Value(-1) cached: True
+Value(0) cached: True
+Value(8) cached: True
+Value(9) cached: False
+Value(-2) cached: False
+Value(3) is FromResult(3): True
+Flag(true) cached: True True
+Flag(false) cached: True False
+true vs false: False
+Text(null) cached: True True
+Text("a") cached: False a
+FromResult<string>(null) cached: True
+FromResult<object>(null) cached: True
+AwaitCompleted: RanToCompletion completed=True faulted=False canceled=False exception=null
+AwaitCompleted result: 42
+GetAwaiter().GetResult(): 7
+Wait(0) on completed: True
+incomplete Wait(0): False WaitingForActivation
+-- failures
+ThrowSynchronously: Faulted completed=True faulted=True canceled=False exception=1 InvalidOperationException sync failure
+GetResult: InvalidOperationException 'sync failure'
+GetResult again same: True
+same as Exception.InnerException: True
+Wait: AggregateException(1: InvalidOperationException 'sync failure')
+Result: AggregateException(1: ArgumentException 'async failure')
+ThrowAfterYield: Faulted completed=True faulted=True canceled=False exception=1 ArgumentException async failure
+ChainFailure: FormatException 'deep failure'
+ChainFailure: Faulted completed=True faulted=True canceled=False exception=1 FormatException deep failure
+-- cancellation
+CancelSynchronously: Canceled completed=True faulted=False canceled=True exception=null
+GetResult: OperationCanceledException 'sync cancel'
+token kept: True
+GetResult again same: True
+Wait: AggregateException(1: TaskCanceledException 'A task was canceled.')
+CancelAfterYield: OperationCanceledException 'async cancel'
+Result: AggregateException(1: TaskCanceledException 'A task was canceled.')
+CancelAfterYield: Canceled completed=True faulted=False canceled=True exception=null
+TCS canceled: TaskCanceledException 'A task was canceled.'
+-- suspensions
+SumWithYields: 20100012
+SumWithYields: RanToCompletion completed=True faulted=False canceled=False exception=null
+Chain(20): 20
+parallel chains: 0 1 2 3 4 5 6 7 
+-- continuation order
+a before
+b before
+c before
+set results b a c
+step 0 on context True
+b after on context True
+a after on context True
+c after on context True
+step 1 on context True
+step 2 on context True
+awaits of one task: 7 107 207 307 407 
+first before
+second before
+third before
+second after on context True
+third after on context True
+first after on context True
+-- inline continuations
+completed by SetResult: True 42 same thread: True
+asynchronous result: 2 same thread: False
+chain of 5 completed by SetResult: True 5
+chain of 20: 20
+LongRunning: creationOptions
+-- struct state machine
+limit 0: RanToCompletion 0 cached True
+limit 25: 250 RanToCompletion
+-- value tasks
+sync: True True 42
+async: 15
+empty: True True

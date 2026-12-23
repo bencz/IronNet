@@ -63,13 +63,10 @@ static void load_method_body_lazily(iron_exec_context_t *ctx, iron_runtime_metho
     }
 }
 
-/* Managed calls nest native calls, so deep recursion exhausts the native stack before anything else; .NET treats a
- * stack overflow as fatal, and so does this check, made on every managed call. */
-static void ensure_call_stack_space(iron_thread_context_t *thread, const iron_method_body_t *body)
+/* The address below which a managed call overflows thread's native stack, computed on the first request (here is the
+ * caller's stack address); 1 when the stack's bounds are unknown. */
+static uintptr_t native_stack_limit(iron_thread_context_t *thread, uintptr_t here)
 {
-    uintptr_t here;
-
-    here = iron_thread_stack_address();
     if (thread->native_stack_limit == 0) {
         uintptr_t low;
 
@@ -83,12 +80,54 @@ static void ensure_call_stack_space(iron_thread_context_t *thread, const iron_me
                 reserve = IRON_NATIVE_STACK_RESERVE;
             }
             thread->native_stack_limit = low + reserve;
+            thread->native_stack_span = (iron_size)(here - thread->native_stack_limit);
         }
     }
+    return thread->native_stack_limit;
+}
 
-    if (here < thread->native_stack_limit || body->max_stack > thread->eval_stack.capacity - thread->eval_stack.size) {
+/* Managed calls nest native calls, so deep recursion exhausts the native stack before anything else; .NET treats a
+ * stack overflow as fatal, and so does this check, made on every managed call. It also measures what a call made by
+ * the thread's current old-interpreter frame took, into the running average native_call_bytes (weight 1/8, so a single
+ * unusually deep call, such as one through reflection or a type initializer, fades), and returns the native stack
+ * address. */
+static uintptr_t ensure_call_stack_space(iron_thread_context_t *thread, const iron_method_body_t *body)
+{
+    uintptr_t here = iron_thread_stack_address();
+    const iron_stack_frame_t *caller = thread->current_frame;
+
+    /* A call from IronIR code has the activation's native frames between it and the old frame. */
+    if (caller && caller != thread->ir_entry_frame && caller->native_stack > here) {
+        iron_size bytes = (iron_size)(caller->native_stack - here);
+
+        thread->native_call_bytes = thread->native_call_bytes == 0 ? bytes : thread->native_call_bytes - thread->native_call_bytes / 8u + bytes / 8u;
+    }
+    if (here < native_stack_limit(thread, here) || body->max_stack > thread->eval_stack.capacity - thread->eval_stack.size) {
         iron_fail_fast("Stack overflow.");
     }
+    return here;
+}
+
+iron_bool iron_exec_sufficient_execution_stack(iron_thread_context_t *thread)
+{
+    uintptr_t here = iron_thread_stack_address();
+    uintptr_t limit = native_stack_limit(thread, here);
+    iron_size calls = thread->native_call_bytes * IRON_EXEC_SUFFICIENT_CALLS;
+    iron_size margin = IRON_EXEC_SUFFICIENT_STACK;
+
+    if (calls > thread->native_stack_span / 2u) {
+        calls = thread->native_stack_span / 2u;
+    }
+    if (calls < thread->native_call_bytes * IRON_EXEC_GUARD_CALLS) {
+        calls = thread->native_call_bytes * IRON_EXEC_GUARD_CALLS;
+    }
+    if (calls > margin) {
+        margin = calls;
+    }
+    if (limit != 1 && (here < limit || here - limit < margin)) {
+        return IRON_FALSE;
+    }
+    return iron_ir_stack_sufficient(thread, IRON_EXEC_SUFFICIENT_STACK);
 }
 
 /* Builds the frame of an IL method and makes it the thread's current frame; on failure nothing is left allocated. */
@@ -223,7 +262,7 @@ iron_result_t iron_exec_method(iron_exec_context_t *ctx,
         if (ir && iron_ir_arguments_supported(ir, args, arg_count)) {
             iron_result_t ir_result;
 
-            ensure_call_stack_space(thread, method->body);
+            (void)ensure_call_stack_space(thread, method->body);
             ir_result = iron_ir_execute(thread, ir, args, arg_count, result);
             iron_exec_leave_execution_as(thread, prologue_acquired);
             return ir_result;
@@ -239,6 +278,7 @@ iron_result_t iron_exec_method(iron_exec_context_t *ctx,
         iron_bool cleanup_execution_acquired;
         iron_bool execution_acquired;
         iron_result_t frame_result;
+        uintptr_t native_stack;
         
         if (!thread) {
             iron_exec_leave_execution_as(thread, prologue_acquired);
@@ -248,8 +288,9 @@ iron_result_t iron_exec_method(iron_exec_context_t *ctx,
         /* Save current stack size - this is the "base" for this method call */
         stack_base = thread->eval_stack.size;
         
-        ensure_call_stack_space(thread, method->body);
+        native_stack = ensure_call_stack_space(thread, method->body);
         frame_result = enter_method_frame(ctx, thread, method, args, arg_count, &frame);
+        frame.native_stack = native_stack;
         iron_exec_leave_execution_as(thread, prologue_acquired);
         if (!IRON_RESULT_OK(frame_result)) {
             return frame_result;

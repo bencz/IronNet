@@ -11,6 +11,7 @@
 #include "../runtime/exec_internal.h"
 #include "array_layout.h"
 #include "gc_internal.h"
+#include "heap.h"
 #include "iron/atomic.h"
 #include "iron/thread.h"
 #include <limits.h>
@@ -71,10 +72,14 @@ iron_result_t iron_gc_init(iron_gc_t *gc, iron_exec_context_t *ctx,
     gc->collection_generation = 0;
     gc->next_collection_heap = gc->config.threshold;
     iron_pointer_set_init(&gc->live_objects, gc->allocator);
+    if (!iron_gc_heap_create(gc)) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "The managed heap cannot be created");
+    }
     if (gc->config.enable_finalization) {
         iron_result_t result = iron_gc_finalization_init(gc);
 
         if (!IRON_RESULT_OK(result)) {
+            (void)iron_gc_heap_destroy(gc);
             iron_pointer_set_destroy(&gc->live_objects);
             return result;
         }
@@ -86,14 +91,16 @@ void iron_gc_shutdown(iron_gc_t *gc)
 {
     iron_gc_header_t *obj, *next;
     iron_u32 freed_objects;
+    iron_u32 listed;
     
     if (!gc) return;
     
-    freed_objects = 0;
+    listed = 0;
     IRON_DEBUG_GC("GC shutdown started with %u tracked objects", gc->stats.object_count);
 
-    /* Free all objects */
-    for (obj = gc->all_objects; obj && freed_objects < gc->stats.object_count; obj = next) {
+    /* Free all objects: the heap's, then those allocated one by one (bounded by their count against a cyclic list) */
+    freed_objects = iron_gc_heap_destroy(gc);
+    for (obj = gc->all_objects; obj && listed < gc->stats.object_count; obj = next) {
         next = obj->next;
         IRON_TRACE_GC("GC shutdown object=%p next=%p size=%lu type=%s",
                       (void *)obj,
@@ -102,11 +109,12 @@ void iron_gc_shutdown(iron_gc_t *gc)
                       obj->type && obj->type->full_name ? obj->type->full_name : "<raw>");
         iron_monitor_destroy_object(gc->exec_ctx, IRON_GC_OBJECT(obj));
         iron_free(gc->allocator, obj, obj->size + sizeof(iron_gc_header_t));
-        freed_objects++;
+        listed++;
     }
     if (obj) {
-        IRON_ERROR_GC("GC allocation list is cyclic or corrupted after %u objects", freed_objects);
+        IRON_ERROR_GC("GC allocation list is cyclic or corrupted after %u objects", listed);
     }
+    freed_objects += listed;
     iron_monitor_destroy_types(gc->exec_ctx);
     
     iron_gc_handles_destroy(gc);
@@ -123,10 +131,23 @@ void iron_gc_shutdown(iron_gc_t *gc)
  * Object Allocation
  * ============================================================================ */
 
+/* Whether the heap stays within config.max_heap_size after charging bytes more. */
+static iron_bool gc_heap_has_room(const iron_gc_t *gc, iron_size bytes)
+{
+    return bytes <= gc->config.max_heap_size && gc->stats.current_heap_size <= gc->config.max_heap_size - bytes;
+}
+
+/* What an object of total_size bytes, header included, is charged: its cell when it gets one. */
+static iron_size gc_charge(iron_size total_size)
+{
+    return total_size <= IRON_GC_SMALL_LIMIT ? iron_gc_class_size(iron_gc_size_class(total_size)) : total_size;
+}
+
 static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size)
 {
     iron_gc_header_t *header;
     iron_size total_size;
+    iron_size charged;
     iron_bool finalizable;
     void *obj;
     
@@ -167,45 +188,47 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     iron_gc_collect_if_needed(gc);
 
     total_size = sizeof(iron_gc_header_t) + size;
-    if (gc->config.max_heap_size != 0 &&
-        (total_size > gc->config.max_heap_size || gc->stats.current_heap_size > gc->config.max_heap_size - total_size)) {
+    if (gc->config.max_heap_size != 0 && !gc_heap_has_room(gc, gc_charge(total_size))) {
         iron_gc_collect(gc);
-        if (total_size > gc->config.max_heap_size || gc->stats.current_heap_size > gc->config.max_heap_size - total_size) {
+        if (!gc_heap_has_room(gc, gc_charge(total_size))) {
             IRON_ERROR_GC("Managed heap limit reached while allocating %lu bytes", (unsigned long)total_size);
             gc->allocation_failed = IRON_TRUE;
             return NULL;
         }
     }
 
-    header = (iron_gc_header_t *)iron_alloc(gc->allocator, total_size);
-    if (!header) {
-        IRON_ERROR_GC("Failed to allocate %lu bytes", (unsigned long)total_size);
-        gc->allocation_failed = IRON_TRUE;
-        return NULL;
+    /* A cell of the heap when the object fits one; otherwise, or when the heap cannot grow, an allocation of its own,
+     * listed in all_objects and live_objects. */
+    header = total_size <= IRON_GC_SMALL_LIMIT ? iron_gc_heap_alloc(gc, total_size, &charged) : NULL;
+    if (header) {
+        obj = (void *)(header + 1);
+    } else {
+        header = (iron_gc_header_t *)iron_alloc(gc->allocator, total_size);
+        if (!header) {
+            IRON_ERROR_GC("Failed to allocate %lu bytes", (unsigned long)total_size);
+            gc->allocation_failed = IRON_TRUE;
+            return NULL;
+        }
+        memset(header, 0, total_size);
+        obj = (void *)(header + 1);
+        if (!iron_pointer_set_add(&gc->live_objects, obj)) {
+            iron_free(gc->allocator, header, total_size);
+            gc->allocation_failed = IRON_TRUE;
+            return NULL;
+        }
+        header->next = gc->all_objects;
+        gc->all_objects = header;
+        charged = total_size;
     }
-    
-    memset(header, 0, total_size);
     header->type = type;
     header->size = size;
-    header->flags = 0;
-    
-    obj = (void *)(header + 1);
-    if (!iron_pointer_set_add(&gc->live_objects, obj)) {
-        iron_free(gc->allocator, header, total_size);
-        gc->allocation_failed = IRON_TRUE;
-        return NULL;
-    }
-
-    /* Add to object list */
-    header->next = gc->all_objects;
-    gc->all_objects = header;
     if (finalizable) {
         iron_gc_finalization_register(gc, obj);
     }
     
     /* Update stats */
-    gc->stats.total_allocated += total_size;
-    gc->stats.current_heap_size += total_size;
+    gc->stats.total_allocated += charged;
+    gc->stats.current_heap_size += charged;
     gc->stats.object_count++;
     
     if (gc->stats.current_heap_size > gc->stats.peak_heap_size) {
@@ -473,28 +496,36 @@ const void *iron_array_get_const_data(const void *array)
 /* The header of object when it is a live managed object; NULL for anything else (type descriptors, native memory). */
 static iron_gc_header_t *gc_find_object_header(const iron_gc_t *gc, const void *object)
 {
-    if (!gc || !iron_pointer_set_contains(&gc->live_objects, object)) {
+    iron_gc_header_t *header;
+
+    if (!gc || !object) {
         return NULL;
+    }
+    header = iron_gc_heap_object_start(gc, object);
+    if (header || !iron_pointer_set_contains(&gc->live_objects, object)) {
+        return header;
     }
     return IRON_GC_HEADER(object);
 }
 
-/* Whether address lies in the size bytes of the object at start. One past the end counts only when the caller knows
- * the owner (include_end): an end pointer (a loop bound, an empty tail span) still belongs to the object it was derived
- * from, while an address found by search could as well be the start of the object that follows. */
-static iron_bool gc_address_in_object(uintptr_t start, iron_size size, uintptr_t address, iron_bool include_end)
+iron_bool iron_gc_is_heap_object(const iron_gc_t *gc, const void *object)
 {
-    if (address < start) {
-        return IRON_FALSE;
-    }
-    return include_end ? address - start <= size : address - start < size || address == start;
+    return gc_find_object_header(gc, object) != NULL;
+}
+
+/* Whether address lies in the size bytes of the object at start or just past them: a managed pointer may hold the
+ * address one past the last element of an array (ECMA-335 II.14.4.2, III.1.1.5.2). The next object's data starts after
+ * its header, so that address belongs to no other object. */
+static iron_bool gc_address_in_object(uintptr_t start, iron_size size, uintptr_t address)
+{
+    return address >= start && address - start <= size;
 }
 
 void *iron_gc_object_containing(const iron_gc_t *gc, void *owner, const void *address)
 {
     iron_gc_header_t *header = gc_find_object_header(gc, owner);
 
-    if (!header || !address || !gc_address_in_object((uintptr_t)owner, header->size, (uintptr_t)address, IRON_TRUE)) {
+    if (!header || !address || !gc_address_in_object((uintptr_t)owner, header->size, (uintptr_t)address)) {
         return NULL;
     }
     return owner;
@@ -504,14 +535,20 @@ void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *address)
 {
     iron_gc_header_t *header;
     uintptr_t candidate;
+    iron_bool in_heap;
+    void *object;
 
     if (!gc || !address) {
         return NULL;
     }
+    object = iron_gc_heap_object_at(gc, address, &in_heap);
+    if (object || in_heap) {
+        return object;
+    }
 
     candidate = (uintptr_t)address;
     for (header = gc->all_objects; header; header = header->next) {
-        if (gc_address_in_object((uintptr_t)IRON_GC_OBJECT(header), header->size, candidate, IRON_FALSE)) {
+        if (gc_address_in_object((uintptr_t)IRON_GC_OBJECT(header), header->size, candidate)) {
             return IRON_GC_OBJECT(header);
         }
     }
@@ -1087,6 +1124,23 @@ static void gc_scan(iron_gc_t *gc, const iron_gc_mark_entry_t *entry)
     gc_mark_value(gc, entry->object, type);
 }
 
+/* Scans a marked object again after the mark stack overflowed, and what that pushes. */
+static void gc_rescan(iron_gc_t *gc, iron_gc_header_t *header)
+{
+    iron_gc_mark_entry_t entry;
+
+    if (header->mark != gc->collection_generation || !header->type) {
+        return;
+    }
+    entry.object = IRON_GC_OBJECT(header);
+    entry.next_element = 0;
+    gc_scan(gc, &entry);
+    while (gc->mark_stack_count != 0) {
+        entry = gc->mark_stack[--gc->mark_stack_count];
+        gc_scan(gc, &entry);
+    }
+}
+
 /* Scans until the mark stack is empty. Objects marked while the stack could not grow are found again by a walk of the
  * heap that rescans every marked object; rescanning a scanned object only finds its children marked. */
 static void gc_drain(iron_gc_t *gc)
@@ -1103,18 +1157,9 @@ static void gc_drain(iron_gc_t *gc)
             return;
         }
         gc->mark_stack_overflowed = IRON_FALSE;
+        iron_gc_heap_for_each(gc, gc_rescan);
         for (header = gc->all_objects; header; header = header->next) {
-            if (header->mark == gc->collection_generation && header->type) {
-                iron_gc_mark_entry_t entry;
-
-                entry.object = IRON_GC_OBJECT(header);
-                entry.next_element = 0;
-                gc_scan(gc, &entry);
-                while (gc->mark_stack_count != 0) {
-                    entry = gc->mark_stack[--gc->mark_stack_count];
-                    gc_scan(gc, &entry);
-                }
-            }
+            gc_rescan(gc, header);
         }
     }
 }
@@ -1128,41 +1173,31 @@ void iron_gc_mark(iron_gc_t *gc, void *obj)
     gc_drain(gc);
 }
 
-/* ============================================================================
- * Sweep Phase
- * ============================================================================ */
-
 static void gc_sweep(iron_gc_t *gc)
 {
     iron_gc_header_t **prev = &gc->all_objects;
     iron_gc_header_t *obj = gc->all_objects;
     iron_size freed_size;
-    
+
     while (obj) {
         if (obj->mark != gc->collection_generation) {
-            /* Object is not marked - free it */
             iron_gc_header_t *dead = obj;
             void *dead_obj = (void *)(dead + 1);
             *prev = obj->next;
             obj = obj->next;
-            
             freed_size = dead->size + sizeof(iron_gc_header_t);
-            IRON_TRACE_GC("SWEEP FREE obj=%p type=%s size=%lu", dead_obj,
-                         dead->type ? dead->type->name : "<raw>",
-                         (unsigned long)freed_size);
             gc->stats.total_freed += freed_size;
             gc->stats.current_heap_size -= freed_size;
             gc->stats.object_count--;
-
             iron_monitor_destroy_object(gc->exec_ctx, dead_obj);
             iron_pointer_set_remove(&gc->live_objects, dead_obj);
             iron_free(gc->allocator, dead, freed_size);
         } else {
-            /* Object is alive - keep it */
             prev = &obj->next;
             obj = obj->next;
         }
     }
+    iron_gc_heap_sweep(gc);
 }
 
 /* ============================================================================
@@ -1237,17 +1272,9 @@ static void gc_visit_reference(void *gc, void **slot)
     iron_gc_mark((iron_gc_t *)gc, *slot);
 }
 
-/* A managed pointer may hold the address just past the last element of an array (ECMA-335 II.14.4.2, III.1.1.5.2).
- * The data of two objects never touch (each is preceded by its header), so the byte before such an address belongs
- * to that array only. */
 static void gc_visit_interior(void *gc, void *address)
 {
-    void *object = iron_gc_find_containing_object((iron_gc_t *)gc, address);
-
-    if (!object && address) {
-        object = iron_gc_find_containing_object((iron_gc_t *)gc, (const iron_u8 *)address - 1);
-    }
-    iron_gc_mark((iron_gc_t *)gc, object);
+    iron_gc_mark((iron_gc_t *)gc, iron_gc_find_containing_object((iron_gc_t *)gc, address));
 }
 
 static void gc_visit_value(void *gc, void *storage, iron_runtime_type_t *type)

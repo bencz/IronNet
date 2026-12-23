@@ -8,7 +8,7 @@ the test system are in [roadmap.md](roadmap.md) (Stage 0), and its known gaps in
 
 `ctest --preset <preset>` runs, for the build of that preset:
 
-- `iron.unit`: the native unit tests in `tests/test_main.c` (42 cases: platform helpers such as the local UTC offset,
+- `iron.unit`: the native unit tests in `tests/test_main.c` (45 cases: platform helpers such as the local UTC offset,
   allocators, the hash map, threads, a GC copy and a few interpreter control-flow paths). They load no PE file.
 - `managed.<Example>`: each program in `examples/`, run by `ironnet`. It passes when the program exits with code 0 and
   its standard output equals `examples/expected/<Example>.out`.
@@ -120,7 +120,8 @@ assembly, see `tools/ApiAudit/README.md`) and run the result on IronNet with our
 
 `tools/ApiAudit` lists the public and protected types and member signatures of the .NET Standard 2.0 reference that the
 corlib does not declare; [API-INVENTORY.md](API-INVENTORY.md) holds its last summary. It compares one direction only
-and does not check base types, interfaces, member flags or behavior.
+and does not check base types, interfaces, member flags or behavior. Its `--notices` option regenerates the list of
+imported corlib files in `THIRD-PARTY-NOTICES.md` (see `tools/ApiAudit/README.md`).
 
 ## Benchmarks
 
@@ -142,14 +143,28 @@ come from a `release` build; the measured baseline is in [review/perf-interprete
 | `m32` | GCC `-m32 -msse2 -mfpmath=sse` | same as `default` |
 | `nogoto` | Debug, `IRON_ENABLE_COMPUTED_GOTO=OFF`: the IronIR loop dispatches with its `switch` | same as `default` |
 | `cross-ppc64le`, `cross-ppc64`, `cross-s390x`, `cross-m68k`, `cross-aarch64` | GCC cross compiler for Linux on that CPU, tests under QEMU user emulation | not built yet: no target C library installed |
+| `cross-windows-x86_64`, `cross-windows-i686` | mingw-w64 cross compiler for Windows, tests under Wine | builds without warnings; under Wine every test passes on x86-64, see below |
 
 AddressSanitizer cannot run under an address-space limit (`ulimit -v`); bound it with
 `ASAN_OPTIONS=hard_rss_limit_mb=...` and a timeout instead.
 
 Clang builds the 32-bit x86 target too (`-m32`, i386) without warnings and without libatomic, and passes the tests.
-Windows is built with mingw-w64 for x86_64 and i686 (`-DCMAKE_SYSTEM_NAME=Windows
--DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc`, or `i686-w64-mingw32-gcc`) without warnings; the unit tests and the
-programs that were tried run under wine. MSVC, macOS and big-endian targets have not been built and run.
+MSVC, macOS and big-endian targets have not been built and run.
+
+### Windows builds under Wine
+
+The `cross-windows-*` presets use `cmake/toolchains/windows-mingw-x86_64.cmake` and `windows-mingw-i686.cmake`: the
+mingw-w64 compiler `<triple>-gcc` (`x86_64-w64-mingw32`, `i686-w64-mingw32`), its headers and libraries from
+`IRON_CROSS_SYSROOT` (default `/usr/<triple>/sys-root/mingw`, the Fedora mingw packages), and `wine` as
+`CMAKE_CROSSCOMPILING_EMULATOR`, in front of the native tests and of `ironnet.exe`. Wine uses its default prefix
+unless `WINEPREFIX` names another one. The corlib and the examples are built by the host's .NET SDK.
+
+State: both presets build the runtime, the host, the native tests, the corlib and the examples without warnings.
+Under Wine every CTest test passes on x86-64; on i686 the number, `Math` and stack-guard examples and the
+internal-call check pass, and the full suite has not been rerun since they were fixed. The transcendental functions of
+`Math` come from the platform's C library, on .NET too, so `MathFamilyTest` prints them with 15 significant digits.
+The native unit tests pass on both; Wine reserves at least 1 MiB for a thread's stack, whatever smaller size
+`CreateThread` asks for. The Windows backend has not run on real Windows, and MSVC has not built it.
 
 ### Cross builds under QEMU
 
@@ -170,4 +185,7 @@ target's glibc (headers, `crt1.o`, `libc`, `libpthread`, `libm`, `libatomic`), w
 programs (`-L`). m68k runs as a 68040 (`-cpu m68040`); its 64-bit atomics come from libatomic.
 
 State: with the cross compilers and QEMU installed but no target C library, the toolchain files configure up to the
-compiler check, which fails to link (`cannot find crt1.o`); nothing has been built or run for these targets.
+compiler check, which fails to link (`cannot find crt1.o`); nothing has been built or run for these targets. The
+examples whose results depend on byte order inside the runtime, and which are the first to run when a sysroot exists,
+are `ByteOrderTest.cs` and `SmallRefTest.cs` (managed pointers to `bool`, `byte`, `sbyte`, `short`, `ushort` and
+`char` locals and arguments in both engines).

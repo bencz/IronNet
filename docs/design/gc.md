@@ -1,12 +1,14 @@
 # The memory manager
 
-Status: **migration steps 1 to 4 are implemented** (section 13): `src/gc/gc.c` scans objects through per-type GC
-descriptors from an explicit mark stack and takes finalizers from the `Object.Finalize` vtable slot; statics are
-scanned from a registry of the types whose static data holds references, handles live in a chunked handle table
-(`src/gc/handles.c`), finalizers run on a finalizer thread (`src/gc/finalizer.c`, section 8), and only `src/gc`
-reads the object header (section 3.1). Everything else is **planned**; the rest of today's collector is described in
-[review/gc-memory.md](../review/gc-memory.md) (one list of `malloc`ed objects with 48-byte headers). This is the
-design of Stage 3 of the [roadmap](../roadmap.md), items 1 to 4: the first new collector, what it replaces, and the
+Status: **migration steps 1 to 4, 5a and 5b.1 are implemented** (section 13): `src/gc/gc.c` scans objects through
+per-type GC descriptors from an explicit mark stack and takes finalizers from the `Object.Finalize` vtable slot; statics
+are scanned from a registry of the types whose static data holds references, handles live in a chunked handle table
+(`src/gc/handles.c`), finalizers run on a finalizer thread (`src/gc/finalizer.c`, section 8), only `src/gc` reads the
+object header (section 3.1), the platform backends reserve, commit, decommit and release virtual memory (section 4.1),
+and objects up to 8 KiB live in the cells of a chunked small-object heap with O(1) lookups (`src/gc/heap.c`, sections
+4.2 to 4.4 and 4.7). Everything else is **planned**; the rest of today's collector is described in
+[review/gc-memory.md](../review/gc-memory.md) (48-byte headers; larger objects `malloc`ed one by one in a list). This is
+the design of Stage 3 of the [roadmap](../roadmap.md), items 1 to 4: the first new collector, what it replaces, and the
 order in which it lands.
 It was reviewed twice; section 15 records the decisions of the reviews. When a part is implemented, the text
 describing it becomes the description of the code and loses the "planned" label.
@@ -157,34 +159,44 @@ stack (`iron_gc_t.mark_stack`), and `gc_drain` pops and scans until the stack is
 elements at a time, the rest pushed back, so one large array does not grow the stack by its length. When the stack
 cannot grow, the object stays marked but unscanned and the drain rescans every marked object afterwards. This fixes
 H6 (marking recursed once per reference and overflowed the C stack on long lists; `iron.unit` marks a chain of
-1,000,000 arrays). Until step 5b, every reference the marker follows is validated in the `live_objects` pointer set;
-then by the exact check of section 4.4.
+1,000,000 arrays). Every reference the marker follows is validated by the exact check of section 4.4 for the objects
+of the small-object heap, and in the `live_objects` pointer set for the objects allocated one by one (step 5b.1).
 
 ## 4. The heap
 
 ### 4.1 Chunks and arenas
 
 The heap is made of **chunks** of 1 MiB (`IRON_GC_CHUNK_SIZE`), each aligned to its size, on every target. Chunks are
-carved from **arenas**: address ranges of several chunks (64 MiB on 64-bit targets, 16 MiB on 32-bit ones, the
-size a configuration field) reserved from the platform backend at once and committed chunk by chunk, so aligning a
-chunk costs nothing and a 32-bit address space is not fragmented by per-chunk over-reservation:
+carved from **arenas**: address ranges of several chunks (64 MiB on 64-bit targets, 16 MiB on 32-bit ones; a constant,
+`HEAP_ARENA_SIZE` in `src/gc/heap.c`, until it becomes a configuration field) reserved from the platform backend at once
+and committed chunk by chunk, so aligning a chunk costs nothing and a 32-bit address space is not fragmented by
+per-chunk over-reservation:
 
 ```c
-/* src/platform/<backend>: posix uses mmap (reserve PROT_NONE, commit with mprotect, decommit with madvise); windows
- * VirtualAlloc reserve and commit, VirtualFree decommit; the fallback chosen by cmake/IronPlatform.cmake where neither
- * exists uses aligned_alloc and clears what it hands out. */
+/* include/iron/platform.h, implemented in src/platform/posix and src/platform/windows (step 5a). */
 IRON_API void *iron_platform_reserve(iron_size size, iron_size alignment);
 IRON_API iron_bool iron_platform_commit(void *memory, iron_size size);
-IRON_API void iron_platform_decommit(void *memory, iron_size size);
+IRON_API iron_bool iron_platform_decommit(void *memory, iron_size size);
 IRON_API void iron_platform_release(void *memory, iron_size size);
 ```
 
-- Windows cannot trim a reservation, which is why arenas, not trimmed over-reservations, give the alignment.
-- **Zeroness is reported, not assumed**: `iron_platform_commit` tells whether the memory it commits reads as zero.
-  On Linux, decommitting with `madvise(MADV_DONTNEED)` makes the next commit zero; other POSIX systems decommit by
-  mapping `PROT_NONE` anonymous memory over the range (`mmap(MAP_FIXED)`), which also zeroes it; `MADV_FREE` is not
-  used; the `aligned_alloc` fallback cannot decommit and reports reused memory as not zero. Each block keeps a `zeroed`
-  flag from that report (section 4.5).
+- POSIX reserves with an inaccessible anonymous `mmap` (`PROT_NONE`, `MAP_ANONYMOUS`) of `size` plus
+  `alignment` minus a page and unmaps the head and the tail around the aligned range; commit is `mprotect` to read
+  and write; decommit maps a new inaccessible anonymous range over the old one (`MAP_FIXED`), which drops its pages on
+  every POSIX system; release is `munmap`. `cmake/IronPlatform.cmake` stops with an error when `sys/mman.h` has no
+  `MAP_ANONYMOUS`.
+- Windows cannot trim a reservation (`VirtualFree` releases only a whole reservation from its base), which is why
+  arenas, not per-chunk over-reservations, give the alignment: a larger reservation shows where an aligned range is
+  free, is released, and the aligned range is reserved in its place, retried a few times when another thread takes
+  it in between. Commit is `VirtualAlloc(MEM_COMMIT)`, decommit `VirtualFree(MEM_DECOMMIT)`, release
+  `VirtualFree(MEM_RELEASE)`.
+- **Committed memory reads as zero** on both backends: anonymous mappings are all bits zero (POSIX `mmap`), and
+  `MEM_COMMIT` guarantees zero on first access (`VirtualAlloc`); committing a range that is already committed is
+  outside the contract. A failed decommit leaves the range in an unknown state (a failed `MAP_FIXED` mapping may have
+  unmapped part of it); the heap then only releases it with its arena. Each block keeps a `zeroed` flag for the
+  blocks reused without a decommit (section 4.5).
+- A system without a virtual memory API (no target of section 11 today) would get a planned fallback over
+  `aligned_alloc` that cannot decommit and clears what it hands out.
 - Reservations whose end lies above the address width the build assumes (section 4.2) are refused and released.
 - 1 MiB is a multiple of the page sizes of the targets (4 KiB to 64 KiB, depending on the CPU and the kernel
   configuration).
@@ -216,19 +228,29 @@ typedef struct iron_gc_chunk {
 
 The heap's internals (chunk and block structures, the inline allocation fast path, the barrier) live in a private
 header under `src/gc`; the embedding API (`include/iron/gc.h`) keeps opaque types only, `iron_gc_handle_t` included.
-`iron_exec_context_t` embeds `iron_gc_t` by value and `iron_gc_init` is public today; with the new heap the context
-holds a pointer to a GC state private to `src/gc`, and `iron_gc_init` leaves the embedding API (step 5b).
+`iron_exec_context_t` embeds `iron_gc_t` by value and `iron_gc_init` is public today; the heap's state is already
+private (`iron_gc_t.heap` points to the `struct iron_gc_heap` of `src/gc/heap.c`); later the context holds a pointer
+to a GC state private to `src/gc` and `iron_gc_init` leaves the embedding API (planned).
+
+Implemented (step 5b.1, `src/gc/heap.c`): the top level has 65,536 entries on 64-bit targets and one on 32-bit ones,
+from the platform (`iron_platform_reserve` and `iron_platform_commit`), so entries never written cost no memory; the
+second-level tables are allocated when a chunk in their 4 GiB is first mapped. The address width is a constant (48
+bits on 64-bit targets), not a configure-time choice yet, and the three-level fallback does not exist: an arena whose
+end lies above the width is released, and objects are then allocated one by one. The chunk descriptor of today holds
+the 16 block descriptors of a small chunk only; the `kind` and the paged and large forms above are planned (step
+5b.2).
 
 ### 4.3 Blocks, size classes and cells
 
 A small chunk is cut into 16 **blocks** of 64 KiB; a block holds cells of one **size class**. A cell is the header plus
 the payload, rounded up to the class size.
 
-- Size classes, header included: 16 (32-bit only), 24, 32, 40, 48, 56, 64, then four classes per power of two (80,
-  96, 112, 128, 160, 192, 224, 256, 320, ...) up to 8 KiB: 34 classes on 64-bit targets, 35 on 32-bit ones. A request
-  just above a class boundary wastes just under 20% of its cell (65 bytes in an 80-byte cell waste 18.75%), about 25%
-  of the request; the average measured over the suite is part of step 5b's report. The class table and the
-  size-to-class table (one byte per 8 bytes of size up to 8 KiB) are constant data in `src/gc/size_classes.c`.
+- Size classes, header included: 16 (32-bit only), 24, 32, 40, 48, 56, 64, then four classes per power of two (80, 96,
+  112, 128, 160, 192, 224, 256, 320, ...) up to 8 KiB: 34 classes on 64-bit targets, 35 on 32-bit ones. A request just
+  above a class boundary above 64 bytes wastes just under 20% of its cell (65 bytes in an 80-byte cell waste 18.75%),
+  about 25% of the request; below 64 bytes a cell wastes at most 7 bytes; the average measured over the suite is part of
+  step 5b's report. The class table and the size-to-class table (one byte per 8 bytes of size up to 8 KiB) are constant
+  data in `src/gc/size_classes.c`.
 - Block metadata, in the chunk descriptor: class, cell size, cell count, the free list head, the bump pointer and
   limit of a fresh block, the `zeroed` flag, a **mark bitmap** (one bit per cell, at most 64 KiB / 16 / 8 = 512 bytes)
   and the owning thread while a thread allocates from it.
@@ -236,6 +258,12 @@ the payload, rounded up to the class size.
   marker, the sweep and the lookups tell live objects from free cells without an allocation bitmap.
 - The bitmap is an array of `uintptr_t` addressed by cell index (`index / bits`, `index % bits`), so its meaning does
   not depend on the host's byte order.
+- Implemented (step 5b.1) with the header of today (48 bytes on 64-bit targets, 24 on 32-bit ones): the build has the
+  tables of its pointer width (`iron_gc_class_sizes` and `iron_gc_size_classes`), whose classes below the header size
+  are never used until step 5c; a block descriptor keeps the class, cell size, reciprocal, cell count, the count of
+  cells handed out from its start (the bump position) and the free list. Until step 5c a free cell is told by
+  `IRON_GC_FREE_CELL` in the header's flags (tests still allocate objects without a type) and is linked through the
+  header's `next` field, and marks stay in the header; the bitmap comes with the two-word header.
 
 ### 4.4 Address to object in O(1)
 
@@ -257,13 +285,24 @@ Two lookups, both through the chunk map, replace `iron_gc_find_containing_object
      same retry happens before step 1 concludes "not in the heap", for an object ending at the end of a chunk whose
      successor is not mapped. A block whose size is not a whole number of cells has a tail: only the position equal to
      the block's cell count (the first byte after the last cell) maps back to the last cell; other tail addresses are
-     not objects. An address in the padding after a payload belongs to that object. The native test compares both
-     lookups with a brute-force scan for exact-fit cells, chunk ends and block tails.
+     not objects. An address in the padding after a payload belongs to that object.
   4. Paged chunk: the span that covers the page (`span_start[(address - base) >> 12]`); large chunk: the object of the
      span. The same end-pointer rule applies at span ends.
 
-`live_objects` and `all_objects` are deleted in step 5b: a type descriptor fails `iron_gc_object_start` (it is not in
-the heap), so the hash map is no longer needed to tell objects from descriptors.
+Implemented for the small-object heap (step 5b.1) as `iron_gc_heap_object_start` and `iron_gc_heap_object_at` in
+`src/gc/heap.c`, behind `gc_find_object_header`, `iron_gc_is_heap_object` and `iron_gc_find_containing_object`. The
+retry at `address - 1` accepts the last byte of a header, so the end pointer of an object with an empty payload (a
+48-byte cell on 64-bit targets, which equals its start) finds it; whether the heap owns an address that is not in a live
+cell is told by the byte before it alone, since a chunk's base may be the end of an object allocated one by one just
+below the chunk. `iron_gc_heap_object_start` locates the block from the header's last byte, so the payload of an empty
+object in the last cell of a block that its cells fill exactly (possible with the smaller header of step 5c) is found in
+its own block. `TEST(gc_heap_lookups)` checks, for 6,000 objects of exact-fit, padded, empty and large sizes, that every
+address from the payload to the end of the cell finds the object and no header address does; after a collection, that no
+address of a dead object's cell finds anything, that an end pointer whose cell is free finds nothing, and that reused
+cells come back cleared with the same lookups. The end of an object one by one at a chunk's base cannot be placed by a
+test and is covered by the rule above only. Objects allocated one by one (above 8 KiB, or when the heap cannot grow) are
+still validated in the `live_objects` pointer set and found by a walk of `all_objects`; both are deleted in step 5b.2,
+when every object is in a chunk and a type descriptor fails the exact check (it is not in the heap).
 
 ### 4.5 Thread-local allocation
 
@@ -335,6 +374,10 @@ Objects above 8 KiB (header included) are not in size classes:
 - Lazy sweeping is adopted only if pause measurements on large heaps demand it.
 - Mark bits are cleared per block when it is swept. Nothing allocates managed objects during a collection
   (finalizers run on their own thread afterwards, section 8), so no block is born with marks to fix.
+- Implemented (step 5b.1, `iron_gc_heap_sweep`), with the header's generation mark instead of bitmaps until step 5c:
+  each block in use rebuilds its free list in address order, dead cells get `IRON_GC_FREE_CELL` and a NULL type, a
+  block with no live cell goes back to the empty blocks, and a block with free cells to its class's available list.
+  Empty chunks stay committed until step 5b.2.
 
 ## 5. Allocation API
 
@@ -365,15 +408,15 @@ typedef struct iron_gc_root_visitor {
 } iron_gc_root_visitor_t;
 ```
 
-`reference` receives the slot's address, not its value, so a moving nursery can update it later. `interior` resolves
-the address to the object containing it, or to the array it ends (a managed pointer may hold the address just past
-an array's last element, ECMA-335 II.14.4.2 and III.1.1.5.2), and ignores addresses outside the heap (frame slots,
-statics, native memory). Until step 5b it resolves with `iron_gc_find_containing_object`, a walk of every object, so
-an enumerator that knows the owner reports it through `reference`; with the new heap it uses `iron_gc_object_at`
-(section 4.4). `value` receives value-type storage whose type holds references and marks through the type's
-descriptor, or its fields when it has none; the enumerator prepares the descriptor (`iron_gc_type_prepare`) when it
-translates the method. The callbacks run only during a collection and never allocate. `iron.unit` drives the three
-through the root scanner.
+`reference` receives the slot's address, not its value, so a moving nursery can update it later. `interior` resolves the
+address to the object containing it, or to the array it ends (a managed pointer may hold the address just past an
+array's last element, ECMA-335 II.14.4.2 and III.1.1.5.2), and ignores addresses outside the heap (frame slots, statics,
+native memory). It resolves with `iron_gc_find_containing_object`: O(1) for the objects of the small-object heap
+(section 4.4), a walk of the objects allocated one by one otherwise (those above 8 KiB until step 5b.2), so an
+enumerator that knows the owner reports it through `reference`. `value` receives value-type storage whose type holds
+references and marks through the type's descriptor, or its fields when it has none; the enumerator prepares the
+descriptor (`iron_gc_type_prepare`) when it translates the method. The callbacks run only during a collection and never
+allocate. `iron.unit` drives the three through the root scanner.
 
 ### 6.2 Frames of the old interpreter
 
@@ -517,13 +560,15 @@ when `enable_finalization` is set.
   lock, skips an object suppressed after it was queued (as .NET does), and gives up the execution lock while the
   queue is empty. A finalizer that blocks delays only the finalizers after it: collections and other threads go on.
   An exception escaping a finalizer ends the process as an unhandled exception does on .NET.
-- **Shutdown**: `iron_gc_finalizer_stop` sets the stop flag, wakes the thread and joins it. As on .NET at exit, the
-  finalizer that is running completes and the queued ones do not run (`examples/FinalizerAtExitTest.cs`); a
-  finalizer that never returns blocks the exit, as it blocks the exit of a .NET process (checked with a probe). The
-  host calls it on every exit path of `iron_host_run`, after `iron_exec_wait_foreground_threads` when `Main`
-  returned, before it chooses between abandoning and destroying the context; `iron_exec_destroy` calls it again
-  before it destroys the threads, a no-op once the thread has stopped. `iron.contexts` (`tests/test_contexts.c`) runs
-  `examples/FinalizerTest.cs` in two contexts in turn in one process.
+- **Shutdown**: `iron_gc_finalizer_stop` sets the stop flag, wakes the thread and joins it. As on .NET when `Main`
+  returns, the finalizer that is running completes and the queued ones do not run (`examples/FinalizerAtExitTest.cs`); a
+  finalizer that never returns blocks the exit, as it blocks the exit of a .NET process (checked with a probe). An
+  unhandled exception in `Main` ends the process at once in `iron_exec_fail_unhandled`, without waiting for the running
+  finalizer, as on .NET (`examples/fatal/FinalizerAtFailedExitTest.cs`). The host calls it on every exit path of
+  `iron_host_run` (also when execution fails with a runtime error rather than a managed exception), after
+  `iron_exec_wait_foreground_threads` when `Main` returned, before it chooses between abandoning and destroying the
+  context; `iron_exec_destroy` calls it again before it destroys the threads, a no-op once the thread has stopped.
+  `iron.contexts` (`tests/test_contexts.c`) runs `examples/FinalizerTest.cs` in two contexts in turn in one process.
 - **`GC.WaitForPendingFinalizers`** (`iron_gc_wait_for_pending_finalizers`): while objects are queued or a finalizer
   runs, starts the thread if needed, gives up the execution lock and waits until the finalizer thread goes idle again
   (an idle generation counter under the finalization mutex, so no wake-up is lost). Called on the finalizer thread,
@@ -577,7 +622,7 @@ place when generational collection comes (roadmap Stage 3 item 5):
 | libatomic | 32-bit targets whose 64-bit atomics are library calls | not needed by the collector |
 | page size | 4 KiB to 64 KiB | chunks of 1 MiB are a multiple; the 4 KiB pages of paged chunks are the collector's own unit; decommit works on whole system pages |
 | address width | 48 bits on most 64-bit systems (57 with five-level paging), 32 bits | the chunk map's top level is sized at configure time; a three-level map is the fallback |
-| no virtual memory API | other POSIX systems, embedded | the `aligned_alloc` fallback of section 4.1 |
+| no virtual memory API | embedded systems (none supported today) | the planned `aligned_alloc` fallback of section 4.1 |
 
 ## 12. Debugging aids
 
@@ -591,7 +636,14 @@ place when generational collection comes (roadmap Stage 3 item 5):
   II.10.7 and CoreCLR's class loader before it lands, so the verification above never sees such a slot.
 - AddressSanitizer: chunks come from the backend, not from `malloc`, so ASan does not see individual cells. Debug and
   sanitizer builds poison free cells with the ASan interface when the compiler backend reports it available
-  (`iron/compiler.h`, a feature macro chosen at configure time) and have a standard no-op fallback.
+  (`iron/compiler.h`, a feature macro chosen at configure time) and have a standard no-op fallback (planned).
+- LeakSanitizer scans `malloc`ed blocks, globals and stacks, not mapped memory, so a monitor or native memory that
+  only an object in a cell refers to looked leaked when a context is abandoned with background threads running.
+  Implemented: the heap registers the chunk map's top level and every arena as root regions
+  (`iron_gc_leak_roots_add`), in `src/gc/leak_roots_lsan.c` when `__lsan_register_root_region` links with the
+  build's C flags, and in the no-op `src/gc/leak_roots_none.c` otherwise (`iron_leak_roots_source` in
+  `cmake/IronPlatform.cmake` chooses the file). Free cells keep their old payload, so a native block that only a dead
+  object referred to is not reported as leaked.
 
 ## 13. Migration plan
 
@@ -613,12 +665,17 @@ updates this document and gc-memory.md, and reports benchmark numbers before and
    `iron_gc_get_size` (requests to the execution core and the corlib engineer); no behavior change. Done, with the
    monitor of a type descriptor moved into the descriptor (H10, `examples/TypeLockTest.cs`).
 5. **The new heap**, in three changes:
-   a. the platform functions of section 4.1 in both backends and the fallback, with native tests;
-   b. arenas, chunk map, size classes, blocks with side mark bits, eager sweep, paged and large chunks, both lookups of
-      section 4.4 (with native tests of the end-pointer cases against a brute-force scan), keeping today's header
-      fields; `all_objects` deleted;
+   a. the platform functions of section 4.1 in both backends, with native tests. Done
+      (`TEST(platform_virtual_memory)`; the Windows backend run under Wine only);
+   b. in two changes, keeping today's header fields and its generation mark:
+      1. arenas, the chunk map, size classes, small chunks of blocks with free lists, the eager sweep, and both lookups
+         of section 4.4 for objects up to 8 KiB (`TEST(gc_heap_lookups)`); larger objects stay allocated one by one.
+         Done (`src/gc/heap.c`, `src/gc/size_classes.c`);
+      2. paged and large chunks, decommitting empty chunks beyond the retained ones; `all_objects` and `live_objects`
+         deleted;
    c. after step 4 and H10 (managed `RuntimeType`, or accessors and the monitor rejecting non-heap references, section
-      3.1): the two-word header, `live_objects` deleted, `iron_domain_is_type_descriptor` replaced by the chunk map.
+      3.1): the two-word header, with free cells told by a NULL type and marks in side bitmaps per block, and
+      `iron_domain_is_type_descriptor` replaced by the chunk map.
 6. **Thread-local allocation** (section 4.5) with `iron_gc_thread_t` on the thread context (execution core), the
    per-type allocation class, and the `_on(thread)` entry points used by the interpreters' allocation sites.
 7. **Precise IR roots**: the three-callback visitor (section 6.1), as IronIR translates methods with reference
@@ -644,8 +701,8 @@ Requests go through the coordinator.
 - **Corlib**: `GC.CollectionCount`, `GC.GetTotalAllocatedBytes` over the internal calls this design adds;
   `Object.GetHashCode` mixed from the address; a managed `RuntimeType` (H10). Done: `GC.WaitForPendingFinalizers`,
   `WeakReference`, `WeakReference<T>`, `GCHandle`, the header accessors in `src/corlib/object.c`.
-- **Platform** (this area): the functions of section 4.1 in both backends and the fallback, chosen by
-  `cmake/IronPlatform.cmake`.
+- **Platform** (this area): the fallback of section 4.1, if a target without a virtual memory API is supported. Done:
+  the functions of section 4.1 in the POSIX and Windows backends.
 
 ## 15. Decisions of the design reviews
 
@@ -657,7 +714,7 @@ Requests go through the coordinator.
 - Descriptors and finalizers are prepared outside collections; the marker never allocates for them and never skips an
   object (sections 3.3 and 3.5).
 - An exact object-start check for every reference followed, separate from the interior lookup; end pointers of
-  exact-fit cells, chunk ends and block tails (section 4.4); `live_objects` deleted in step 5b.
+  exact-fit cells, chunk ends and block tails (section 4.4); `live_objects` deleted in step 5b.2.
 - H10: a managed `RuntimeType`, or accessors and a monitor that handle type descriptors, before the header shrink;
   the chunk map replaces `iron_domain_is_type_descriptor` only for values known to be managed references, untrusted
   handles keep the exact check (section 3.1).
@@ -672,8 +729,9 @@ Requests go through the coordinator.
   Registration counts follow CoreCLR (one `NO_FINALIZE` flag, one entry per registration), as the .NET probes showed.
 - Per-type allocation class set only when the finalizer is known, budget per block, a fast path that only bumps over
   zeroed cells, and the slow path for swept blocks, arrays and strings (section 4.5).
-- Arenas instead of per-chunk over-reservation; zeroness reported by commit, `aligned_alloc` plus clearing for the
-  fallback; a `zeroed` flag per block (section 4.1). Page-rounded charging and decommitted tails for large objects;
+- Arenas instead of per-chunk over-reservation; committed memory reads as zero on both backends (decommit by a
+  `MAP_FIXED` remapping on every POSIX system), `aligned_alloc` plus clearing for a fallback only if a target needs
+  one; a `zeroed` flag per block (section 4.1). Page-rounded charging and decommitted tails for large objects;
   own reservations for objects larger than an arena (section 4.6).
 - Heap internals in a private header and an opaque GC state behind a pointer in the context (section 4.2); 64-bit
   statistics counters under one lock (section 7); step 5 split in three (section 13).

@@ -25,12 +25,21 @@ namespace System.Runtime.CompilerServices
                     throw new ArgumentNullException("continuation");
                 }
 
-                new AsyncContinuation(continuation, true).Schedule();
+                // As in .NET's YieldAwaiter, only the thread-pool path flows the ExecutionContext: a continuation posted to
+                // a SynchronizationContext runs without it.
+                SynchronizationContext current = SynchronizationContext.Current;
+                bool posted = current != null && current.GetType() != typeof(SynchronizationContext);
+                new AsyncContinuation(continuation, true, !posted).Schedule();
             }
 
             public void UnsafeOnCompleted(Action continuation)
             {
-                OnCompleted(continuation);
+                if (continuation == null)
+                {
+                    throw new ArgumentNullException("continuation");
+                }
+
+                new AsyncContinuation(continuation, true, false).Schedule();
             }
         }
     }

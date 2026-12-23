@@ -28,9 +28,11 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
 - **Monitors are fat-only.** Each locked object gets a malloc'd mutex plus two condvars, behind a global lookup lock,
   and the GIL is dropped and retaken even when uncontended. `Wait` reports "signaled" after a timeout; misuse errors
   kill the process instead of throwing.
-- **Absent from the area:** `Volatile`, `SpinWait`, the `*Slim` primitives, `WaitAny`/`WaitAll`, `Interrupt`,
-  `TaskScheduler`, `ExecutionContext`, and safepoints (section 3). The thread pool and timers are managed corlib code;
-  finalizers run on a runtime finalizer thread ([design/gc.md](../design/gc.md) section 8).
+- **Absent from the area:** `Volatile`, `SpinWait`, the `*Slim` primitives other than `SemaphoreSlim`,
+  `WaitAny`/`WaitAll`, `Interrupt`, `TaskScheduler`, and safepoints (section 3). The thread pool and timers are managed
+  corlib code; finalizers run on a runtime finalizer thread ([design/gc.md](../design/gc.md) section 8).
+  `ExecutionContext` and `AsyncLocal<T>` are ported from dotnet/runtime and flow at `Thread.Start`, `QueueUserWorkItem`,
+  tasks, awaits, timers and `CancellationToken.Register`.
 - **Platform layer is small and sound.** The build selects one OS backend (`src/platform/posix`, `windows`) and one
   compiler backend (`gnu`, `msvc`); the Windows backend compiles and runs with mingw for both word sizes. The LE readers
   are inline, byte-wise and correct on every byte order and alignment. Weak spots: every atomic is seq_cst, and timed
@@ -241,12 +243,13 @@ Checked with `tools/ApiAudit` against .NET Standard 2.0. `ThreadPool` queueing, 
 
 **Thread**
 - `Priority` has no effect. Absent: `ThreadState` (and its enum), `Interrupt`, `ThreadInterruptedException`, `Yield`,
-  `SpinWait`, `MemoryBarrier`, `VolatileRead`/`VolatileWrite`, `IsThreadPoolThread`, the `maxStackSize` constructors,
-  `ExecutionContext`, data slots, apartment state, `Abort`/`ResetAbort`/`Suspend`/`Resume` (which throw
-  `PlatformNotSupportedException` on .NET), `ThreadAbortException`, `ThreadStartException`,
-  `ThreadExceptionEventArgs`/`Handler`, `Begin`/`EndCriticalRegion`, `Begin`/`EndThreadAffinity`, `CurrentPrincipal`,
-  `GetDomain`/`GetDomainID`.
-- Native thread name, CPU count and stack size are never applied.
+  `SpinWait`, `MemoryBarrier`, `VolatileRead`/`VolatileWrite`, `IsThreadPoolThread`, data slots,
+  apartment state, `Abort`/`ResetAbort`/`Suspend`/`Resume` (which throw `PlatformNotSupportedException` on .NET),
+  `ThreadAbortException`, `ThreadStartException`, `ThreadExceptionEventArgs`/`Handler`, `Begin`/`EndCriticalRegion`,
+  `Begin`/`EndThreadAffinity`, `CurrentPrincipal`, `GetDomain`/`GetDomainID`.
+- Native thread name and CPU count are never applied. The `maxStackSize` constructors set the thread's stack size
+  (`iron_thread_set_max_stack_size`), which `iron_thread_start` applies, rounded up to the page size and the system's
+  minimum (`TEST(thread_stack_size)`).
 
 **Volatile and prefixes**
 - The whole `Volatile` class.
@@ -257,9 +260,9 @@ Checked with `tools/ApiAudit` against .NET Standard 2.0. `ThreadPool` queueing, 
   `SafeWaitHandle`, `InvalidHandle`; named `EventWaitHandle`, `Mutex` and `Semaphore` with `OpenExisting` and
   `TryOpenExisting`; `AbandonedMutexException`, `SemaphoreFullException`, `WaitHandleCannotBeOpenedException`,
   `WaitHandleExtensions`.
-- `SpinWait`, `SpinLock`, `SemaphoreSlim`, `ManualResetEventSlim`, `ReaderWriterLockSlim`, `ReaderWriterLock` (with
-  `LockCookie`), `LockRecursionPolicy`, `LockRecursionException`, `CountdownEvent`, `Barrier`,
-  `BarrierPostPhaseException`, `ThreadLocal<T>`, `LazyInitializer`.
+- `SpinWait`, `SpinLock`, `ManualResetEventSlim`, `ReaderWriterLockSlim`, `ReaderWriterLock` (with `LockCookie`),
+  `LockRecursionPolicy`, `LockRecursionException`, `CountdownEvent`, `Barrier`, `BarrierPostPhaseException`,
+  `ThreadLocal<T>`, `LazyInitializer`.
 
 **Scheduling**
 - `ThreadPool.RegisterWaitForSingleObject` and `UnsafeRegisterWaitForSingleObject` (with `RegisteredWaitHandle` and
@@ -271,8 +274,7 @@ Checked with `tools/ApiAudit` against .NET Standard 2.0. `ThreadPool` queueing, 
   `TaskCreationOptions`, `Start(TaskScheduler)`, `RunSynchronously(TaskScheduler)`, `Id`, `CurrentId`,
   `CreationOptions`, `Factory`, `Dispose`, and the `ContinueWith` overloads with options or a scheduler; most of
   `Task<T>`'s constructors and `ContinueWith` overloads.
-- `ExecutionContext`, `AsyncFlowControl`, `ContextCallback`, `AsyncLocal<T>`, `CompressedStack`,
-  `HostExecutionContext`.
+- `CompressedStack` and `HostExecutionContext`.
 - `SynchronizationContext` wait notification (`Wait`, `WaitHelper`, `IsWaitNotificationRequired`,
   `SetWaitNotificationRequired`); the `CancellationToken.Register` overloads taking
   `Action<object, CancellationToken>`; `CancellationTokenSource.Dispose(bool)`.

@@ -40,12 +40,12 @@ namespace System.Runtime.CompilerServices
 
             public void OnCompleted(Action continuation)
             {
-                _value.OnCompleted(continuation, _continueOnCapturedContext);
+                _value.OnCompleted(continuation, _continueOnCapturedContext, true);
             }
 
             public void UnsafeOnCompleted(Action continuation)
             {
-                _value.OnCompleted(continuation, _continueOnCapturedContext);
+                _value.OnCompleted(continuation, _continueOnCapturedContext, false);
             }
         }
     }
@@ -86,12 +86,12 @@ namespace System.Runtime.CompilerServices
 
             public void OnCompleted(Action continuation)
             {
-                _value.OnCompleted(continuation, _continueOnCapturedContext);
+                _value.OnCompleted(continuation, _continueOnCapturedContext, true);
             }
 
             public void UnsafeOnCompleted(Action continuation)
             {
-                _value.OnCompleted(continuation, _continueOnCapturedContext);
+                _value.OnCompleted(continuation, _continueOnCapturedContext, false);
             }
         }
     }

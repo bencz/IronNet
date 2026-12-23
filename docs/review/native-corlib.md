@@ -9,7 +9,7 @@ KB static array alive; above the 512 KB threshold, which did not adapt then, eve
 
 ## 1. Summary
 
-The native corlib is small (about 8.8K lines, 246 registered icalls) and defensively written against overflow, alignment
+The native corlib is small (about 9.0K lines, 247 registered icalls) and defensively written against overflow, alignment
 and endianness at the local level (memcpy field access, LE decoding in `InitializeArray` and metadata strings). I found
 no big-endian or strict-alignment bug in these files.
 
@@ -180,8 +180,11 @@ It is not safe or compatible yet. Top risks:
 ## 3. Missing features vs the .NET Standard 2.0 contract
 
 - **Numbers**: formatting and parsing are managed (ported from .NET) over two native digit primitives in `floating.c`
-  and `int32.c`; `Decimal` arithmetic is managed (`DecCalc`). `Enum` is managed over five small calls in `enum.c`
-  that read the literal fields, the flags attribute and the bits of a boxed value, and box a value.
+  and `int32.c`. `floating.c` computes exact decimal expansions with its own base-10^9 integers, so its digits do not
+  depend on the C library's rounding (msvcrt's `printf` is not exact past 17 digits); parsing corrects `strtod`'s
+  result against the exact rounding interval (`examples/FloatingShortestTest.cs` passes under Wine). `Decimal`
+  arithmetic is managed (`DecCalc`). `Enum` is managed over five small calls in `enum.c` that read the literal fields,
+  the flags attribute and the bits of a boxed value, and box a value.
 - **String (native side)**: `GetPinnableReference`.
 - **Console**: `ReadKey`, `KeyAvailable`, colours, `IsOutputRedirected` (needs `isatty` in the platform layer).
 - **Environment**: `GetEnvironmentVariable(s)`, `GetCommandLineArgs`, `CurrentDirectory` (crashes), `GetFolderPath`,
@@ -199,8 +202,7 @@ It is not safe or compatible yet. Top risks:
   - `StructureToPtr`, `PtrToStructure`, `OffsetOf`, `Read*/Write*`, `Copy` for non-byte arrays.
   - `AllocCoTaskMem`, `ReAllocHGlobal`, `GetFunctionPointerForDelegate`, `GetDelegateForFunctionPointer`,
     `PtrToStringUTF8`, length-taking `PtrToString*`.
-- **RuntimeHelpers**: `Equals`, `GetObjectValue`, `EnsureSufficientExecutionStack`,
-  `GetUninitializedObject`.
+- **RuntimeHelpers**: `Equals`, `GetObjectValue`, `GetUninitializedObject`.
 - **Array**: `long` index overloads, `ConstrainedCopy`, a native `IndexOf` fast path, `Buffer.BlockCopy`/`MemoryCopy`.
 
 ## 4. Redesign recommendations

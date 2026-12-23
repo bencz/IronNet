@@ -40,12 +40,20 @@ static DWORD WINAPI thread_proc(LPVOID parameter)
     return 0;
 }
 
-iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *arg)
+iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *arg, iron_size stack_size)
 {
     thread_shared_state_t *state;
+    SYSTEM_INFO info;
 
     if (!thread || !fn) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid thread or entry point");
+    }
+    /* With STACK_SIZE_PARAM_IS_A_RESERVATION, stack_size is the stack's reservation and the commit stays the
+     * executable's default (learn.microsoft.com, "Thread Stack Size"). The system rounds the reservation up: a size
+     * whose rounding to the allocation granularity would overflow is refused here. */
+    GetSystemInfo(&info);
+    if (stack_size > (iron_size)-1 - (info.dwAllocationGranularity - 1u)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread stack size out of range");
     }
 
     memset(thread, 0, sizeof(*thread));
@@ -58,7 +66,7 @@ iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *
     state->argument = arg;
     state->result = NULL;
     state->references = 2;
-    thread->handle = CreateThread(NULL, 0, thread_proc, state, 0, NULL);
+    thread->handle = CreateThread(NULL, stack_size, thread_proc, state, stack_size != 0 ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0, NULL);
     if (!thread->handle) {
         free(state);
         return IRON_ERROR(IRON_ERR_THREAD_CREATE, "CreateThread failed");

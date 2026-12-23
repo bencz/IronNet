@@ -224,6 +224,7 @@ extern iron_result_t icall_Type_MakeByRefTypeCore(iron_exec_context_t*, iron_sta
 /* runtime_helpers.c */
 extern iron_result_t icall_RuntimeHelpers_InitializeArray(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 extern iron_result_t icall_RuntimeHelpers_RunClassConstructorCore(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
+extern iron_result_t icall_RuntimeHelpers_TryEnsureSufficientExecutionStack(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
 
 /* threading.c */
 extern iron_result_t icall_Interlocked_Increment_Int32(iron_exec_context_t*, iron_stack_value_t*, iron_u32, iron_stack_value_t*);
@@ -519,6 +520,7 @@ static const icall_entry_t g_icall_table[] = {
     /* System.Runtime.CompilerServices.RuntimeHelpers */
     { "System.Runtime.CompilerServices.RuntimeHelpers", "InitializeArray", "System.Array,System.RuntimeFieldHandle", icall_RuntimeHelpers_InitializeArray },
     { "System.Runtime.CompilerServices.RuntimeHelpers", "RunClassConstructorCore", "System.Type", icall_RuntimeHelpers_RunClassConstructorCore },
+    { "System.Runtime.CompilerServices.RuntimeHelpers", "TryEnsureSufficientExecutionStack", "", icall_RuntimeHelpers_TryEnsureSufficientExecutionStack },
 
     /* System.Threading.Interlocked */
     { "System.Threading.Interlocked", "Increment", "System.Int32&", icall_Interlocked_Increment_Int32 },
@@ -539,7 +541,7 @@ static const icall_entry_t g_icall_table[] = {
 
     /* System.Threading.Thread */
     { "System.Threading.Thread", "Sleep", "System.Int32", icall_Thread_Sleep },
-    { "System.Threading.Thread", "StartInternal", "System.Delegate,System.Object,System.Boolean,System.Boolean", icall_Thread_StartInternal },
+    { "System.Threading.Thread", "StartInternal", "System.Delegate,System.Boolean,System.Int32", icall_Thread_StartInternal },
     { "System.Threading.Thread", "GetIsBackgroundCore", "", icall_Thread_GetIsBackgroundCore },
     { "System.Threading.Thread", "SetIsBackgroundCore", "System.Boolean", icall_Thread_SetIsBackgroundCore },
     { "System.Threading.Thread", "GetIsAliveInternal", "", icall_Thread_GetIsAliveInternal },

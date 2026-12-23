@@ -3,7 +3,7 @@
 // Origin: https://github.com/dotnet/runtime, tag v10.0.0,
 // src/libraries/System.Private.CoreLib/src/System/Globalization/CultureInfo.cs and CultureData.cs (adapted for IronNet:
 // globalization-invariant mode with predefined cultures only, so the invariant culture is the only culture; the current
-// culture is stored per Thread and does not flow with async calls).
+// cultures live in fields of the Thread instead of thread-static fields).
 
 using System.Threading;
 
@@ -17,6 +17,11 @@ namespace System.Globalization
         private static readonly CultureInfo s_InvariantCultureInfo = new CultureInfo(true, false);
         private static CultureInfo s_DefaultThreadCurrentCulture;
         private static CultureInfo s_DefaultThreadCurrentUICulture;
+
+        // The current cultures flow with the ExecutionContext: setting one sets these AsyncLocal values, and their change
+        // handlers keep the thread's fields, which the getters read, in step with the context the thread runs.
+        private static AsyncLocal<CultureInfo> s_asyncLocalCurrentCulture;
+        private static AsyncLocal<CultureInfo> s_asyncLocalCurrentUICulture;
 
         internal readonly bool _isInherited;
         private readonly bool _useUserOverride;
@@ -78,7 +83,11 @@ namespace System.Globalization
             set
             {
                 ArgumentNullException.ThrowIfNull(value);
-                Thread.CurrentThread._currentCulture = value;
+                if (s_asyncLocalCurrentCulture == null)
+                {
+                    Interlocked.CompareExchange(ref s_asyncLocalCurrentCulture, new AsyncLocal<CultureInfo>(AsyncLocalSetCurrentCulture), null);
+                }
+                s_asyncLocalCurrentCulture.Value = value;
             }
         }
 
@@ -88,8 +97,22 @@ namespace System.Globalization
             set
             {
                 ArgumentNullException.ThrowIfNull(value);
-                Thread.CurrentThread._currentUICulture = value;
+                if (s_asyncLocalCurrentUICulture == null)
+                {
+                    Interlocked.CompareExchange(ref s_asyncLocalCurrentUICulture, new AsyncLocal<CultureInfo>(AsyncLocalSetCurrentUICulture), null);
+                }
+                s_asyncLocalCurrentUICulture.Value = value;
             }
+        }
+
+        private static void AsyncLocalSetCurrentCulture(AsyncLocalValueChangedArgs<CultureInfo> args)
+        {
+            Thread.CurrentThread._currentCulture = args.CurrentValue;
+        }
+
+        private static void AsyncLocalSetCurrentUICulture(AsyncLocalValueChangedArgs<CultureInfo> args)
+        {
+            Thread.CurrentThread._currentUICulture = args.CurrentValue;
         }
 
         public static CultureInfo InstalledUICulture => s_InvariantCultureInfo;

@@ -75,6 +75,8 @@ set(IRON_SOURCES
     src/gc/gc.c
     src/gc/handles.c
     src/gc/finalizer.c
+    src/gc/heap.c
+    src/gc/size_classes.c
     src/corlib/value.c
     src/corlib/string.c
     src/corlib/object.c
@@ -101,6 +103,8 @@ find_package(Threads REQUIRED)
 include(IronPlatform)
 iron_platform_sources(IRON_PLATFORM_SOURCES)
 list(APPEND IRON_SOURCES ${IRON_PLATFORM_SOURCES})
+iron_leak_roots_source(src/gc IRON_LEAK_ROOTS_SOURCE)
+list(APPEND IRON_SOURCES ${IRON_LEAK_ROOTS_SOURCE})
 
 if(IRON_BUILD_SHARED)
     add_library(iron SHARED ${IRON_SOURCES})

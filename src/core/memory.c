@@ -935,9 +935,7 @@ iron_bool iron_pointer_set_add(iron_pointer_set_t *set, const void *pointer)
     if (!pointer) {
         return IRON_FALSE;
     }
-    if (iron_pointer_set_contains(set, pointer)) {
-        return IRON_TRUE;
-    }
+    /* Growing first keeps one probe loop; a member already present only makes the growth happen one add early. */
     if ((set->count + 1) * 2 > set->capacity) {
         iron_size capacity = set->capacity != 0 ? set->capacity * 2 : POINTER_SET_FIRST_CAPACITY;
 
@@ -946,6 +944,9 @@ iron_bool iron_pointer_set_add(iron_pointer_set_t *set, const void *pointer)
         }
     }
     for (index = iron_pointer_hash(pointer) & (set->capacity - 1); set->slots[index]; index = (index + 1) & (set->capacity - 1)) {
+        if (set->slots[index] == pointer) {
+            return IRON_TRUE;
+        }
     }
     set->slots[index] = pointer;
     set->count++;

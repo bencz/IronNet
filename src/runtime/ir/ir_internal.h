@@ -119,6 +119,7 @@ typedef enum iron_ir_rep {
     IR_REP_R8,
     IR_REP_REF,                    /* an object reference (the p member) */
     IR_REP_BYREF,                  /* a managed pointer (the p member): into a frame, an object, statics or memory */
+    IR_REP_VT,                     /* a value type other than a number, in iron_ir_value_slots consecutive slots */
     IR_REP_VOID
 } iron_ir_rep_t;
 
@@ -128,6 +129,14 @@ typedef enum iron_ir_rep {
 static inline iron_bool iron_ir_is_native_int(iron_element_type_t element_type)
 {
     return element_type == IRON_TYPE_I || element_type == IRON_TYPE_U || element_type == IRON_TYPE_PTR || element_type == IRON_TYPE_FNPTR;
+}
+
+/* The slots a value of value type takes in a frame: its storage rounded up to 8 bytes (design 4.1), at least one. */
+static inline iron_u32 iron_ir_value_slots(const iron_runtime_type_t *type)
+{
+    iron_size size = iron_type_storage_size(type);
+
+    return size == 0 ? 1u : (iron_u32)((size + 7u) / 8u);
 }
 
 /* Memory whose first byte is 8-aligned whatever the allocator gives (design 4.5: the core allocator ignores alignment,
@@ -169,6 +178,7 @@ typedef struct iron_ir_call_site {
     iron_runtime_method_t *declared;   /* the method the instruction names */
     iron_runtime_type_t *type;
     iron_u32 arg_slots;                /* argument slots of method, `this` included */
+    iron_u32 arg_count;                /* its arguments, `this` included */
     iron_bool native;
 } iron_ir_call_site_t;
 
@@ -180,14 +190,23 @@ typedef struct iron_ir_type_site {
     iron_runtime_type_t *fail;
 } iron_ir_type_site_t;
 
+/* A frame slot holding the first byte of a value type with references, scanned through the GC's value callback. */
+typedef struct iron_ir_value_home {
+    iron_runtime_type_t *type;
+    iron_u32 slot;
+} iron_ir_value_home_t;
+
 /* The temporaries holding object references and managed pointers at one IR offset (design 4.4): count slot indices
- * of references from iron_ir_method::shape_slots[first], then byref_count of managed pointers. Shapes are sorted by
- * unit; an offset without a shape has none. */
+ * of references from iron_ir_method::shape_slots[first], then byref_count of managed pointers, and value_count value
+ * types with references from shape_values[value_first]. Shapes are sorted by unit; an offset without a shape has
+ * none. */
 typedef struct iron_ir_shape {
     iron_u32 unit;
     iron_u32 first;
     iron_u32 count;
     iron_u32 byref_count;
+    iron_u32 value_first;
+    iron_u32 value_count;
 } iron_ir_shape_t;
 
 /* A translated method. One allocation holds this header, the code, the sites, the GC maps and the argument kinds. */
@@ -205,9 +224,14 @@ struct iron_ir_method {
     iron_u32 ref_home_count;
     iron_u16 *byref_homes;         /* and those holding managed pointers */
     iron_u32 byref_home_count;
+    iron_ir_value_home_t *value_homes;  /* and those holding value types with references */
+    iron_u32 value_home_count;
     iron_ir_shape_t *shapes;
     iron_u32 shape_count;
     iron_u16 *shape_slots;
+    iron_ir_value_home_t *shape_values;
+    iron_u32 arg_count;            /* arguments, `this` included */
+    iron_u16 *arg_offsets;         /* the first slot of each argument */
     iron_u8 *arg_reps;             /* iron_ir_rep_t of each argument, for entries from tagged values */
     iron_u8 return_rep;
     iron_allocator_t *allocator;
@@ -225,9 +249,40 @@ struct iron_ir_method {
 /* Length in units of every call instruction: a callee returns to the instruction after its caller's call. */
 #define IR_CALL_UNITS 2
 
+/* A copy of size bytes of a value type, which may hold references, between managed memory and a frame or within either
+ * (the ranges may overlap). When both ends and the size are pointer-aligned it moves whole pointer-sized words, one
+ * access each, so an aligned reference field is never read or written in parts (ECMA-335 I.12.6.6); any other copy
+ * (packed layouts, the 2-byte alignment of m68k) is a memmove. */
+static inline void iron_ir_copy_value(void *target, const void *source, iron_size size)
+{
+    iron_u8 *to = (iron_u8 *)target;
+    const iron_u8 *from = (const iron_u8 *)source;
+    iron_size offset;
+
+    if ((((uintptr_t)to | (uintptr_t)from | (uintptr_t)size) & (sizeof(void *) - 1u)) != 0) {
+        memmove(to, from, size);
+    } else if (to <= from || to >= from + size) {
+        for (offset = 0; offset < size; offset += sizeof(void *)) {
+            void *word;
+
+            memcpy(&word, from + offset, sizeof(word));
+            memcpy(to + offset, &word, sizeof(word));
+        }
+    } else {
+        for (offset = size; offset != 0; offset -= sizeof(void *)) {
+            void *word;
+
+            memcpy(&word, from + offset - sizeof(void *), sizeof(word));
+            memcpy(to + offset - sizeof(void *), &word, sizeof(word));
+        }
+    }
+}
+
 /* Every store of an object reference into managed memory: the one place of the write barrier of roadmap Stage 3
- * (design 4.4); a plain store today. The address may be misaligned in packed layouts. */
+ * (design 4.4); a plain store today. The address may be misaligned in packed layouts. IR_STORE_VALUE copies a value
+ * type, which may hold references, to address, in managed memory or a frame: the barrier's second place. */
 #define IR_STORE_REF(owner, address, value) ((void)(owner), memcpy((address), &(value), sizeof(void *)))
+#define IR_STORE_VALUE(address, source, size) iron_ir_copy_value((address), (source), (size))
 #define IR_STORE_PLAIN(owner, address, value) ((void)(owner), memcpy((address), &(value), sizeof(value)))
 
 /* A frame record (design 4.3): one per activation of a translated method, in a stack of record chunks apart from the
@@ -289,16 +344,16 @@ static inline iron_bool iron_ir_is_call(iron_u32 op)
 const iron_ir_shape_t *iron_ir_find_shape(const struct iron_ir_method *ir, iron_u32 unit);
 
 /* The representation of a value of type in a frame, small integers and enums travelling as int32; IR_REP_VOID for
- * void and for every type IronIR does not translate yet (value types other than numbers). */
-iron_ir_rep_t iron_ir_type_rep(const iron_runtime_type_t *type);
+ * void and for every type IronIR does not translate yet (typed references, value types wider than 65,535 bytes or
+ * aligned past 8). */
+iron_ir_rep_t iron_ir_type_rep(iron_runtime_type_t *type);
 
 /* The representation of argument index of method in a frame, `this` first; IR_REP_VOID when IronIR does not translate
  * it. */
 iron_ir_rep_t iron_ir_argument_rep(const iron_runtime_method_t *method, iron_u32 index);
 
 /* Whether method's signature alone rules out IronIR today (exception clauses, synchronized or vararg, an argument or
- * return value that is neither a number, an object reference nor a managed pointer); checked before the front end
- * runs. NULL when not, else the reason. */
+ * return value of a type frames do not hold); checked before the front end runs. NULL when not, else the reason. */
 const char *iron_ir_unsupported_signature(iron_runtime_method_t *method);
 
 /* Translates method (design section 3); NULL when it cannot be translated yet, with reason set to a static text. Runs
@@ -318,7 +373,8 @@ struct iron_ir_method *iron_ir_prepare(iron_thread_context_t *thread, iron_runti
 iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_method *ir, const iron_stack_value_t *args,
                               iron_u32 arg_count, iron_stack_value_t *result);
 
-/* Whether args can enter ir: every argument a plain number or an object reference, as the parameter expects. */
+/* Whether args can enter ir: every argument a number, an object reference, a managed pointer or a value type, as the
+ * parameter expects. */
 iron_bool iron_ir_arguments_supported(const struct iron_ir_method *ir, const iron_stack_value_t *args, iron_u32 arg_count);
 
 /* Frees the IronIR state of a thread (frame chunks). */

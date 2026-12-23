@@ -59,3 +59,14 @@ expected outputs of the examples under `examples/expected` are generated from re
 To check contract binding, also compile examples with csc using only `-nostdlib -reference:<reference/netstandard.dll>`
 and run them on IronNet with our corlib. That binary test differs from recompiling the example against the signatures
 the corlib itself offers.
+
+## Third-party notices
+
+```sh
+dotnet run --project tools/ApiAudit -- --notices .
+```
+
+Rewrites the file list of the dotnet/runtime section of `THIRD-PARTY-NOTICES.md` (the bullet lines after the paragraph
+that starts with "Files of the managed corlib") with every `corlib/**/*.cs` file that contains the "Licensed to the
+.NET Foundation" header, ordered by lowercase path, and prints how many it listed. The rest of the file is kept as it
+is. Run it after a change that imports a file from dotnet/runtime or removes one.

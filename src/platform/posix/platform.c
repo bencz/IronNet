@@ -7,8 +7,10 @@
 #include "../backend.h"
 #include "tm_offset.h"
 #include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -33,6 +35,66 @@ iron_u32 iron_platform_query_page_size(void)
 
     page_size = sysconf(_SC_PAGESIZE);
     return page_size > 0 ? (iron_u32)page_size : 0;
+}
+
+/* An inaccessible anonymous mapping: no memory behind it, and all bits zero once made accessible (POSIX mmap). */
+static void *map_inaccessible(void *address, iron_size size, int flags)
+{
+    return mmap(address, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | flags, -1, 0);
+}
+
+/* mmap gives page-aligned addresses, so reserving alignment - page more than size always holds an aligned range; the
+ * head and the tail around it are unmapped again. */
+void *iron_platform_reserve(iron_size size, iron_size alignment)
+{
+    iron_size page_size = iron_platform_query_page_size();
+    iron_size total;
+    iron_size head;
+    void *base;
+    char *start;
+
+    if (page_size == 0 || size == 0 || size % page_size != 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        return NULL;
+    }
+    if (alignment < page_size) {
+        alignment = page_size;
+    }
+    if (size > (iron_size)SIZE_MAX - (alignment - page_size)) {
+        return NULL;
+    }
+    total = size + (alignment - page_size);
+    base = map_inaccessible(NULL, total, 0);
+    if (base == MAP_FAILED) {
+        return NULL;
+    }
+    head = (iron_size)((alignment - (iron_size)((uintptr_t)base & (alignment - 1))) & (alignment - 1));
+    start = (char *)base + head;
+    if (head != 0) {
+        (void)munmap(base, head);
+    }
+    if (total - head > size) {
+        (void)munmap(start + size, total - head - size);
+    }
+    return start;
+}
+
+iron_bool iron_platform_commit(void *memory, iron_size size)
+{
+    return memory && size != 0 && mprotect(memory, size, PROT_READ | PROT_WRITE) == 0;
+}
+
+/* A new inaccessible mapping over the range drops its pages, so the next commit reads as zero on every POSIX system.
+ * A failed MAP_FIXED mapping may have unmapped part of the range (POSIX mmap), hence the unknown state. */
+iron_bool iron_platform_decommit(void *memory, iron_size size)
+{
+    return memory && size != 0 && map_inaccessible(memory, size, MAP_FIXED) != MAP_FAILED;
+}
+
+void iron_platform_release(void *memory, iron_size size)
+{
+    if (memory && size != 0) {
+        (void)munmap(memory, size);
+    }
 }
 
 static void calendar_from_tm(const struct tm *source, iron_calendar_time_t *result)

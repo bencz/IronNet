@@ -2,11 +2,11 @@ namespace System.Threading
 {
     public class SynchronizationContext
     {
-        public static SynchronizationContext Current => Thread.CurrentThread.SynchronizationContext;
+        public static SynchronizationContext Current => Thread.CurrentThread._synchronizationContext;
 
         public static void SetSynchronizationContext(SynchronizationContext syncContext)
         {
-            Thread.CurrentThread.SynchronizationContext = syncContext;
+            Thread.CurrentThread._synchronizationContext = syncContext;
         }
 
         public virtual void Send(SendOrPostCallback callback, object state)

@@ -73,14 +73,14 @@ namespace System.Threading.Tasks
             }
         }
 
-        internal void OnCompleted(Action continuation, bool continueOnCapturedContext)
+        internal void OnCompleted(Action continuation, bool continueOnCapturedContext, bool flowExecutionContext)
         {
             if (continuation == null)
             {
                 throw new ArgumentNullException("continuation");
             }
 
-            AsTask().RegisterAwaitContinuation(continuation, continueOnCapturedContext);
+            AsTask().RegisterAwaitContinuation(continuation, continueOnCapturedContext, flowExecutionContext);
         }
     }
 
@@ -168,14 +168,14 @@ namespace System.Threading.Tasks
             return _task == null ? _result : _task.GetResultValue();
         }
 
-        internal void OnCompleted(Action continuation, bool continueOnCapturedContext)
+        internal void OnCompleted(Action continuation, bool continueOnCapturedContext, bool flowExecutionContext)
         {
             if (continuation == null)
             {
                 throw new ArgumentNullException("continuation");
             }
 
-            AsTask().RegisterAwaitContinuation(continuation, continueOnCapturedContext);
+            AsTask().RegisterAwaitContinuation(continuation, continueOnCapturedContext, flowExecutionContext);
         }
     }
 }

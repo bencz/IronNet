@@ -9,9 +9,7 @@ namespace System.Runtime.CompilerServices
 
         public static AsyncValueTaskMethodBuilder Create()
         {
-            AsyncValueTaskMethodBuilder builder = new AsyncValueTaskMethodBuilder();
-            builder._builder = AsyncTaskMethodBuilder.Create();
-            return builder;
+            return default(AsyncValueTaskMethodBuilder);
         }
 
         public ValueTask Task => new ValueTask(_builder.Task);
@@ -55,18 +53,28 @@ namespace System.Runtime.CompilerServices
     {
         private AsyncTaskMethodBuilder<TResult> _builder;
 
+        // A method that completes synchronously returns its result in the ValueTask without a task, as in .NET.
+        private bool _haveResult;
+        private TResult _result;
+
         public static AsyncValueTaskMethodBuilder<TResult> Create()
         {
-            AsyncValueTaskMethodBuilder<TResult> builder = new AsyncValueTaskMethodBuilder<TResult>();
-            builder._builder = AsyncTaskMethodBuilder<TResult>.Create();
-            return builder;
+            return default(AsyncValueTaskMethodBuilder<TResult>);
         }
 
-        public ValueTask<TResult> Task => new ValueTask<TResult>(_builder.Task);
+        public ValueTask<TResult> Task => _haveResult ? new ValueTask<TResult>(_result) : new ValueTask<TResult>(_builder.Task);
 
         public void SetResult(TResult result)
         {
-            _builder.SetResult(result);
+            if (_builder.HasTask)
+            {
+                _builder.SetResult(result);
+            }
+            else
+            {
+                _result = result;
+                _haveResult = true;
+            }
         }
 
         public void SetException(Exception exception)

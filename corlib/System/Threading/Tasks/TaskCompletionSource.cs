@@ -21,12 +21,14 @@ namespace System.Threading.Tasks
         {
             ValidateCreationOptions(creationOptions);
             _task = new Task<TResult>(true);
+            _task.SetContinuationOptions(creationOptions);
         }
 
         public TaskCompletionSource(object state, TaskCreationOptions creationOptions)
         {
             ValidateCreationOptions(creationOptions);
             _task = new Task<TResult>(true, state);
+            _task.SetContinuationOptions(creationOptions);
         }
 
         public Task<TResult> Task => _task;
@@ -95,7 +97,8 @@ namespace System.Threading.Tasks
 
         private static void ValidateCreationOptions(TaskCreationOptions creationOptions)
         {
-            if (creationOptions != TaskCreationOptions.None && creationOptions != TaskCreationOptions.RunContinuationsAsynchronously)
+            // The options a promise accepts in .NET; AttachedToParent has no effect without parent tasks.
+            if ((creationOptions & ~(TaskCreationOptions.AttachedToParent | TaskCreationOptions.RunContinuationsAsynchronously)) != 0)
             {
                 throw new ArgumentOutOfRangeException("creationOptions");
             }

@@ -13,12 +13,12 @@ namespace System.Threading
 
         public Semaphore(int initialCount, int maximumCount)
         {
-            if (initialCount < 0)
-                throw new ArgumentOutOfRangeException("initialCount");
-            if (maximumCount < 1)
-                throw new ArgumentOutOfRangeException("maximumCount");
+            ArgumentOutOfRangeException.ThrowIfNegative(initialCount);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumCount);
             if (initialCount > maximumCount)
-                throw new ArgumentException("initialCount must be <= maximumCount");
+            {
+                throw new ArgumentException(SR.Argument_SemaphoreInitialMaximum);
+            }
 
             _currentCount = initialCount;
             _maximumCount = maximumCount;
@@ -31,17 +31,14 @@ namespace System.Threading
 
         public int Release(int releaseCount)
         {
-            if (releaseCount < 1)
-            {
-                throw new ArgumentOutOfRangeException("releaseCount");
-            }
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(releaseCount);
 
             Monitor.Enter(_gate);
             int previousCount = _currentCount;
             if (releaseCount > _maximumCount - _currentCount)
             {
                 Monitor.Exit(_gate);
-                throw new InvalidOperationException("Adding the specified count would cause the semaphore to exceed its maximum count.");
+                throw new SemaphoreFullException();
             }
 
             _currentCount += releaseCount;

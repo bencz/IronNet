@@ -30,12 +30,21 @@ namespace System.Threading.Tasks
         {
         }
 
+        // A task that ran to completion with result when it was created (TaskCache).
+        internal Task(bool cacheable, TResult result) : base(cacheable, TaskStatus.RanToCompletion)
+        {
+            _result = result;
+        }
+
         // Result and Wait report a failure as an AggregateException; awaiting rethrows the first exception.
         public TResult Result
         {
             get
             {
-                WaitForResult();
+                if (!IsCompletedSuccessfully)
+                {
+                    WaitForResult();
+                }
                 return _result;
             }
         }
@@ -72,12 +81,22 @@ namespace System.Threading.Tasks
 
         internal bool TrySetResult(TResult result)
         {
-            return Finish(TaskStatus.RanToCompletion, null, CancellationToken.None, () => _result = result);
+            if (!TryReserveCompletion())
+            {
+                return false;
+            }
+
+            _result = result;
+            CompleteReserved(TaskStatus.RanToCompletion, null, CancellationToken.None);
+            return true;
         }
 
         internal TResult GetResultValue()
         {
-            GetResultForAwaiter();
+            if (!IsCompletedSuccessfully)
+            {
+                GetResultForAwaiter();
+            }
             return _result;
         }
 

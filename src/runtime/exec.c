@@ -1224,7 +1224,7 @@ static void iron_stack_push_slot_byref(iron_eval_stack_t *stack, iron_stack_valu
     value.type = IRON_VAL_BYREF;
     if (slot->type == IRON_VAL_VALUETYPE) {
         value.value.byref.ptr = slot->value.obj;
-    } else if (width != 0 && iron_detect_endian() == IRON_ENDIAN_BIG) {
+    } else if (width != 0 && iron_host_endian() == IRON_ENDIAN_BIG) {
         value.value.byref.ptr = (iron_u8 *)&slot->value.i32 + sizeof(slot->value.i32) - width;
     } else {
         value.value.byref.ptr = &slot->value;
@@ -1814,6 +1814,18 @@ iron_result_t iron_thread_create_delegate(iron_thread_context_t **out_thread,
     return IRON_SUCCESS;
 }
 
+iron_result_t iron_thread_set_max_stack_size(iron_thread_context_t *thread, iron_size bytes)
+{
+    if (!thread) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid managed thread context");
+    }
+    if (iron_atomic_load_i32((const volatile iron_i32 *)&thread->state) != IRON_THREAD_CREATED) {
+        return IRON_ERROR(IRON_ERR_INVALID_STATE, "The stack size of a started thread cannot change");
+    }
+    thread->max_stack_size = bytes != 0 && bytes < IRON_EXEC_MIN_THREAD_STACK ? IRON_EXEC_MIN_THREAD_STACK : bytes;
+    return IRON_SUCCESS;
+}
+
 static void *managed_thread_entry(void *argument)
 {
     iron_thread_context_t *thread;
@@ -1951,7 +1963,7 @@ iron_result_t iron_thread_ctx_start(iron_thread_context_t *thread)
     }
     iron_mutex_unlock(thread_lock);
 
-    result = iron_thread_start(native_thread, managed_thread_entry, thread);
+    result = iron_thread_start(native_thread, managed_thread_entry, thread, thread->max_stack_size);
     iron_mutex_lock(thread_lock);
     if (IRON_RESULT_OK(result)) {
         thread->native_thread = native_thread;
@@ -2667,17 +2679,7 @@ static void store_stack_slot_element(iron_stack_value_t *slot, iron_element_type
 
     switch (value_type) {
         case IRON_VAL_I32:
-            if (element_type == IRON_TYPE_I1) {
-                slot->value.i32 = (iron_i32)(iron_i8)value->value.i32;
-            } else if (element_type == IRON_TYPE_BOOLEAN || element_type == IRON_TYPE_U1) {
-                slot->value.i32 = (iron_i32)(iron_u8)value->value.i32;
-            } else if (element_type == IRON_TYPE_I2) {
-                slot->value.i32 = (iron_i32)(iron_i16)value->value.i32;
-            } else if (element_type == IRON_TYPE_CHAR || element_type == IRON_TYPE_U2) {
-                slot->value.i32 = (iron_i32)(iron_u16)value->value.i32;
-            } else {
-                slot->value.i32 = value->value.i32;
-            }
+            slot->value.i32 = small_primitive_value(value->value.i32, element_type);
             break;
         case IRON_VAL_I64:
             slot->value.i64 = value->type == IRON_VAL_I32 ? (iron_i64)value->value.i32 : value->value.i64;
@@ -3269,27 +3271,39 @@ static const iron_runtime_type_t *variable_type(const iron_stack_frame_t *frame,
         return NULL;
     }
     if (argument) {
-        return iron_ir_argument_type(frame->method, index);
+        /* A vararg call's extra arguments (II.15.3) have no declared parameter. */
+        iron_u32 declared = frame->method->param_count + ((frame->method->attrs & IRON_METHOD_STATIC) == 0 ? 1u : 0u);
+
+        return index < declared ? iron_ir_argument_type(frame->method, index) : NULL;
     }
     return frame->method->locals ? frame->method->locals[index] : NULL;
 }
 
-/* ldarg and ldloc (III.3.38, III.3.43): pushes a copy of argument or local index. Once the frame has handed out a
- * pointer to a slot narrower than int32 (IRON_FRAME_NARROW_ADDRESSED), such a value is taken from the low-order bytes
- * of its slot (small_primitive_value); before, every store to it went through its whole int32. */
-static iron_bool push_variable_value(iron_exec_context_t *ctx, iron_eval_stack_t *stack, const iron_stack_frame_t *frame, iron_bool argument,
-                                     iron_u32 index)
+/* A load of a slot narrower than int32 in a frame that has handed out a pointer to such a slot: the value is taken
+ * from the low-order bytes of its int32 (small_primitive_value), which a write through the pointer may have changed
+ * alone. */
+static void push_narrow_variable_value(iron_eval_stack_t *stack, const iron_stack_frame_t *frame, iron_bool argument, iron_u32 index,
+                                       const iron_stack_value_t *slot)
+{
+    const iron_runtime_type_t *declared = variable_type(frame, argument, index);
+    iron_stack_value_t value = *slot;
+
+    if (declared) {
+        value.value.i32 = small_primitive_value(slot->value.i32, declared->element_type);
+    }
+    iron_stack_push(stack, value);
+}
+
+/* ldarg and ldloc (III.3.38, III.3.43): pushes a copy of argument or local index. Until the frame hands out a pointer
+ * to a slot narrower than int32 (IRON_FRAME_NARROW_ADDRESSED), every store to such a slot goes through its whole
+ * int32, so the copy needs no extension. */
+static inline iron_bool push_variable_value(iron_exec_context_t *ctx, iron_eval_stack_t *stack, const iron_stack_frame_t *frame, iron_bool argument,
+                                            iron_u32 index)
 {
     const iron_stack_value_t *slot = argument ? &frame->args[index] : &frame->locals[index];
 
-    if (slot->type == IRON_VAL_I32 && (frame->flags & IRON_FRAME_NARROW_ADDRESSED) != 0) {
-        const iron_runtime_type_t *declared = variable_type(frame, argument, index);
-        iron_stack_value_t value = *slot;
-
-        if (declared) {
-            value.value.i32 = small_primitive_value(slot->value.i32, declared->element_type);
-        }
-        iron_stack_push(stack, value);
+    if ((frame->flags & IRON_FRAME_NARROW_ADDRESSED) != 0 && slot->type == IRON_VAL_I32) {
+        push_narrow_variable_value(stack, frame, argument, index, slot);
         return IRON_TRUE;
     }
     return push_stack_value_copy(ctx, stack, slot);
@@ -3354,11 +3368,12 @@ static iron_bool push_address_value(iron_exec_context_t *ctx,
             return IRON_FALSE;
         }
         iron_stack_push(stack, copy);
+    } else if (slot->type == IRON_VAL_I32 && type->element_type != IRON_TYPE_END && iron_type_storage_size(type) < sizeof(iron_i32)) {
+        /* A read narrower than the int32 slot reads the bytes at the pointer, as memory does: the low-order bytes for a
+         * narrow local (iron_stack_push_slot_byref), the leading bytes of an int32 on a big-endian host. */
+        push_field_value(stack, stack_value_address(address_value), type->element_type);
     } else {
         iron_stack_push(stack, *slot);
-        if (slot->type == IRON_VAL_I32) {
-            stack->data[stack->size - 1].value.i32 = small_primitive_value(slot->value.i32, type->element_type);
-        }
     }
 
     return IRON_TRUE;
@@ -3655,8 +3670,6 @@ void iron_exec_discard_finally(iron_thread_context_t *thread, iron_u32 target_of
     }
 }
 
-/* The storage of a static field for thread: its block of thread statics for a [ThreadStatic] field, the type's statics
- * (or its RVA data) otherwise; NULL when there is none (for a thread static, when its block cannot be allocated). */
 iron_result_t iron_exec_load_literal(iron_thread_context_t *thread, iron_runtime_method_t *method, iron_token_t token, void **literal)
 {
     iron_exec_context_t *exec_ctx = thread->exec_ctx;
@@ -3683,7 +3696,7 @@ iron_result_t iron_exec_load_literal(iron_thread_context_t *thread, iron_runtime
         assembly = exec_ctx->domain->assemblies[exec_ctx->domain->assembly_count - 1];
     }
     if (!assembly || !IRON_RESULT_OK(iron_metadata_get_user_string(&assembly->metadata, token & 0x00FFFFFFu, &str_data, &str_len))) {
-        return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "ldstr names no user string");
+        return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Common Language Runtime detected an invalid program.");
     }
     str_obj = iron_gc_alloc_string(exec_ctx, NULL, str_len);
     if (!str_obj) {
@@ -3701,6 +3714,8 @@ iron_result_t iron_exec_load_literal(iron_thread_context_t *thread, iron_runtime
     return IRON_SUCCESS;
 }
 
+/* The storage of a static field for thread: its block of thread statics for a [ThreadStatic] field, the type's statics
+ * (or its RVA data) otherwise; NULL when there is none (for a thread static, when its block cannot be allocated). */
 static void *static_field_address(iron_thread_context_t *thread, iron_runtime_field_t *field)
 {
     return iron_field_is_thread_static(field) ? iron_field_get_thread_static_address(field, thread) : iron_field_get_address(field, NULL);
@@ -4533,6 +4548,22 @@ next_instruction:
                     return IRON_INTERP_ERROR;
                 }
 
+                /* The target's frame starts without IRON_FRAME_NARROW_ADDRESSED, so it gets its narrow arguments
+                 * extended. */
+                if ((frame->flags & IRON_FRAME_NARROW_ADDRESSED) != 0) {
+                    iron_u32 argument_index;
+
+                    for (argument_index = 0; argument_index < frame->arg_count; argument_index++) {
+                        const iron_runtime_type_t *declared = frame->args[argument_index].type == IRON_VAL_I32
+                                                                  ? variable_type(frame, IRON_TRUE, argument_index)
+                                                                  : NULL;
+
+                        if (declared) {
+                            frame->args[argument_index].value.i32 =
+                                small_primitive_value(frame->args[argument_index].value.i32, declared->element_type);
+                        }
+                    }
+                }
                 memset(&result, 0, sizeof(result));
                 execution_result = iron_exec_method(thread->exec_ctx, target_method, frame->args, frame->arg_count, &result);
                 if (!IRON_RESULT_OK(execution_result)) {
@@ -4863,9 +4894,11 @@ next_instruction:
                             update_method_assembly(target_method, &target_assembly);
                         }
 
-                        if (requires_virtual_dispatch && (frame->flags & IRON_FRAME_CONSTRAINED) != 0 && runtime_type &&
+                        /* III.2.1: a value type that does not itself implement the method, virtual or not (GetType),
+                         * is boxed, a Nullable<T> as its T or as null (III.4.1). */
+                        if ((frame->flags & IRON_FRAME_CONSTRAINED) != 0 && runtime_type &&
                             (runtime_type->kind == IRON_KIND_VALUETYPE || runtime_type->kind == IRON_KIND_ENUM) &&
-                            (!implementation || target_method->declaring_type != runtime_type)) {
+                            target_method->declaring_type != runtime_type) {
                             void *boxed;
 
                             /* constrained. this is a managed pointer to the value (III.2.1), which stays on the stack
@@ -4874,6 +4907,13 @@ next_instruction:
                                 frame->flags &= ~IRON_FRAME_CONSTRAINED;
                                 frame->constrained_type = NULL;
                                 return IRON_INTERP_ERROR;
+                            }
+                            if (!boxed) {
+                                iron_throw_null_reference(thread);
+                                frame->flags &= ~IRON_FRAME_CONSTRAINED;
+                                frame->constrained_type = NULL;
+                                frame->ip = ip;
+                                return IRON_INTERP_EXCEPTION;
                             }
 
                             memset(&stack->data[stack->size - arg_count - 1], 0, sizeof(iron_stack_value_t));
@@ -6175,17 +6215,16 @@ next_instruction:
                     return IRON_INTERP_EXCEPTION;
                 }
 
-                /* III.4.9: the address of an element of a reference type is only handed out when the element type is
-                 * exactly the requested one (a store through it could break array covariance), unless readonly. */
                 if (!frame->readonly_prefix) {
                     iron_runtime_type_t *requested = resolve_runtime_type_token(thread, type_token);
-                    iron_runtime_type_t *actual = iron_array_get_element_type(arr);
+                    iron_runtime_type_t *exact;
 
                     if (!requested) {
                         frame->ip = ip;
                         return throw_unresolved_token(thread, type_token);
                     }
-                    if (actual != requested && actual && iron_type_is_managed_reference(actual)) {
+                    exact = iron_exec_ldelema_exact_type(requested);
+                    if (exact && iron_array_get_element_type(arr) != exact) {
                         frame->ip = ip;
                         return iron_throw_new(thread, "System.ArrayTypeMismatchException", "Attempted to access an element as a type incompatible with the array.") ?
                                IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;

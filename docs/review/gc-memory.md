@@ -9,16 +9,18 @@ at the time) and an experimental fix used to validate C1. All timings are from t
 
 ## 1. Summary
 
-The GC is a stop-the-world mark-sweep over a single linked list of `malloc`ed objects, serialized by a global
-interpreter lock. It does not scale to large heaps and is not memory-safe today.
+The GC is a stop-the-world mark-sweep, serialized by a global interpreter lock, over a chunked small-object heap
+(objects up to 8 KiB in size-class cells, [design/gc.md](../design/gc.md) step 5b.1) and a linked list of `malloc`ed
+larger objects. It does not scale to large heaps and is not memory-safe today.
 
 - **Rooting is by convention**: native code keeps managed references alive by leaving them on the evaluation stack, in a
   GC handle, or by allocating without a collection; `--gc-stress` (a collection before every allocation, run on every
   example by CTest) is what finds the places that forget.
 - **Marking cost**: the trigger adapts (the next collection waits until the heap is twice what survived, at least the
-  configured threshold), a marked reference is validated with one lookup in the `live_objects` pointer set, and objects
-  and arrays that hold no references are not scanned. Every pointer, byref and typed-reference root and every pending
-  copy source still walks the whole object list. Marking is iterative and scans objects through per-type GC
+  configured threshold), a marked reference is validated through the chunk map (or, for a larger object, one lookup in
+  the `live_objects` pointer set), and objects and arrays that hold no references are not scanned. A pointer, byref or
+  typed-reference root or a pending copy source is resolved in O(1) in the small-object heap and walks the list of
+  larger objects otherwise. Marking is iterative and scans objects through per-type GC
   descriptors; finalizers come from the `Object.Finalize` vtable slot ([design/gc.md](../design/gc.md), step 1).
 - **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with a 48-byte
   header.
@@ -33,20 +35,22 @@ current collector safe enough to keep developing against in the meantime.
 
 ## 2. Findings
 
-### [medium] C2. Byref, typed-reference and ownerless pointer roots walk the whole object list
-- Category: performance. `gc.c` (`iron_gc_find_containing_object`), called by `gc_mark_stack_value` and
-  `gc_mark_roots`. CONFIRMED by reading.
+### [low] C2. Interior pointers outside the small-object heap walk the list of larger objects
+- Category: performance. `gc.c` (`iron_gc_find_containing_object`), called by `gc_mark_stack_value`, `gc_mark_roots`
+  and the IR's `interior` callback. CONFIRMED by reading.
 - An `IRON_VAL_PTR` value whose recorded owner (`iron_value_t.interior.owner`, set by `ldflda`, `ldelema` and pointer
   arithmetic) still contains it is resolved in O(1) by `iron_gc_object_containing`. Every other pointer, every
-  `IRON_VAL_BYREF` and `IRON_VAL_TYPEDREF` value on an evaluation stack or in a frame's arguments and locals, and every
-  pending `iron_gc_alloc_copy` source, is resolved to its containing object by a linear walk of `all_objects`: a
-  collection costs O(such roots × objects).
+  `IRON_VAL_BYREF` and `IRON_VAL_TYPEDREF` value, every IR managed pointer with no known home, and every pending
+  `iron_gc_alloc_copy` source is resolved in O(1) through the chunk map when it points into the small-object heap
+  (`src/gc/heap.c`); one that points elsewhere (a larger object, a static, native memory) still walks `all_objects`,
+  the objects above 8 KiB: a collection costs O(such roots × larger objects).
 - What is in place: `iron_gc_collect` sets `next_collection_heap` to twice the heap left after the collection, at
   least `config.threshold` (threshold 0, `--gc-stress`, still collects before every allocation); `gc_find_object_header`
-  validates a reference with one lookup in the `live_objects` pointer set; objects are scanned through their type's GC
+  validates a reference through the chunk map, or for an object allocated one by one with one lookup in the
+  `live_objects` pointer set; objects are scanned through their type's GC
   descriptor (the offsets of its reference slots), and objects and arrays that hold no references are not scanned.
   `examples/LargeLiveHeapTest.cs` allocates in a loop above a 1 MB live array.
-- Fix: O(1) interior-pointer lookup (section 4.2; design/gc.md section 4.4).
+- Fix: paged and large chunks in the chunk map (design/gc.md step 5b.2), so every object is found in O(1).
 
 ### [medium] H4. The execution lock is not a safepoint protocol
 - Category: concurrency. `exec_method.c` (`iron_exec_method`), `exec.c` (`iron_exec_yield_execution`). By reading.
@@ -299,9 +303,11 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 ### 4.9 Async and Task workloads
 - Inline value types (4.3) keep `AsyncTaskMethodBuilder<T>` and the state-machine struct in the frame until the first
   await that actually suspends; box once at that point.
-- Cache completed tasks in corlib: `Task.CompletedTask`, `Task<bool>` true/false, `Task<int>` for -1..9, `default(T)`
-  results.
-- Have the state-machine box implement the continuation interface so no `Action` delegate is allocated per await.
+- Completed tasks are cached in the corlib (`corlib/System/Threading/Tasks/TaskCache.cs`): `Task.CompletedTask`,
+  `Task<bool>` true and false, `Task<int>` for -1..8 and the null of a reference type. Still to do: the `default(T)` of
+  other value types.
+- The `MoveNext` delegate of the state-machine box is created once per method; each suspension still allocates one
+  `AsyncContinuation` (managed-corlib section 2).
 - A runtime thread pool (global queue under a mutex first, per-worker deques later) in place of the corlib's managed
   one, and thread contexts released on exit (H5).
 - With thread-local size-class free lists, a 32 to 96 byte Task or continuation costs a few instructions to allocate;
@@ -331,8 +337,8 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 8. **`memory.c` cleanup** (4.10) alongside steps 2 and 3, since the hash map and allocators sit under type loading and
    the interner.
 
-The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 4
-implemented).
+The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 4,
+5a and 5b.1 implemented).
 
 ## 6. Measured costs
 
@@ -399,3 +405,20 @@ a build of the same tree without that change; every count is lower:
 | `Collections` | 5,781 M | 5,737 M (-0.8%) | 76 M | 63 M (-17.4%) | 96 M | 78 M (-18.8%) |
 | `Structs` | 6,569 M | 5,929 M (-9.7%) | 1,294 M | 1,055 M (-18.4%) | 1,437 M | 1,168 M (-18.7%) |
 | `Strings` | 1,500 M | 1,497 M (-0.2%) | | | | |
+
+Step 5b.1 (objects up to 8 KiB in the cells of the small-object heap instead of one `malloc` each, `src/gc/heap.c`),
+measured the same way against the same tree with the heap's size limit set to 0, so every object takes the old path
+(that build still pays one chunk-map miss per lookup); outputs equal the expected ones:
+
+| Benchmark | Instructions before | after | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Allocation` | 573 M | 311 M (-45.7%) | 190 M | 74 M (-61.1%) | 409 M | 147 M (-64.0%) |
+| `Collections` | 3,607 M | 3,518 M (-2.5%) | 63 M | 22 M (-65.2%) | 141 M | 52 M (-63.2%) |
+| `Structs` | 6,019 M | 4,599 M (-23.6%) | 1,063 M | 379 M (-64.3%) | 2,227 M | 780 M (-65.0%) |
+| `Strings` | 632 M | 626 M (-1.0%) | | | 10.8 M | 5.7 M (-47.0%) |
+
+The review of step 5b.1 made the heap limit charge a cell's size, not the object's (`gc_charge` in `gc.c`), and moved
+the size limit test out of `iron_gc_heap_alloc`. Measured on one fixed tree against the code before that review, the
+allocation path of `Allocation` grows from 147.1 M to 149.5 M instructions for the same 600,338 allocations (+1.6%,
+about 4 instructions each; `Collections` +1.6%); outputs equal the expected ones. Variants that pass the size class in
+or test the limit inside the heap measured between 149.3 M and 155.9 M, so the difference is code generation.

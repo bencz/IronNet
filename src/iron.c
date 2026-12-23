@@ -69,9 +69,10 @@ iron_result_t iron_host_run(iron_host_t *host, iron_assembly_t *assembly, int ar
         return IRON_ERROR(IRON_ERR_METHOD_NOT_FOUND, "The assembly has no entry point");
     }
     result = iron_exec_entry_point(host->ctx, entry_point, argv, argc, exit_code);
-    /* .NET waits for foreground threads only when Main returns; an unhandled exception ends the process at once. At
-     * exit .NET lets the finalizer that is running complete and runs none of the queued ones, whether Main returned or
-     * failed (examples/FinalizerAtExitTest.cs). */
+    /* When Main returns, .NET waits for the foreground threads and for the finalizer that is running, and runs none of
+     * the queued finalizers (examples/FinalizerAtExitTest.cs). An unhandled exception never gets here: it ends the
+     * process at once in iron_exec_fail_unhandled, as on .NET (examples/fatal/FinalizerAtFailedExitTest.cs). A runtime
+     * error stops the finalizer thread the same way before the context goes. */
     if (IRON_RESULT_OK(result)) {
         host->abandon = iron_exec_wait_foreground_threads(host->ctx);
     }

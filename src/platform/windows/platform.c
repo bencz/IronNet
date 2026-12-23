@@ -8,6 +8,7 @@
 #include "iron/platform.h"
 #include "../backend.h"
 #include <limits.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 /* .NET ticks at the FILETIME epoch, 1601-01-01T00:00:00Z. */
@@ -41,6 +42,67 @@ iron_u32 iron_platform_query_page_size(void)
 
     GetSystemInfo(&system_info);
     return (iron_u32)system_info.dwPageSize;
+}
+
+/* How many times iron_platform_reserve looks for an aligned free range before it gives up. */
+#define IRON_RESERVE_ATTEMPTS 8
+
+/* VirtualFree releases only a whole reservation from its base, so an aligned one cannot be trimmed out of a larger
+ * reservation: a larger one shows where an aligned range is free, is released, and the aligned range is reserved in
+ * its place. Another thread can take the range in between, hence the attempts. Reservations start at multiples of the
+ * allocation granularity. */
+void *iron_platform_reserve(iron_size size, iron_size alignment)
+{
+    SYSTEM_INFO system_info;
+    iron_size granularity;
+    int attempt;
+
+    GetSystemInfo(&system_info);
+    granularity = (iron_size)system_info.dwAllocationGranularity;
+    if (size == 0 || size % (iron_size)system_info.dwPageSize != 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) {
+        return NULL;
+    }
+    if (alignment <= granularity) {
+        return VirtualAlloc(NULL, (SIZE_T)size, MEM_RESERVE, PAGE_NOACCESS);
+    }
+    if (size > (iron_size)SIZE_MAX - (alignment - granularity)) {
+        return NULL;
+    }
+    for (attempt = 0; attempt < IRON_RESERVE_ATTEMPTS; attempt++) {
+        char *probe = (char *)VirtualAlloc(NULL, (SIZE_T)(size + (alignment - granularity)), MEM_RESERVE, PAGE_NOACCESS);
+        char *start;
+        void *result;
+
+        if (!probe) {
+            return NULL;
+        }
+        start = probe + ((alignment - (iron_size)((ULONG_PTR)probe & (alignment - 1))) & (alignment - 1));
+        (void)VirtualFree(probe, 0, MEM_RELEASE);
+        result = VirtualAlloc(start, (SIZE_T)size, MEM_RESERVE, PAGE_NOACCESS);
+        if (result) {
+            return result;
+        }
+    }
+    return NULL;
+}
+
+/* MEM_COMMIT guarantees that committed pages read as zero when first accessed (VirtualAlloc). */
+iron_bool iron_platform_commit(void *memory, iron_size size)
+{
+    return memory && size != 0 && VirtualAlloc(memory, (SIZE_T)size, MEM_COMMIT, PAGE_READWRITE) != NULL;
+}
+
+iron_bool iron_platform_decommit(void *memory, iron_size size)
+{
+    return memory && size != 0 && VirtualFree(memory, (SIZE_T)size, MEM_DECOMMIT) != 0;
+}
+
+void iron_platform_release(void *memory, iron_size size)
+{
+    (void)size;
+    if (memory) {
+        (void)VirtualFree(memory, 0, MEM_RELEASE);
+    }
 }
 
 static void calendar_from_systemtime(const SYSTEMTIME *source, iron_calendar_time_t *result)

@@ -50,6 +50,7 @@ namespace System
         internal const string Arg_HexBinaryStylesNotSupported = "The number styles AllowHexSpecifier and AllowBinarySpecifier are not supported on floating point data types.";
         internal const string Arg_IOException = "I/O error occurred.";
         internal const string Arg_IndexOutOfRangeException = "Index was outside the bounds of the array.";
+        internal const string Arg_InsufficientExecutionStackException = "Insufficient stack to continue executing the program safely. This can happen from having too many functions on the call stack or function on the stack using too much stack space.";
         internal const string Arg_InsufficientSpace = "Insufficient space in the target location to copy the information.";
         internal const string Arg_InvalidBase = "Invalid Base.";
         internal const string Arg_InvalidCastException = "Specified cast is not valid.";
@@ -227,6 +228,7 @@ namespace System
         internal const string Argument_OffsetOutOfRange = "Offset must be within plus or minus 14 hours.";
         internal const string Argument_OffsetPrecision = "Offset must be specified in whole minutes.";
         internal const string Argument_OffsetUtcMismatch = "The UTC Offset for Utc DateTime instances must be 0.";
+        internal const string Argument_SemaphoreInitialMaximum = "The initial count for the semaphore must be greater than or equal to zero and less than the maximum count.";
         internal const string Argument_UTCOutOfRange = "The UTC time represented when the offset is applied must be between year 0 and 10,000.";
         internal const string Arithmetic_NaN = "Function does not accept floating point Not-a-Number values.";
         internal const string ArrayTypeMismatch_CantAssignType = "Source array type cannot be assigned to destination array type.";
@@ -237,6 +239,7 @@ namespace System
         internal const string DebugAssertShortMessage = "---- Assert Short Message ----";
         internal const string Exception_EndOfInnerExceptionStack = "--- End of inner exception stack trace ---";
         internal const string Exception_WasThrown = "Exception of type '{0}' was thrown.";
+        internal const string ExecutionContext_ExceptionInAsyncLocalNotification = "An exception was not handled in an AsyncLocal<T> notification callback.";
         internal const string ExternalLinkedListNode = "The LinkedList node does not belong to current LinkedList.";
         internal const string Format_BadBase64Char = "The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.";
         internal const string Format_BadBoolean = "String '{0}' was not recognized as a valid Boolean.";
@@ -275,6 +278,9 @@ namespace System
         internal const string InvalidCast_FromDBNull = "Object cannot be cast from DBNull to other types.";
         internal const string InvalidCast_FromTo = "Invalid cast from '{0}' to '{1}'.";
         internal const string InvalidCast_IConvertible = "Object must implement IConvertible.";
+        internal const string InvalidOperation_AsyncFlowCtrlCtxMismatch = "AsyncFlowControl objects can be used to restore flow only on a Context that had its flow suppressed.";
+        internal const string InvalidOperation_CannotRestoreUnsuppressedFlow = "Cannot restore context flow when it is not suppressed.";
+        internal const string InvalidOperation_CannotUseAFCOtherThread = "AsyncFlowControl object must be used on the thread where it was created.";
         internal const string InvalidOperation_ConcurrentOperationsNotSupported = "Operations that change non-concurrent collections must have exclusive access. A concurrent update was performed on this collection and corrupted its state. The collection's state is no longer correct.";
         internal const string InvalidOperation_EmptyQueue = "Queue empty.";
         internal const string InvalidOperation_EmptyStack = "Stack empty.";
@@ -289,6 +295,7 @@ namespace System
         internal const string InvalidOperation_HashInsertFailed = "Hashtable insert failed. Load factor too high. The most common cause is multiple threads writing to the Hashtable simultaneously.";
         internal const string InvalidOperation_IComparerFailed = "Failed to compare two elements in the array.";
         internal const string InvalidOperation_InvalidHandle = "The handle is invalid.";
+        internal const string InvalidOperation_NullContext = "Cannot call Set on a null context";
         internal const string InvalidOperation_ReadOnly = "Instance is read-only.";
         internal const string InvalidOperation_UnderlyingArrayListChanged = "This range in the underlying list is invalid. A possible cause is that elements were removed.";
         internal const string InvalidOperation_UnknownEnumType = "Unknown enum type.";
@@ -356,15 +363,23 @@ namespace System
         internal const string ResetActionRequiresIndexMinus1 = "Reset action must be initialized with index -1.";
         internal const string ResetActionRequiresNullItem = "Reset action must be initialized with no changed items.";
         internal const string Security_InvalidAssemblyPublicKey = "Invalid assembly public key.";
+        internal const string SemaphoreSlim_Release_CountWrong = "The releaseCount argument must be greater than zero.";
+        internal const string SemaphoreSlim_Wait_TimeSpanTimeoutWrong = "The value needs to translate in milliseconds to -1 (signifying an infinite timeout), or be non-negative.";
+        internal const string SemaphoreSlim_Wait_TimeoutWrong = "The timeout must represent a value between -1 and Int32.MaxValue, inclusive.";
+        internal const string SemaphoreSlim_ctor_InitialCountWrong = "The initialCount argument must be non-negative and less than or equal to the maximumCount.";
+        internal const string SemaphoreSlim_ctor_MaxCountWrong = "The maximumCount argument must be a positive number. If a maximum is not required, use the constructor without a maxCount parameter.";
         internal const string SortedSet_LowerValueGreaterThanUpperValue = "Must be less than or equal to upperValue.";
         internal const string TaskCanceledException_ctor_DefaultMessage = "A task was canceled.";
         internal const string TaskSchedulerException_ctor_DefaultMessage = "An exception was thrown by a TaskScheduler.";
+        internal const string Task_Delay_InvalidMillisecondsDelay = "The value needs to be either -1 (signifying an infinite timeout), 0 or a positive integer.";
+        internal const string Task_InvalidTimerTimeSpan = "The value needs to translate in milliseconds to -1 (signifying an infinite timeout), 0, or a positive integer less than or equal to the maximum allowed timer duration.";
         internal const string Task_MultiTaskContinuation_EmptyTaskList = "The tasks argument contains no tasks.";
         internal const string Task_MultiTaskContinuation_NullTask = "The tasks argument included a null value.";
         internal const string Task_WaitMulti_NullTask = "The tasks array included at least one null element.";
         internal const string ThreadState_Dead_Priority = "Thread is dead; priority cannot be accessed.";
         internal const string ThreadState_Dead_State = "Thread is dead; state cannot be accessed.";
         internal const string Thread_Operation_RequiresCurrentThread = "This operation must be performed on the same thread as that represented by the Thread instance.";
+        internal const string Threading_SemaphoreFullException = "Adding the specified count to the semaphore would cause it to exceed its maximum count.";
         internal const string WrongActionForCtor = "Constructor supports only the '{0}' action.";
 
         internal static string Format(string resourceFormat, object p1)

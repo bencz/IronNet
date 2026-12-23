@@ -18,9 +18,11 @@ namespace System.Threading
         private string _name;
         private int _managedThreadId;
         private bool _started;
+        private int _maxStackSize;
         private static int _nextId = 2;
 
-        // The thread's current cultures (CultureInfo.CurrentCulture and CurrentUICulture); null selects the default.
+        // The thread's current cultures (CultureInfo.CurrentCulture and CurrentUICulture), kept by the change handlers of
+        // the cultures' AsyncLocal values, as .NET's thread-static culture fields; null selects the default.
         internal Globalization.CultureInfo _currentCulture;
         internal Globalization.CultureInfo _currentUICulture;
 
@@ -28,10 +30,19 @@ namespace System.Threading
         private Globalization.CultureInfo _startCulture;
         private Globalization.CultureInfo _startUICulture;
 
+        // The context Start captured (null when its flow was suppressed) and the parameter it was given, read by
+        // StartCallback on the new thread.
+        private ExecutionContext _startExecutionContext;
+        private object _startParameter;
+
+        private static readonly ContextCallback s_threadStartContextCallback = state => ((Thread)state).RunWorker();
+
         // Debug.IndentLevel, which .NET keeps per thread.
         internal int _debugIndentLevel;
 
-        internal SynchronizationContext SynchronizationContext { get; set; }
+        // The current ExecutionContext (null for the default one) and SynchronizationContext of this thread.
+        internal ExecutionContext _executionContext;
+        internal SynchronizationContext _synchronizationContext;
 
         public Thread(ThreadStart start)
         {
@@ -45,6 +56,19 @@ namespace System.Threading
             _managedThreadId = _nextId++;
         }
 
+        // maxStackSize is in bytes; 0 selects the default stack, and the runtime raises a small nonzero size.
+        public Thread(ThreadStart start, int maxStackSize) : this(start)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(maxStackSize);
+            _maxStackSize = maxStackSize;
+        }
+
+        public Thread(ParameterizedThreadStart start, int maxStackSize) : this(start)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(maxStackSize);
+            _maxStackSize = maxStackSize;
+        }
+
         public string Name
         {
             get => _name;
@@ -52,6 +76,9 @@ namespace System.Threading
         }
 
         public int ManagedThreadId => _managedThreadId;
+
+        // Meaningful for the current thread only, as in .NET.
+        public ExecutionContext ExecutionContext => ExecutionContext.Capture();
 
         public Globalization.CultureInfo CurrentCulture
         {
@@ -199,26 +226,69 @@ namespace System.Threading
             StartCore(parameter, true);
         }
 
+        // Starts the thread without the current ExecutionContext (.NET's UnsafeStart), for the runtime's own threads, which
+        // begin on the default context whatever thread starts them.
+        internal void UnsafeStart()
+        {
+            StartCore(null, false, false);
+        }
+
         private void StartCore(object parameter, bool parameterSupplied)
+        {
+            StartCore(parameter, parameterSupplied, true);
+        }
+
+        private void StartCore(object parameter, bool parameterSupplied, bool captureContext)
         {
             if (_started)
             {
                 throw new ThreadStateException("Thread is running or terminated; it cannot restart.");
             }
 
-            Delegate start = _start != null ? (Delegate)_start : _paramStart;
-            bool hasParameter = _paramStart != null;
             _started = true;
-            FlowedCultures.Capture().ApplyTo(this);
+            _startExecutionContext = captureContext ? ExecutionContext.Capture() : null;
+            _startParameter = parameterSupplied ? parameter : null;
+            StartInternal(new ThreadStart(StartCallback), _isBackground, _maxStackSize);
+        }
+
+        // The first managed code of the new thread: the start delegate runs under the context Start captured.
+        private void StartCallback()
+        {
+            ExecutionContext context = _startExecutionContext;
+            _startExecutionContext = null;
+            if (context != null && !context.IsDefault)
+            {
+                ExecutionContext.RunInternal(context, s_threadStartContextCallback, this);
+            }
+            else
+            {
+                RunWorker();
+            }
+        }
+
+        private void RunWorker()
+        {
             if (_startCulture != null)
             {
-                _currentCulture = _startCulture;
+                Globalization.CultureInfo.CurrentCulture = _startCulture;
+                _startCulture = null;
             }
             if (_startUICulture != null)
             {
-                _currentUICulture = _startUICulture;
+                Globalization.CultureInfo.CurrentUICulture = _startUICulture;
+                _startUICulture = null;
             }
-            StartInternal(start, hasParameter && parameterSupplied ? parameter : null, hasParameter, _isBackground);
+
+            if (_start != null)
+            {
+                _start();
+            }
+            else
+            {
+                object parameter = _startParameter;
+                _startParameter = null;
+                _paramStart(parameter);
+            }
         }
 
         public void Join()
@@ -264,7 +334,7 @@ namespace System.Threading
         }
 
         [MethodImpl(MethodImplOptions.InternalCall)]
-        private extern void StartInternal(Delegate start, object parameter, bool hasParameter, bool isBackground);
+        private extern void StartInternal(Delegate start, bool isBackground, int maxStackSize);
 
         [MethodImpl(MethodImplOptions.InternalCall)]
         private extern bool GetIsAliveInternal();

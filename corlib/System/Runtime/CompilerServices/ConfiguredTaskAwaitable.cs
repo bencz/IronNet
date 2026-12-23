@@ -39,12 +39,12 @@ namespace System.Runtime.CompilerServices
 
             public void OnCompleted(Action continuation)
             {
-                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext);
+                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext, true);
             }
 
             public void UnsafeOnCompleted(Action continuation)
             {
-                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext);
+                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext, false);
             }
         }
     }
@@ -85,12 +85,12 @@ namespace System.Runtime.CompilerServices
 
             public void OnCompleted(Action continuation)
             {
-                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext);
+                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext, true);
             }
 
             public void UnsafeOnCompleted(Action continuation)
             {
-                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext);
+                _task.RegisterAwaitContinuation(continuation, _continueOnCapturedContext, false);
             }
         }
     }

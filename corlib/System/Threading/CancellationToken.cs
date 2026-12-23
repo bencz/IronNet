@@ -21,30 +21,57 @@ namespace System.Threading
         public bool IsCancellationRequested => _source != null && _source.IsCancellationRequested;
         public WaitHandle WaitHandle => _source == null ? CancellationTokenSource.NeverCanceledEvent : _source.WaitHandle;
 
+        private static readonly Action<object> s_actionToActionObjShunt = state => ((Action)state)();
+
+        // The callback runs under the ExecutionContext current here; with useSynchronizationContext it is sent to the
+        // SynchronizationContext current here, as in .NET.
         public CancellationTokenRegistration Register(Action callback)
+        {
+            return Register(callback, false);
+        }
+
+        public CancellationTokenRegistration Register(Action callback, bool useSynchronizationContext)
         {
             if (callback == null)
             {
-                throw new ArgumentNullException("callback");
+                throw new ArgumentNullException(nameof(callback));
             }
 
-            return Register(
-                state => ((Action)state)(),
-                callback);
+            return Register(s_actionToActionObjShunt, callback, useSynchronizationContext, true);
         }
 
         public CancellationTokenRegistration Register(Action<object> callback, object state)
         {
+            return Register(callback, state, false);
+        }
+
+        public CancellationTokenRegistration Register(Action<object> callback, object state, bool useSynchronizationContext)
+        {
             if (callback == null)
             {
-                throw new ArgumentNullException("callback");
+                throw new ArgumentNullException(nameof(callback));
             }
-            if (_source == null)
+
+            return Register(callback, state, useSynchronizationContext, true);
+        }
+
+        // Neither context is captured (.NET's UnsafeRegister), for the runtime's own registrations.
+        internal CancellationTokenRegistration UnsafeRegister(Action<object> callback, object state)
+        {
+            return Register(callback, state, false, false);
+        }
+
+        private CancellationTokenRegistration Register(Action<object> callback, object state, bool useSynchronizationContext, bool useExecutionContext)
+        {
+            CancellationTokenSource source = _source;
+            if (source == null)
             {
                 return default(CancellationTokenRegistration);
             }
 
-            return _source.Register(callback, state);
+            SynchronizationContext synchronizationContext = useSynchronizationContext ? SynchronizationContext.Current : null;
+            ExecutionContext executionContext = useExecutionContext ? ExecutionContext.Capture() : null;
+            return source.Register(callback, state, synchronizationContext, executionContext);
         }
 
         public void ThrowIfCancellationRequested()

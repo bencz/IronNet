@@ -221,38 +221,48 @@ Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md]
 
 ### 2.6 IronIR, migration steps 2 and 3
 
-IronIR runs the static and instance methods over numbers and object references without exception clauses
-(design/ironir.md, section 14, step 2 and the object part of step 3); every other method stays on the old interpreter.
-Both engines are in one binary (`--engine old|ir`), so the table compares them on the same build: Release, GCC
-16.2.1, i9-11900K, computed-goto dispatch. The column "IronIR, step 2 subset" is the same tree built with reference
-homes turned off in the translator (`home_of_type`), which restores the step 2 subset. The machine was shared with
-other builds, so wall times varied by up to 50 percent between runs; user-mode instructions (`perf stat -e
-instructions:u`, whole process, startup included) are stable to 1 percent and are the figure that counts.
+IronIR runs the static and instance methods over numbers, object references, managed pointers and value types without
+exception clauses (design/ironir.md, section 14, step 2 and the object, managed-pointer and value-type parts of step
+3); every other method stays on the old interpreter. Both engines are in one binary (`--engine old|ir`), so the table
+compares them on the same build: Release, GCC 16.2.1, i9-11900K, computed-goto dispatch. User-mode instructions
+(`perf stat -e instructions:u`, whole process, startup and the runtime's own threads included, the lower of two runs)
+are the figure that counts; wall times on the shared machine varied by up to 50 percent. The columns "step 2 subset",
+"step 3, objects" and "step 3, pointers" were measured on earlier trees (the step 2 subset with reference homes
+turned off in the translator); the last two columns are the current tree.
 
-| Benchmark | Old engine (M instructions) | IronIR, step 2 subset (M) | IronIR, step 3 (M) | Step 3 / old |
-| --- | --- | --- | --- | --- |
-| Empty | 17 | 17 | 18 | 1.06 |
-| Arithmetic | 5,335 | 291 | 293 | 0.055 |
-| Calls | 3,677 | 284 | 285 | 0.078 |
-| Fields | 11,373 | 11,397 | 8,104 | 0.71 |
-| Arrays | 6,001 | 6,017 | 6,002 | 1.00 |
-| Dispatch | 6,388 | 6,383 | 5,419 | 0.85 |
-| Collections | 7,069 | 7,133 | 6,263 | 0.89 |
-| Allocation | 2,665 | 2,680 | 2,260 | 0.85 |
-| Strings | 2,462 | 2,470 | 1,491 | 0.61 |
-| Exceptions | 2,363 | 2,381 | 2,277 | 0.96 |
-| Structs | 6,641 | 6,670 | 6,662 | 1.00 |
+| Benchmark | Step 2 subset (M) | Step 3, objects (M) | Step 3, pointers (M) | Old engine (M) | IronIR (M) | IronIR / old |
+| --- | --- | --- | --- | --- | --- | --- |
+| Empty | 17 | 18 | 18 | 18 | 19 | 1.06 |
+| Arithmetic | 291 | 293 | 293 | 5,385 | 294 | 0.055 |
+| Calls | 284 | 285 | 285 | 3,778 | 286 | 0.076 |
+| Fields | 11,397 | 8,104 | 453 | 11,407 | 455 | 0.040 |
+| Arrays | 6,017 | 6,002 | 436 | 6,103 | 434 | 0.071 |
+| Dispatch | 6,383 | 5,419 | 5,241 | 6,288 | 5,378 | 0.86 |
+| Collections | 7,133 | 6,263 | 3,590 | 6,537 | 1,593 | 0.24 |
+| Allocation | 2,680 | 2,260 | 566 | 2,319 | 316 | 0.14 |
+| Strings | 2,470 | 1,491 | 625 | 2,484 | 616 | 0.25 |
+| Exceptions | 2,381 | 2,277 | 2,284 | 2,380 | 2,294 | 0.96 |
+| Structs | 6,670 | 6,662 | 5,970 | 4,593 | 251 | 0.055 |
 
-Arithmetic and Calls run their loops in translated methods since step 2. Step 3 moves the corlib methods over objects
-(`StringBuilder.Append`, the `List<T>` and `Dictionary<TKey,TValue>` code that needs no value-type frames, linked
-lists, virtual and interface calls on classes) to IronIR; the gains are bounded by the methods that still run on the
-old interpreter: those with exception clauses (every `foreach` over a disposable enumerator, every `lock`), those
-whose frames hold managed pointers or value types (struct locals, `ldflda`, `ldelema`, instance methods of value
-types: all of Structs and the struct and `object[]` loops of Arrays), and the delegate calls of Dispatch. Each call
-across the engine boundary marshals its arguments through tagged values, which a loop that alternates between engines
-pays on every iteration. With the `switch` dispatch (`IRON_ENABLE_COMPUTED_GOTO=OFF`) Arithmetic took 373 M and Calls
-326 M instructions at step 2: computed goto saves 13 to 16 percent. Per loop iteration, `IntLoop`
-(`s += i ^ (s >> 3)`, five IR instructions) costs 52 instructions; a call and return of `Fib` with its body, about 73.
+Arithmetic and Calls run their loops in translated methods since step 2. The object part of step 3 moved the corlib
+methods over objects (`StringBuilder.Append`, linked lists, virtual and interface calls on classes) to IronIR; managed
+pointers then moved every method whose frames hold one: `ldloca`/`ldarga`, `ldflda`, `ldelema`, instance methods of
+value types (`Int32.ToString`, which the loops of Fields and Allocation call next to `ldflda`). Value types and
+`constrained. callvirt` then moved the methods whose frames hold a struct or that call through a constrained receiver:
+all of Structs, and the corlib methods of that kind that Collections and Allocation call. The gains are bounded by the methods that still run on the old interpreter: those with exception
+clauses (every `foreach` over a disposable enumerator, every `lock`: most of what is left of Collections) and the
+delegate calls of Dispatch (`ldftn`). Each call across the engine boundary marshals its arguments through tagged
+values (a value type as a boxed copy), which a loop that alternates between engines pays on every iteration; the
+internal calls `String.get_Length` and `String.get_Chars` of Strings take that path as well (`call_slow`).
+With the `switch` dispatch
+(`IRON_ENABLE_COMPUTED_GOTO=OFF`) Arithmetic took 373 M and Calls 326 M instructions at step 2: computed goto saves 13
+to 16 percent. Per loop iteration, `IntLoop` (`s += i ^ (s >> 3)`, five IR instructions) costs 52 instructions; a call
+and return of `Fib` with its body, about 73.
+
+A reference store into an array whose element type is not `System.Object` checks the value against the element type
+(III.4.26). `STELEM_REF_HEAP`, used when the value's static type rules out a runtime type descriptor, compares the
+object's exact type before the assignability walk: a loop of 20 million stores of a `string` into a `string[]` and of a
+sealed class into its own array took 4,400 M instructions with the walk alone and 1,580 M with the comparison.
 
 ## 3. Findings
 

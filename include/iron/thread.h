@@ -16,8 +16,10 @@
 
 typedef void *(*iron_thread_fn)(void *arg);
 
-/* Starts a joinable thread running fn(arg). */
-IRON_API iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *arg);
+/* Starts a joinable thread running fn(arg) on a stack of at least stack_size bytes, rounded up by the backend to the
+ * page size and to the platform's minimum; 0 gives the platform's default size. IRON_ERR_INVALID_ARGUMENT when the
+ * rounding overflows. */
+IRON_API iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *arg, iron_size stack_size);
 
 /* Waits for a joinable thread and receives what its function returned. */
 IRON_API iron_result_t iron_thread_join(iron_thread_t *thread, void **result);

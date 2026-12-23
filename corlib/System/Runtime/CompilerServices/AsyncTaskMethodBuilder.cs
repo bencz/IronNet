@@ -1,45 +1,37 @@
-using System.Threading;
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Runtime/CompilerServices/AsyncTaskMethodBuilder.cs
+// (adapted for IronNet: the builder without a result wraps AsyncTaskMethodBuilder<VoidTaskResult>; no event tracing or
+// debugger notifications).
+
 using System.Threading.Tasks;
 
 namespace System.Runtime.CompilerServices
 {
     public struct AsyncTaskMethodBuilder
     {
-        private TaskCompletionSource<object> _source;
+        private AsyncTaskMethodBuilder<VoidTaskResult> _builder;
 
         public static AsyncTaskMethodBuilder Create()
         {
-            AsyncTaskMethodBuilder builder = new AsyncTaskMethodBuilder();
-            builder._source = new TaskCompletionSource<object>();
-            return builder;
+            return default(AsyncTaskMethodBuilder);
         }
 
-        public Task Task => _source.Task;
+        public Task Task => _builder.Task;
 
         public void SetResult()
         {
-            _source.SetResult(null);
+            _builder.SetResult(default(VoidTaskResult));
         }
 
         public void SetException(Exception exception)
         {
-            OperationCanceledException cancellation = exception as OperationCanceledException;
-            if (cancellation != null)
-            {
-                _source.SetCanceled(cancellation.CancellationToken);
-            }
-            else
-            {
-                _source.SetException(exception);
-            }
+            _builder.SetException(exception);
         }
 
         public void SetStateMachine(IAsyncStateMachine stateMachine)
         {
-            if (stateMachine == null)
-            {
-                throw new ArgumentNullException("stateMachine");
-            }
+            _builder.SetStateMachine(stateMachine);
         }
 
         public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
@@ -51,77 +43,14 @@ namespace System.Runtime.CompilerServices
             where TAwaiter : INotifyCompletion
             where TStateMachine : IAsyncStateMachine
         {
-            IAsyncStateMachine boxedStateMachine = stateMachine;
-            awaiter.OnCompleted(boxedStateMachine.MoveNext);
+            _builder.AwaitOnCompleted(ref awaiter, ref stateMachine);
         }
 
         public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
             where TAwaiter : ICriticalNotifyCompletion
             where TStateMachine : IAsyncStateMachine
         {
-            IAsyncStateMachine boxedStateMachine = stateMachine;
-            awaiter.UnsafeOnCompleted(boxedStateMachine.MoveNext);
-        }
-    }
-
-    public struct AsyncTaskMethodBuilder<TResult>
-    {
-        private TaskCompletionSource<TResult> _source;
-
-        public static AsyncTaskMethodBuilder<TResult> Create()
-        {
-            AsyncTaskMethodBuilder<TResult> builder = new AsyncTaskMethodBuilder<TResult>();
-            builder._source = new TaskCompletionSource<TResult>();
-            return builder;
-        }
-
-        public Task<TResult> Task => _source.Task;
-
-        public void SetResult(TResult result)
-        {
-            _source.SetResult(result);
-        }
-
-        public void SetException(Exception exception)
-        {
-            OperationCanceledException cancellation = exception as OperationCanceledException;
-            if (cancellation != null)
-            {
-                _source.SetCanceled(cancellation.CancellationToken);
-            }
-            else
-            {
-                _source.SetException(exception);
-            }
-        }
-
-        public void SetStateMachine(IAsyncStateMachine stateMachine)
-        {
-            if (stateMachine == null)
-            {
-                throw new ArgumentNullException("stateMachine");
-            }
-        }
-
-        public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
-        {
-            AsyncContinuation.Start(ref stateMachine);
-        }
-
-        public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
-            where TAwaiter : INotifyCompletion
-            where TStateMachine : IAsyncStateMachine
-        {
-            IAsyncStateMachine boxedStateMachine = stateMachine;
-            awaiter.OnCompleted(boxedStateMachine.MoveNext);
-        }
-
-        public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
-            where TAwaiter : ICriticalNotifyCompletion
-            where TStateMachine : IAsyncStateMachine
-        {
-            IAsyncStateMachine boxedStateMachine = stateMachine;
-            awaiter.UnsafeOnCompleted(boxedStateMachine.MoveNext);
+            _builder.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
         }
     }
 }

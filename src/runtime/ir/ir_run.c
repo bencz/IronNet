@@ -73,22 +73,36 @@ void iron_ir_thread_destroy(iron_thread_context_t *thread)
     thread->ir = NULL;
 }
 
+/* The bytes a thread's frame stack may reserve: the context's stack_limit, or less for a thread started with a smaller
+ * maximum stack size. */
+static iron_size stack_limit(const iron_thread_context_t *thread)
+{
+    iron_size limit = thread->exec_ctx->ir_stack_limit;
+
+    return thread->max_stack_size != 0 && thread->max_stack_size < limit ? thread->max_stack_size : limit;
+}
+
 /* The chunk after current (the first chunk when current is NULL), with at least bytes of room: the existing next
  * chunk when it is large enough (the frames above the current one are dead), else a new one inserted there. A stack
- * past the context's limit ends the process as .NET does. */
+ * past the thread's limit ends the process as .NET does. */
 static ir_chunk_t *next_chunk(iron_thread_context_t *thread, struct iron_ir_thread *state, ir_chunk_t **list, ir_chunk_t *current,
                               iron_size bytes, iron_size default_bytes)
 {
     ir_chunk_t *next = current ? current->next : *list;
     ir_chunk_t *chunk;
+    iron_size limit = stack_limit(thread);
     iron_size size;
     iron_ir_block_t memory;
 
     if (next && (iron_size)(next->end - next->base) >= bytes) {
         return next;
     }
+    /* A small limit (a thread's maximum stack size) is shared by both chunk lists in smaller chunks. */
+    if (default_bytes > limit / 8u) {
+        default_bytes = limit / 8u;
+    }
     size = bytes > default_bytes ? bytes : default_bytes;
-    if (size > thread->exec_ctx->ir_stack_limit || state->reserved > thread->exec_ctx->ir_stack_limit - size) {
+    if (size > limit || state->reserved > limit - size) {
         iron_fail_fast("Stack overflow.");
     }
     /* The header is padded to 8 bytes so the data after it keeps the block's alignment. */
@@ -107,6 +121,38 @@ static ir_chunk_t *next_chunk(iron_thread_context_t *thread, struct iron_ir_thre
     }
     state->reserved += size;
     return chunk;
+}
+
+/* The room of a chunk list above used, an address in chunk: the rest of chunk and the chunks after it, whose frames
+ * are dead and which next_chunk reuses. */
+static iron_size chunk_room(const ir_chunk_t *chunk, const iron_u8 *used)
+{
+    iron_size room = (iron_size)(chunk->end - used);
+
+    for (chunk = chunk->next; chunk; chunk = chunk->next) {
+        room += (iron_size)(chunk->end - chunk->base);
+    }
+    return room;
+}
+
+iron_bool iron_ir_stack_sufficient(const iron_thread_context_t *thread, iron_size bytes)
+{
+    const struct iron_ir_thread *state = thread->ir;
+    const iron_ir_frame_t *top = state ? state->top : NULL;
+    iron_size limit = stack_limit(thread);
+    iron_size room;
+
+    /* Code outside the loop runs with top at its innermost IronIR record, or NULL when it has none. */
+    if (!top) {
+        return limit >= bytes;
+    }
+    /* The slot and record lists share the limit, so their rooms and the unreserved part of the limit add up. */
+    room = chunk_room(top->slot_chunk, (const iron_u8 *)(const void *)(top->fp + top->ir->frame_slots)) +
+           chunk_room(top->record_chunk, (const iron_u8 *)(const void *)(top + 1));
+    if (state->reserved < limit) {
+        room += limit - state->reserved;
+    }
+    return room >= bytes;
 }
 
 /* A record and a frame for ir above the record below (NULL: the bottom of the thread's stack). The frame starts at fp
@@ -194,6 +240,35 @@ static iron_bool tagged_to_slot(iron_exec_context_t *ctx, const iron_stack_value
     }
 }
 
+/* The bytes of a value of value type in the old interpreter's tagged value: its box, or, for a value type of pointer
+ * size, the pointer the old interpreter's ldtoken pushes for a runtime handle; NULL for any other tagged value. */
+static const void *tagged_value_bytes(const iron_stack_value_t *value, const iron_runtime_type_t *type)
+{
+    if ((value->type == IRON_VAL_VALUETYPE || value->type == IRON_VAL_OBJ) && value->value.obj) {
+        return value->value.obj;
+    }
+    return value->type == IRON_VAL_PTR && iron_type_storage_size(type) == sizeof(void *) ? (const void *)&value->value.ptr : NULL;
+}
+
+/* Reads a tagged value as rep into the slots from slot: a value type from tagged_value_bytes, anything else as
+ * tagged_to_slot. */
+static iron_bool tagged_to_slots(iron_exec_context_t *ctx, const iron_stack_value_t *value, iron_runtime_type_t *type, iron_u8 rep,
+                                 iron_ir_slot_t *slot)
+{
+    const void *bytes;
+
+    if (rep != IR_REP_VT) {
+        return tagged_to_slot(ctx, value, type, rep, slot);
+    }
+    bytes = tagged_value_bytes(value, type);
+    if (!bytes) {
+        return IRON_FALSE;
+    }
+    memset(slot, 0, (iron_size)iron_ir_value_slots(type) * sizeof(iron_ir_slot_t));
+    memcpy(slot, bytes, iron_type_storage_size(type));
+    return IRON_TRUE;
+}
+
 /* The tagged value the old interpreter uses for a value of type held in slot as rep. */
 static void slot_to_tagged(const iron_ir_slot_t *slot, const iron_runtime_type_t *type, iron_u8 rep, iron_stack_value_t *value)
 {
@@ -239,6 +314,8 @@ static int call_slow(iron_thread_context_t *thread, struct iron_ir_thread *state
     iron_u32 base = stack->size;
     iron_u32 index;
     iron_u32 first = 0;
+    iron_u32 offset = 0;
+    iron_u8 return_rep;
     iron_result_t result;
 
     state->top = record;
@@ -255,7 +332,7 @@ static int call_slow(iron_thread_context_t *thread, struct iron_ir_thread *state
         *failure = result;
         return IR_CALL_THREW;
     }
-    if (stack->capacity - stack->size < site->arg_slots + 1u) {
+    if (stack->capacity - stack->size < site->arg_count + 1u) {
         iron_fail_fast("Stack overflow.");
     }
     if (new_object) {
@@ -264,21 +341,40 @@ static int call_slow(iron_thread_context_t *thread, struct iron_ir_thread *state
         stack->data[stack->size++].value.obj = new_object;
         first = 1;
     }
-    for (index = first; index < site->arg_slots; index++) {
+    for (index = first; index < site->arg_count; index++) {
         /* The receiver is what the caller passed for the declared method: an object for a virtual call, even when the
          * implementation is a value type's method (the old interpreter unboxes it). */
         iron_runtime_method_t *declared = index == 0 && site->declared ? site->declared : method;
+        iron_runtime_type_t *type = iron_ir_argument_type(declared, index);
+        iron_u8 rep = (iron_u8)iron_ir_argument_rep(declared, index);
 
-        slot_to_tagged(&args[index - first], iron_ir_argument_type(declared, index), (iron_u8)iron_ir_argument_rep(declared, index),
-                       &stack->data[stack->size++]);
+        /* The old interpreter holds a value type as a boxed copy. The copies made so far are on the evaluation stack
+         * and the values still to copy in the caller's temporaries, both scanned by a collection. */
+        if (rep == IR_REP_VT) {
+            void *copy = iron_gc_alloc_copy(&thread->exec_ctx->gc, type, iron_type_storage_size(type), &args[offset]);
+
+            if (!copy) {
+                stack->size = base;
+                *failure = IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Cannot copy a value type argument");
+                (void)iron_throw_out_of_memory(thread);
+                return IR_CALL_THREW;
+            }
+            memset(&stack->data[stack->size], 0, sizeof(stack->data[0]));
+            stack->data[stack->size].type = IRON_VAL_VALUETYPE;
+            stack->data[stack->size++].value.obj = copy;
+            offset += iron_ir_value_slots(type);
+        } else {
+            slot_to_tagged(&args[offset], type, rep, &stack->data[stack->size++]);
+            offset++;
+        }
     }
-    result = iron_exec_call(thread, method, site->arg_slots);
+    result = iron_exec_call(thread, method, site->arg_count);
     if (!IRON_RESULT_OK(result)) {
         stack->size = base;
         *failure = result;
         return IR_CALL_THREW;
     }
-    if (!new_object && iron_ir_type_rep(method->return_type) != IR_REP_VOID) {
+    if (!new_object && (return_rep = (iron_u8)iron_ir_type_rep(method->return_type)) != IR_REP_VOID) {
         iron_stack_value_t value;
 
         if (stack->size != base + 1u) {
@@ -287,7 +383,7 @@ static int call_slow(iron_thread_context_t *thread, struct iron_ir_thread *state
             return IR_CALL_THREW;
         }
         value = stack->data[--stack->size];
-        if (!tagged_to_slot(thread->exec_ctx, &value, method->return_type, (iron_u8)iron_ir_type_rep(method->return_type), &args[0])) {
+        if (!tagged_to_slots(thread->exec_ctx, &value, method->return_type, return_rep, &args[0])) {
             (void)iron_throw_new(thread, "System.InvalidProgramException", "Common Language Runtime detected an invalid program.");
             return IR_CALL_THREW;
         }
@@ -450,6 +546,15 @@ static iron_bool type_test(iron_exec_context_t *ctx, iron_ir_type_site_t *site, 
     return passed;
 }
 
+/* The type test of unbox and unbox.any (III.4.32, III.4.33): box holds a value of type, or of a type unboxing treats
+ * as the same. */
+static inline iron_bool unbox_matches(iron_exec_context_t *ctx, void *box, iron_runtime_type_t *type)
+{
+    iron_runtime_type_t *boxed = iron_managed_reference_get_type(ctx->domain, box);
+
+    return boxed == type || iron_exec_unbox_compatible(boxed, type);
+}
+
 /* The type of a receiver or cast operand: from its header, or, when it may be a runtime type descriptor rather than a
  * heap object (IR_MAYBE_DESCRIPTOR), through iron_managed_reference_get_type. */
 static inline iron_runtime_type_t *object_type(iron_exec_context_t *ctx, void *object, iron_u32 maybe_descriptor)
@@ -573,6 +678,19 @@ static inline void set_native(iron_ir_slot_t *slot, iron_i64 value)
     {                                                                                                                  \
         fault = (code);                                                                                                \
         goto ir_fault;                                                                                                 \
+    }
+/* The checks of unbox and unbox.any (III.4.32, III.4.33): NullReferenceException for a null box, InvalidCastException
+ * naming both types when unbox_matches rejects it. */
+#define IR_UNBOX_TEST(box, type)                                                                                       \
+    {                                                                                                                  \
+        if (!(box)) {                                                                                                  \
+            IR_THROW(IR_FAULT_NULL);                                                                                   \
+        }                                                                                                              \
+        if (!unbox_matches(ctx, (box), (type))) {                                                                      \
+            IR_SAVE_PC();                                                                                              \
+            iron_throw_cast_failure(thread, iron_managed_reference_get_type(ctx->domain, (box)), (type));              \
+            goto ir_exception;                                                                                         \
+        }                                                                                                              \
     }
 
 /* Runs from entry, a record whose RET leaves the loop, until it returns or an exception leaves it. */
@@ -903,17 +1021,8 @@ ir_dispatch:
         IR_CASE(UNBOX_ANY) {
             void *box = S(IR_B).p;
             iron_runtime_type_t *type = (iron_runtime_type_t *)pc[1].u.p;
-            iron_runtime_type_t *boxed;
 
-            if (!box) {
-                IR_THROW(IR_FAULT_NULL);
-            }
-            boxed = iron_managed_reference_get_type(ctx->domain, box);
-            if (boxed != type && !iron_exec_unbox_compatible(boxed, type)) {
-                IR_SAVE_PC();
-                iron_throw_cast_failure(thread, boxed, type);
-                goto ir_exception;
-            }
+            IR_UNBOX_TEST(box, type);
             load_access(&fp[IR_A], box, IR_C);
             IR_NEXT(2);
         }
@@ -972,7 +1081,7 @@ ir_dispatch:
             if ((uint32_t)S(IR_C).i4 >= payload->length) {
                 IR_THROW(IR_FAULT_INDEX);
             }
-            /* III.4.10: the element type must be the class exactly (checked for reference types, as .NET does). */
+            /* III.4.9: the element type must be the token's exactly when iron_exec_ldelema_exact_type gave one. */
             if (expected && type->element != expected) {
                 IR_THROW(IR_FAULT_ARRAY_TYPE);
             }
@@ -988,6 +1097,90 @@ ir_dispatch:
             }
             IR_STORE_REF(S(IR_A).p, element, value);
             IR_NEXT(1);
+        }
+        IR_CASE(COPY) {
+            memmove(&fp[IR_A], &fp[IR_B], (iron_size)IR_C * sizeof(iron_ir_slot_t));
+            IR_NEXT(1);
+        }
+        IR_CASE(ZERO) {
+            memset(&fp[IR_A], 0, (iron_size)IR_C * sizeof(iron_ir_slot_t));
+            IR_NEXT(1);
+        }
+        IR_CASE(LDOBJ_VT) {
+            const void *source = S(IR_B).p;
+
+            if (!source) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            iron_ir_copy_value(&fp[IR_A], source, IR_C);
+            IR_NEXT(1);
+        }
+        IR_CASE(STOBJ_VT) {
+            void *target = S(IR_A).p;
+
+            if (!target) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            IR_STORE_VALUE(target, &fp[IR_B], IR_C);
+            IR_NEXT(1);
+        }
+        IR_CASE(INITOBJ) {
+            void *target = S(IR_A).p;
+
+            if (!target) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            memset(target, 0, IR_C);
+            IR_NEXT(1);
+        }
+        IR_CASE(BOX_VT) {
+            iron_runtime_type_t *type = (iron_runtime_type_t *)pc[1].u.p;
+            void *box;
+
+            IR_SAVE_PC();
+            box = iron_gc_alloc(ctx, type);
+            if (!box) {
+                IR_THROW(IR_FAULT_OUT_OF_MEMORY);
+            }
+            IR_STORE_VALUE(box, &fp[IR_B], IR_C);
+            S(IR_A).p = box;
+            IR_NEXT(2);
+        }
+        IR_CASE(BOX_PTR) {
+            iron_runtime_type_t *type = (iron_runtime_type_t *)pc[1].u.p;
+            const void *source = S(IR_B).p;
+            void *box;
+
+            if (!source) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            /* The address stays in its temporary, listed by the stack shape, while the box is allocated; a Nullable<T>
+             * is boxed as its T, and one without a value as null, which the call then dereferences (III.4.1). */
+            IR_SAVE_PC();
+            if (!iron_box_storage_value(ctx, type, source, &box)) {
+                IR_THROW(IR_FAULT_OUT_OF_MEMORY);
+            }
+            if (!box) {
+                IR_THROW(IR_FAULT_NULL);
+            }
+            S(IR_A).p = box;
+            IR_NEXT(2);
+        }
+        IR_CASE(UNBOX_VT) {
+            void *box = S(IR_B).p;
+            iron_runtime_type_t *type = (iron_runtime_type_t *)pc[1].u.p;
+
+            IR_UNBOX_TEST(box, type);
+            iron_ir_copy_value(&fp[IR_A], box, IR_C);
+            IR_NEXT(2);
+        }
+        IR_CASE(UNBOX) {
+            void *box = S(IR_B).p;
+            iron_runtime_type_t *type = (iron_runtime_type_t *)pc[1].u.p;
+
+            IR_UNBOX_TEST(box, type);
+            S(IR_A).p = box;
+            IR_NEXT(2);
         }
         IR_CASE(CALL_INIT) {
             site = (iron_ir_call_site_t *)pc[1].u.p;
@@ -1114,6 +1307,10 @@ ir_enter:
         IR_CASE(RET_VOID) {
             goto ir_return;
         }
+        IR_CASE(RET_VT) {
+            IR_STORE_VALUE(record->ret, &fp[IR_A], IR_C);
+            goto ir_return;
+        }
 #if !defined(IRON_HAVE_COMPUTED_GOTO)
         case IR_OP_COUNT:
         default:
@@ -1148,13 +1345,18 @@ iron_bool iron_ir_arguments_supported(const struct iron_ir_method *ir, const iro
 {
     iron_u32 index;
 
-    if (arg_count != ir->arg_slots || (arg_count != 0 && !args)) {
+    if (arg_count != ir->arg_count || (arg_count != 0 && !args)) {
         return IRON_FALSE;
     }
     for (index = 0; index < arg_count; index++) {
         iron_value_type_t type = args[index].type;
 
         switch (ir->arg_reps[index]) {
+            case IR_REP_VT:
+                if (!tagged_value_bytes(&args[index], iron_ir_argument_type(ir->method, index))) {
+                    return IRON_FALSE;
+                }
+                break;
             case IR_REP_REF:
                 if (type != IRON_VAL_OBJ) {
                     return IRON_FALSE;
@@ -1186,6 +1388,7 @@ iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_meth
     struct iron_ir_thread *state = thread_state(thread);
     iron_ir_frame_t *below;
     iron_ir_frame_t *entry;
+    struct iron_stack_frame *outer_entry_frame;
     iron_ir_slot_t value;
     iron_result_t status;
     iron_u32 index;
@@ -1196,7 +1399,8 @@ iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_meth
     below = state->top;
     entry = place_frame(thread, state, below, below ? below->fp + below->ir->frame_slots : NULL, NULL, ir);
     for (index = 0; index < arg_count; index++) {
-        if (!tagged_to_slot(thread->exec_ctx, &args[index], iron_ir_argument_type(ir->method, index), ir->arg_reps[index], &entry->fp[index])) {
+        if (!tagged_to_slots(thread->exec_ctx, &args[index], iron_ir_argument_type(ir->method, index), ir->arg_reps[index],
+                             &entry->fp[ir->arg_offsets[index]])) {
             return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Argument of a kind the method does not take");
         }
     }
@@ -1207,8 +1411,41 @@ iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_meth
     entry->ret = &value;
     entry->flags = IR_FRAME_ENTRY;
     entry->old_frame = thread->current_frame;
+    if (ir->return_rep == IR_REP_VT) {
+        /* A value type is returned into a box the old interpreter takes as its value: allocated before the method runs,
+         * with the frame enumerated from its entry (the arguments are in it now), and kept on the evaluation stack. */
+        iron_runtime_type_t *type = ir->method->return_type;
+        void *box;
+
+        if (thread->eval_stack.size >= thread->eval_stack.capacity) {
+            iron_fail_fast("Stack overflow.");
+        }
+        entry->pc = ir->code;
+        state->top = entry;
+        box = iron_gc_alloc_object(&thread->exec_ctx->gc, type, iron_type_storage_size(type));
+        state->top = below;
+        if (!box) {
+            return iron_throw_out_of_memory(thread) == IRON_INTERP_EXCEPTION ? IRON_ERROR(IRON_ERR_EXCEPTION, "Unhandled exception")
+                                                                           : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Cannot allocate the return value");
+        }
+        memset(&thread->eval_stack.data[thread->eval_stack.size], 0, sizeof(thread->eval_stack.data[0]));
+        thread->eval_stack.data[thread->eval_stack.size].type = IRON_VAL_VALUETYPE;
+        thread->eval_stack.data[thread->eval_stack.size++].value.obj = box;
+        entry->ret = (iron_ir_slot_t *)box;
+    }
+    outer_entry_frame = thread->ir_entry_frame;
+    thread->ir_entry_frame = thread->current_frame;
     status = run(thread, state, entry);
+    thread->ir_entry_frame = outer_entry_frame;
     state->top = below;
+    if (ir->return_rep == IR_REP_VT) {
+        iron_stack_value_t box = thread->eval_stack.data[--thread->eval_stack.size];
+
+        if (IRON_RESULT_OK(status) && result) {
+            *result = box;
+        }
+        return status;
+    }
     if (IRON_RESULT_OK(status) && result && ir->return_rep != IR_REP_VOID) {
         slot_to_tagged(&value, ir->method->return_type, ir->return_rep, result);
     }

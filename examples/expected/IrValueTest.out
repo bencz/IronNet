@@ -1,0 +1,24 @@
+(1, 2)
+(11, 22)
+(8, 9)
+107
+56
+200 True z
+box! 3 (3, -3) 2 4
+(2, 2) (1, 1)
+(0, 0)
+57
+(9, 10) label! -4
+35
+static! 5 (5, -5) 2 6
+(4, 5) (4, 5) 9
+42
+key=42
+(3, 4) 3
+82
+item199! 199 (199, -199) 2 200
+Int32 Point DayOfWeek String
+[] [7] (3, 4) Friday
+GetType of an empty Nullable: NullReferenceException
+null unbox: NullReferenceException
+wrong unbox: InvalidCastException

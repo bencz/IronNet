@@ -3,12 +3,17 @@
  * thread.c - Threads, mutexes, condition variables and thread-local storage on POSIX systems
  */
 
+#include "../backend.h"
 #include "iron/thread.h"
 #include <errno.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+/* The smallest stack where the system's minimum is indeterminate, as in CoreCLR's PAL (pal/src/thread/thread.cpp). */
+#define THREAD_FALLBACK_STACK_MIN ((iron_size)64 << 10)
 
 typedef struct thread_start_info {
     iron_thread_fn function;
@@ -25,12 +30,39 @@ static void *thread_proc(void *parameter)
     return function(argument);
 }
 
-iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *arg)
+/* size rounded up to a multiple of page; 0 when that overflows. */
+static iron_size round_up_to_page(iron_size size, iron_size page)
+{
+    return size > (iron_size)-1 - (page - 1u) ? 0 : (size + page - 1u) / page * page;
+}
+
+/* stack_size rounded up to the page size, then raised to the system's minimum, which pthread_attr_setstacksize rejects
+ * sizes below (and some systems sizes that are not page multiples); 0 when the rounding overflows. */
+static iron_size thread_stack_size(iron_size stack_size)
+{
+    iron_size page = iron_platform_query_page_size();
+    long system_minimum = sysconf(_SC_THREAD_STACK_MIN);
+    iron_size minimum;
+
+    if (page == 0) {
+        return 0;
+    }
+    stack_size = round_up_to_page(stack_size, page);
+    minimum = round_up_to_page(system_minimum > 0 ? (iron_size)system_minimum : THREAD_FALLBACK_STACK_MIN, page);
+    return stack_size != 0 && stack_size < minimum ? minimum : stack_size;
+}
+
+iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *arg, iron_size stack_size)
 {
     thread_start_info_t *info;
+    pthread_attr_t attributes;
+    int created;
 
     if (!thread || !fn) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid thread or entry point");
+    }
+    if (stack_size != 0 && (stack_size = thread_stack_size(stack_size)) == 0) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Thread stack size out of range");
     }
 
     memset(thread, 0, sizeof(*thread));
@@ -41,7 +73,16 @@ iron_result_t iron_thread_start(iron_thread_t *thread, iron_thread_fn fn, void *
 
     info->function = fn;
     info->argument = arg;
-    if (pthread_create(&thread->handle, NULL, thread_proc, info) != 0) {
+    if (pthread_attr_init(&attributes) != 0) {
+        free(info);
+        return IRON_ERROR(IRON_ERR_THREAD_CREATE, "pthread_attr_init failed");
+    }
+    created = stack_size != 0 ? pthread_attr_setstacksize(&attributes, stack_size) : 0;
+    if (created == 0) {
+        created = pthread_create(&thread->handle, &attributes, thread_proc, info);
+    }
+    pthread_attr_destroy(&attributes);
+    if (created != 0) {
         free(info);
         return IRON_ERROR(IRON_ERR_THREAD_CREATE, "pthread_create failed");
     }

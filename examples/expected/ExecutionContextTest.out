@@ -1,0 +1,97 @@
+-- first use of the thread pool
+UnsafeQueueUserWorkItem on a new worker: null/0
+-- await
+after Task.Delay: outer/1
+after Task.Yield: outer/1
+after ConfigureAwait(false): outer/1
+caller while the method is suspended: outer/1
+method: inside/1 then inside/1
+caller after the method: outer/1
+-- tasks and the thread pool
+Task.Run: tasks/0
+after a task changed it: tasks/0
+ContinueWith captures at registration: tasks/0
+Task created with a value, started later: tasks/0
+QueueUserWorkItem: tasks/0
+UnsafeQueueUserWorkItem: null/0
+new Thread: tasks/0
+Timer: tasks/0
+-- cancellation callbacks
+Register(Action): registered/0
+Register(Action<object>, object): state registered/0
+useSynchronizationContext: 1 send, current in the callback False
+after Cancel: canceling/0
+registered after the cancellation runs at once: canceling/0
+Register(null): System.ArgumentNullException: Value cannot be null. (Parameter 'callback')
+Register(null, true): System.ArgumentNullException: Value cannot be null. (Parameter 'callback')
+Register(null, state, false): System.ArgumentNullException: Value cannot be null. (Parameter 'callback')
+-- SuppressFlow
+IsFlowSuppressed: False
+IsFlowSuppressed: True
+Capture is null: True
+value on this thread: suppressed/0
+second SuppressFlow is the default control: True, equals the first: False
+QueueUserWorkItem while suppressed: null/0
+new Thread while suppressed: null/0
+IsFlowSuppressed after Undo: False
+Undo again: ok
+RestoreFlow when not suppressed: System.InvalidOperationException: Cannot restore context flow when it is not suppressed.
+RestoreFlow: False
+inside using: True
+after using: False
+Undo on another thread: System.InvalidOperationException: AsyncFlowControl object must be used on the thread where it was created.
+Undo after RestoreFlow: System.InvalidOperationException: AsyncFlowControl objects can be used to restore flow only on a Context that had its flow suppressed.
+IsFlowSuppressed at the end: False
+-- Capture, Run and notifications
+after Restore(default): null/0
+Capture twice without values is one instance: True
+Thread.ExecutionContext is Capture: True
+CreateCopy: True
+Capture twice with values is one instance: True
+Run(empty) state: null/0 null
+after Run: run/0 first
+Run(captured): run/0 first
+Run(null): System.InvalidOperationException: Cannot call Set on a null context
+Restore(null): System.InvalidOperationException: Cannot call Set on a null context
+exception from Run: thrown in Run, value restored: second
+after Restore(empty): null/0 null
+after Restore(captured): run/0 first
+this thread: null -> first
+this thread: first -> null (context)
+this thread: null -> inside Run
+this thread: inside Run -> first (context)
+this thread: first -> second
+this thread: second -> first (context)
+this thread: first -> second (context)
+this thread: second -> null (context)
+this thread: null -> second (context)
+this thread: second -> null (context)
+this thread: null -> first (context)
+this thread: first -> for the thread
+other thread: null -> for the thread (context)
+other thread: for the thread -> set on the thread
+other thread: set on the thread -> null (context)
+this thread: for the thread -> null
+default int: 0
+zero stored: 0
+twenty locals: v0v7v16v19, cleared null null, kept v18
+-- cultures
+method that set the invariant culture: 1.5
+caller keeps its culture: 1,5
+new Thread while suppressed: 1.5
+-- awaiters called directly
+TaskAwaiter.OnCompleted: awaiter/0
+TaskAwaiter.UnsafeOnCompleted: null/0
+TaskAwaiter<T>.UnsafeOnCompleted: null/0
+ConfiguredTaskAwaiter.OnCompleted: awaiter/0
+ConfiguredTaskAwaiter.UnsafeOnCompleted: null/0
+ValueTaskAwaiter.OnCompleted: awaiter/0
+ValueTaskAwaiter.UnsafeOnCompleted: null/0
+YieldAwaiter.OnCompleted: awaiter/0
+YieldAwaiter.UnsafeOnCompleted: null/0
+YieldAwaiter.OnCompleted posted to a context: null/0
+TaskAwaiter.OnCompleted posted to a context: null/0
+await under SuppressFlow: null/0
+later work items see a value an earlier one set: none
+Thread.CurrentCulture set before Start: 1,5 awaiter/0, this thread 1.5
+callback sent to another thread disposes its registration: awaiter/0

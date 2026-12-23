@@ -13,7 +13,8 @@ are the examples named in section 2. Paths are relative to the repository root.
   share one). Most of it is ported from dotnet/runtime `v10.0.0` and listed in `THIRD-PARTY-NOTICES.md`: the exception
   family, `String` and its comparison, search and manipulation members, `Char` and the Unicode tables, number
   formatting and parsing for every primitive, `Decimal` (with `DecCalc`), `Convert`, `BitConverter`, `IConvertible`,
-  `Enum`, `Tuple`, `Lazy<T>`, `Random`, `Guid`, composite formatting, `StringBuilder`, the encodings,
+  `Enum`, `Tuple`, `Lazy<T>`, `Random`, `Guid`, composite formatting, `FormattableString`, `StringBuilder`, the
+  encodings,
   `DateTime`, `DateTimeOffset` and `TimeSpan` formatting (`DateTimeFormat`, `TimeSpanFormat`), `Debug`,
   the invariant-mode globalization types, `TextWriter`/`TextReader`, `Console`, all of `System.Linq.Enumerable`, the
   generic collections (`List`, `Dictionary`, `HashSet`, `Queue`, `Stack`, `LinkedList`,
@@ -23,17 +24,34 @@ are the examples named in section 2. Paths are relative to the repository root.
 - Ported code that used spans, generic math or vectors is adapted to arrays (`ArrayView<T>` stands in for the spans
   over arrays and list storage) and per-type code, keeping the observable behavior: the same exceptions and messages,
   the same calls of user callbacks (selectors, comparers, collection members), the same ordering of equal elements.
+- The transcendental functions of `Math` call the platform's C library (`src/corlib/math.c`), as .NET's do, so
+  their last bit can differ between platforms, on .NET too (under Wine, the i686 msvcrt's `sinh(1)` differs from
+  glibc's in the last digit); `examples/MathFamilyTest.cs` prints them with 15 significant digits. Number
+  formatting and parsing do not depend on the C library (native-corlib section 3).
 - Globalization runs in invariant mode, as .NET does with `InvariantGlobalization` set: `CultureInfo.CurrentCulture` is
   the invariant culture, culture-sensitive comparison is ordinal, `IgnoreCase` uses the simple case mapping of
   `CharUnicodeInfo`, and creating any other culture throws `CultureNotFoundException` with .NET's message.
 - Async runs on a managed thread pool (`corlib/System/Threading/ThreadPool.cs`: one global queue, background workers,
   starvation-driven injection) and a timer queue (`TimerQueue.cs`: one background thread over a min-heap of due times).
-  `Task.Start`/`Run`, await continuations without a custom SynchronizationContext, `Task.Yield`, `ContinueWith`,
-  `SynchronizationContext.Post` and `ThrowAsync` queue to the pool; `Task.Delay`, `CancelAfter` and `Timer` are timers
-  of the queue (`examples/ThreadPoolTimerTest.cs`). Queuing throws only when the item could not be queued (`Task.Start`
-  then faults the task); a worker or timer thread that cannot start once it is queued is retried by the starvation check
-  or the next queued item, and a task runs only from `WaitingToRun`, so it never runs after completing. CTest cannot
-  make thread creation fail, so this path is covered by review and by a manual run under an `RLIMIT_NPROC` of 1.
+  `Task.Start`/`Run`, `Task.Yield`, `ContinueWith`, `SynchronizationContext.Post` and `ThrowAsync` queue to the pool.
+  The first await continuation of a completing task runs on the completing thread when that thread may run it and
+  `RuntimeHelpers.TryEnsureSufficientExecutionStack` allows, as in .NET; the others are queued to the pool or posted
+  to their captured context first (a posted continuation runs without making the context current, as in .NET).
+  `Task.Delay`, `CancelAfter` and `Timer` are timers of the queue (`examples/ThreadPoolTimerTest.cs`). Queuing throws
+  only when the item could not be queued (`Task.Start` then faults the task); a worker or timer thread that cannot
+  start once it is queued is retried by the starvation check or the next queued item, and a task runs only from
+  `WaitingToRun`, so it never runs after completing. CTest cannot make thread creation fail, so this path is covered
+  by review and by a manual run under an `RLIMIT_NPROC` of 1.
+- `SemaphoreSlim` is dotnet/runtime's: its validation, asynchronous waiters served in FIFO order whose continuations
+  never run inside `Release`, a blocking `Wait` that queues behind asynchronous waiters, and the faulted task .NET
+  returns for a `WaitAsync` timeout outside the timer range (the waiter then stays queued and takes a released count).
+  It does not spin before blocking, and a timed or cancelable `WaitAsync` waits with `Task.WhenAny` over the waiter
+  and a `Task.Delay` where .NET 10 uses `Task.WaitAsync`. `Semaphore` throws `SemaphoreFullException` and .NET's
+  argument exceptions, and `Task.Delay` takes .NET's timer range, up to 4294967294 ms
+  (`examples/SemaphoreSlimTest.cs`). Instructions per operation on a Release build (callgrind): uncontended `Wait` and
+  `Release` 43.6K, against 4.7K for a `lock` block, because their value-type locals and exception clauses keep them on
+  the old interpreter (IronIR does not translate either yet); `WaitAsync` completed by `Release` and waited for 77K; a
+  timed `WaitAsync` completed the same way 455K, mostly the linked token source, the delay timer and the pool hop.
 - `GCHandle`, `WeakReference` and `WeakReference<T>` hold handles of the collector's handle table (`src/gc/handles.c`)
   through the internal calls of `src/corlib/marshal.c`. Pinning follows .NET's rule (an object that holds references,
   a `Type` included, is refused), and `AddrOfPinnedObject` gives the first element, character or field. A handle
@@ -44,10 +62,11 @@ are the examples named in section 2. Paths are relative to the repository root.
   `enable_finalization` off keeps one handle-table slot per weak reference ever created; the serialization
   members are absent with the rest of `System.Runtime.Serialization` (`examples/GCHandleTest.cs`,
   `examples/WeakReferenceTest.cs`).
-- Top risk 1, async: the Task implementation and its builders still allocate heavily (section 2).
+- Top risk 1, async: there is no `TaskScheduler` or `TaskFactory`, and `ContinueWith` offers 2 of its 40 overloads
+  (section 2).
 - Top risk 2, missing contract surface: a netstandard binary that touches an absent member fails with
-  `MissingMethodException`; `TaskFactory`, `SemaphoreSlim`, file IO, `DateTime` parsing and custom attribute reflection
-  are the gaps most programs hit (section 3).
+  `MissingMethodException`; `TaskFactory`, file IO, `DateTime` parsing and custom attribute reflection are the gaps
+  most programs hit (section 3).
 - Top risk 3, VM-coupled gaps: `Type` does not derive from `MemberInfo`, exceptions have no stack traces, strings have
   no NUL terminator (section 2).
 - Local time follows the operating system's time-zone rules for each instant (`iron_platform_local_utc_offset`, behind
@@ -57,9 +76,24 @@ are the examples named in section 2. Paths are relative to the repository root.
   except one converted from a UTC instant in the repeated hour, which keeps the daylight offset through .NET's
   ambiguous-DST kind, so it converts back to the same instant (`examples/LocalTimeTest.cs`). `TimeZoneInfo` itself is
   absent.
-- The current culture flows like .NET's `ExecutionContext` flows it, through `FlowedCultures`
-  (`corlib/System/Threading/FlowedCultures.cs`): captured at `Thread.Start`, at task creation and at each `await`, and
-  applied where the work runs. Nothing else of the execution context flows yet (no `AsyncLocal<T>`).
+- `ExecutionContext` and `AsyncLocal<T>` are dotnet/runtime's (`ExecutionContext.cs`, `AsyncLocal.cs`): an immutable
+  context of `AsyncLocal` values whose default is a shared instance (null in the thread), captured without allocating
+  when nothing changed. It flows where .NET flows it: `Thread.Start`, `ThreadPool.QueueUserWorkItem`, task creation
+  (so `Task.Run` and `ContinueWith`), every `await` (the state-machine box records the context of each await, and an
+  awaiter's `OnCompleted`, unlike `UnsafeOnCompleted`, captures it too), `Timer` callbacks and
+  `CancellationToken.Register` (whose `useSynchronizationContext` overloads send the callback to the captured
+  context). The Unsafe paths and a suppressed flow capture nothing. An async method, a task or `ExecutionContext.Run`
+  that changes a value does not change the caller's; the pool's and the timer's own threads start on the default
+  context, and a worker returns to it after each work item. The current cultures are `AsyncLocal` values whose
+  change handlers keep the `Thread`'s culture fields, as .NET's thread-static ones (`examples/ExecutionContextTest.cs`,
+  `examples/CultureFlowTest.cs`).
+  Known divergence to undo: the box's `MoveNext` and the builders' `Start` restore the contexts without .NET's
+  `try`/`finally`, because IronIR does not translate methods with exception clauses yet and such a method would run
+  on the old interpreter on every await; a builder that throws (misuse) therefore leaves them changed. .NET's
+  `try`/`finally` comes back once IronIR runs exception clauses (section 2). Other differences: there is no
+  serialization member;
+  `Thread.UnsafeStart` and `CancellationToken.UnsafeRegister(Action<object>, object)` are internal (public in .NET,
+  absent from .NET Standard 2.0), and the overloads taking an `Action<object, CancellationToken>` are absent.
 - Byte order: the corlib reinterprets values only between types of the same size (floating-point bits, `Interlocked`
   on `float`, `double` and `IntPtr`), which gives the same values on either byte order, and the UTF-16 and UTF-32
   encodings write each byte explicitly (`examples/ByteOrderTest.cs`). `BitConverter` works in the host's byte order,
@@ -86,12 +120,11 @@ are the examples named in section 2. Paths are relative to the repository root.
   `examples/MethodInvokeTest.cs`); `Type.TypeHandle`, `GetTypeHandle`, `TypeInitializer` and
   `RuntimeHelpers.RunClassConstructor` (`examples/ReflectionHidingTest.cs`).
 - Still absent, so a netstandard binary using them fails with `MissingMethodException` or a type load error:
-  `Task.Factory`, `SemaphoreSlim`, `ArraySegment<T>`, `Activator`, the `Convert.ToDateTime`
-  family, the `String(sbyte*)` constructors, `String.Normalize`, `Path`/`File`, `Environment.GetCommandLineArgs`,
-  `Exception.Source`, the binary serialization members of the collections (`ISerializable`,
-  `IDeserializationCallback`), `DateTime`/`TimeSpan`/`DateTimeOffset` `Parse`, the public `DateTimeFormatInfo` and
-  calendars (an internal invariant `DateTimeFormatInfo` drives formatting), `GetDateTimeFormats`,
-  `Type.GetMethod`/`GetConstructor` with a `Binder`.
+  `Task.Factory`, `ArraySegment<T>`, `Activator`, the `Convert.ToDateTime` family, the `String(sbyte*)` constructors,
+  `String.Normalize`, `Path`/`File`, `Environment.GetCommandLineArgs`, `Exception.Source`, the binary serialization
+  members of the collections (`ISerializable`, `IDeserializationCallback`), `DateTime`/`TimeSpan`/`DateTimeOffset`
+  `Parse`, the public `DateTimeFormatInfo` and calendars (an internal invariant `DateTimeFormatInfo` drives
+  formatting), `GetDateTimeFormats`, `Type.GetMethod`/`GetConstructor` with a `Binder`.
 - Note: the VM resolves every local type of a method before running it, so one unknown type in `Main` fails the program
   before the first statement (with `BadImageFormatException` or `OutOfMemoryException` instead of .NET's
   `TypeLoadException`).
@@ -103,12 +136,6 @@ are the examples named in section 2. Paths are relative to the repository root.
   `Environment.FailFast` and a failed `Debug.Assert` (`Process terminated.`, the message, abort).
 - `AppDomain.UnhandledException` and `TaskScheduler.UnobservedTaskException` do not exist.
 - Fix: stack capture at throw; the two events.
-
-### [low] TaskCreationOptions.RunContinuationsAsynchronously is discarded
-- Category: contract-mismatch. Status: by reading (`corlib/System/Threading/Tasks/Task.cs`). The option is validated
-  and then ignored; harmless today only because no continuation runs inline. (`Task<T>.Result` and `Wait` now wrap
-  failures in `AggregateException`, an `OperationCanceledException` whose token does not match the task's faults it,
-  and `Wait` after `Dispose` works: `examples/SilentFixesTest.cs`.)
 
 ### [high] Reflection type hierarchy and names differ from .NET
 - Category: correctness, contract-mismatch. Status: CONFIRMED.
@@ -138,18 +165,42 @@ are the examples named in section 2. Paths are relative to the repository root.
   are the ASCII runs of the ignore-case comparisons and case mappings (`Globalization/Ordinal.cs` hands each code unit
   outside ASCII to the managed Unicode path); `Concat` allocates once (`examples/StringIgnoreCaseTest.cs`).
 
-### [medium] Async infrastructure allocates heavily even on synchronous paths
-- Category: performance, design. Status: CONFIRMED (code + measurement).
-- `AsyncTaskMethodBuilder.Create()` eagerly allocates a `TaskCompletionSource`, a `Task<object>` and a `_gate` object
-  (`Runtime/CompilerServices/AsyncTaskMethodBuilder.cs`, `Threading/Tasks/Task.cs`). Each suspension adds a box of the
-  state machine (re-boxed at every await), a delegate, an `AsyncContinuation`, a `List<Action>` and a thread.
-  `Task<T>.TrySetResult` allocates a closure; `Finish` allocates `new Action[0]`; every `GetResult` takes a monitor.
-- Measured: awaiting an already completed `Task.FromResult` costs about 135 µs; calling a trivially synchronous `async
-  Task<int>` method about 242 µs (a plain loop iteration is about 1 µs).
-- `AsyncValueTaskMethodBuilder` always builds a Task (`AsyncValueTaskMethodBuilder.cs`), so `ValueTask` saves nothing.
-  `UnsafeOnCompleted` equals `OnCompleted`; there is no `ExecutionContext`, `AsyncLocal<T>`, `TaskScheduler`,
-  `TaskFactory`, `Task.Id`, or `IAsyncResult` on Task.
-- Semantics that are right: SynchronizationContext capture/restore, `ConfigureAwait(false)`,
+### [medium] Async costs and the missing task scheduler
+- Category: performance, contract-mismatch. Status: CONFIRMED (code + measurement).
+- In place, as in .NET (`Runtime/CompilerServices/AsyncTaskMethodBuilderOfTResult.cs`, `AsyncStateMachineBox.cs`,
+  `Threading/Tasks/TaskCache.cs`): a builder creates its task only when it needs one. A method that completes
+  synchronously returns the task of `Task.FromResult`: `Task.CompletedTask` for an `async Task`, a cached task for
+  `bool`, for `int` in [-1, 9) and for the null of a reference type, otherwise one new task. A method that suspends
+  allocates, at its first suspension, one box that is its task and holds the state machine, and one `MoveNext`
+  delegate; each suspension then adds one `AsyncContinuation`. Task state is one int updated with
+  `Interlocked.CompareExchange`, the continuation slot holds one continuation and becomes a list for more, the monitor
+  of `Wait` exists only once a thread blocks, and `GetResult` or `Result` of a completed task take no lock. An
+  `OperationCanceledException` thrown by an async method is the exception that awaiting rethrows. The `ValueTask<T>`
+  of a method that completes synchronously holds its result without a task. The first await continuation of a
+  completing task runs inline under .NET's conditions (no `RunContinuationsAsynchronously` on the task, enough stack,
+  the continuation's context current or none but the default one), and the others are scheduled before it
+  (`examples/AsyncBuilderTest.cs`). The stack guard answers on the main thread and on threads started with a
+  `maxStackSize` (`examples/StackGuardTest.cs`). On a 512 KiB thread it already reports too little stack at the first
+  frame of a method the old interpreter runs, where .NET allows thousands of frames, because the old engine's margin
+  (32 times the largest native call seen) takes most of such a stack; the example uses 2 and 4 MiB.
+- Measured on a Release build, in µs per call before and after this layout (state machines of an optimized build),
+  with .NET 10 last: synchronous `async Task` 12 and 5.8 (0.06), synchronous `async Task<int>` 16.8 and 5.4 (0.11),
+  awaiting `Task.FromResult` 29 and 9.4 (0.18), `Task.FromResult` 10.5 and 1.8 (0.02), ten nested awaits that
+  suspend once 187 and 68 (1.25), `Task.Yield` awaited and waited for 66 and 56 (11.4). Running the first
+  continuation inline then cut a chain of ten awaits completed by `TrySetResult` from 1.62M to 1.28M instructions
+  (callgrind).
+- Remaining differences: a `ContinueWith` continuation and the internal completions of `WhenAll`, `WhenAny` and
+  `Unwrap` run in registration order, without .NET's first pass that queues `ContinueWith` tasks before the
+  synchronous ones, and ignore `RunContinuationsAsynchronously`. `Task.FromResult` does not cache
+  the default of other value types or the null of `Nullable<T>`, which .NET does, so `ReferenceEquals` of two such
+  tasks is False here. There is no `TaskScheduler`, `TaskFactory`, `Task.Id`, or `IAsyncResult` on Task.
+- Known divergence to undo: `AsyncStateMachineBox.MoveNext` and `AsyncContinuation.Start` (the builders' `Start`)
+  restore the ExecutionContext and SynchronizationContext without the `try`/`finally` of .NET's
+  `ExecutionContext.RunInternal` and `AsyncMethodBuilderCore.Start`. It is a workaround for IronIR, which does not
+  translate methods with exception clauses yet; when it does, both get .NET's `try`/`finally` back.
+- Semantics that are right: `Task<T>.Result` and `Wait` wrap failures in `AggregateException`, an
+  `OperationCanceledException` whose token does not match the task's faults it, and `Wait` after `Dispose` works
+  (`examples/SilentFixesTest.cs`); SynchronizationContext capture/restore, `ConfigureAwait(false)`,
   `OperationCanceledException` mapped to Canceled in builders, WhenAll exception aggregation, Unwrap, cancellation
   registration ordering and disposal.
 
@@ -229,7 +280,7 @@ are the examples named in section 2. Paths are relative to the repository root.
 
 ### Cross-area observations seen while probing (owners: other reviewers)
 - Recursion: `Rec(900)` prints the result and then dumps core; `Rec(2000)` aborts with "double free or corruption"; an
-  async recursion of depth 1100 segfaults. .NET handles 20,000.
+  async recursion of depth 800 ends with `Stack overflow.` on a Debug build (depth 500 completes). .NET handles 20,000.
 - Converting a NaN, an infinity or an out-of-range floating-point value to an integer does not saturate as .NET 9 and
   later do on every platform (`(long)double.NaN` is 0 on .NET, `long.MinValue` here); so `DateTime.AddDays(double.NaN)`
   throws where .NET returns the same date.
@@ -240,7 +291,7 @@ are the examples named in section 2. Paths are relative to the repository root.
 ## 3. Missing features against the .NET Standard 2.0 contract, by priority
 
 P0, blocks typical console programs and most libraries:
-- String: `Normalize`/`IsNormalized`, `FormattableString`, the `sbyte*` constructors.
+- String: `Normalize`/`IsNormalized`, the `sbyte*` constructors.
 - Numbers: `BigInteger`, `BinaryPrimitives`, `Convert.ToDateTime` (with `DateTime` parsing), `Random.Shared`.
 - Console: `ReadKey`, `KeyAvailable`, colors, cursor and window members, `IsOutputRedirected` (needs `isatty`).
 - Core types: `ArraySegment<T>`, `Activator`,
@@ -264,10 +315,9 @@ P1, async and threading:
 - `ThreadPool.RegisterWaitForSingleObject` (and `RegisteredWaitHandle`), `TaskScheduler`, `TaskFactory`,
   `TaskContinuationOptions`, `WhenAll/WhenAny(IEnumerable<>)`, `ContinueWith` overloads,
   `Task.Id/CurrentId/Factory/CreationOptions`, `Parallel`.
-- `ExecutionContext`, `AsyncLocal<T>`, `ThreadLocal<T>`, `[ThreadStatic]`, `SemaphoreSlim` (with `WaitAsync`),
-  `ManualResetEventSlim`, `SpinWait`, `SpinLock`, `Volatile`, `LazyInitializer`, `ReaderWriterLockSlim`,
-  `CountdownEvent`, `Barrier`, `WaitHandle.WaitAny/WaitAll`, `Thread.Yield/SpinWait`,
-  `Timeout`.
+- `ThreadLocal<T>`, `[ThreadStatic]`, `ManualResetEventSlim`, `SpinWait`,
+  `SpinLock`, `Volatile`, `LazyInitializer`, `ReaderWriterLockSlim`, `CountdownEvent`, `Barrier`,
+  `WaitHandle.WaitAny/WaitAll`, `Thread.Yield/SpinWait`, `Timeout`.
 - `System.Collections.Concurrent` (0/10), `Progress<T>`.
 
 P2, LINQ and collections:
@@ -304,11 +354,13 @@ split:
 - Managed: argument validation, exceptions, object model, policy, anything O(1) per call.
 - Native internal calls: loops over raw memory long enough to repay the call (an internal call with pinned
   arguments costs more than a short loop that IronIR runs: a native digit scan made `int.Parse` 4.8 µs, the managed
-  loop 2.3 µs, so per-number digit loops stay managed). In place: `SpanHelpers` (`Memmove`, `Fill`, char search,
-  sequence search and compare, hash, ASCII case mapping and ignore-case prefix), `String.FastAllocateString`,
-  integer-to-decimal digits, floating-point digit generation and parsing (`Number.FormatDigits`,
-  `Number.DigitsToDouble`), console byte I/O. Still to add: `Array.Copy/Clear/Fill/Reverse/IndexOf` fast paths for
-  primitives, UTF-8/UTF-16 transcoding, `SequenceEqual`.
+  loop 2.3 µs, so per-number digit loops stay managed). The ASCII loops of the ignore-case operations stay native: by
+  callgrind, `ToUpperInvariant` of 5 letters costs about 28K instructions with the internal call and 54K with a
+  managed loop, of 200 letters 32K and 1M, and `Equals` with `OrdinalIgnoreCase` 9K and 38K at 5 code units. In
+  place: `SpanHelpers` (`Memmove`, `Fill`, char search, sequence search and compare, hash, ASCII case mapping and
+  ignore-case prefix), `String.FastAllocateString`, integer-to-decimal digits, floating-point digit generation and
+  parsing (`Number.FormatDigits`, `Number.DigitsToDouble`), console byte I/O. Still to add:
+  `Array.Copy/Clear/Fill/Reverse/IndexOf` fast paths for primitives, UTF-8/UTF-16 transcoding, `SequenceEqual`.
 - Interpreter intrinsics (recognized at method-resolution time, executed without a call frame): `String.Length`,
   `String.get_Chars`, `Array.Length`, `Span<T>` indexer and `Length`, `Unsafe.*`, `Interlocked.*`, `Volatile.*`,
   `Math.*`, `object.ReferenceEquals`, `Nullable<T>.HasValue/GetValueOrDefault`,
@@ -383,12 +435,11 @@ split:
   partition scan would leave its span, and never moves elements outside the sorted range
   (`examples/SortDefaultComparerTest.cs`).
 - String: cache the hash (in the object header) once profiles show repeated hashing of the same strings.
-- Async: lazy Task creation and cached completed tasks (`Task.CompletedTask`, `Task<bool>`, small ints); the state
-  machine box is the Task itself (`AsyncStateMachineBox<TStateMachine> : Task<TResult>`), allocated once on first
-  suspension with its `MoveNext` delegate cached; task state in one int updated with `Interlocked.CompareExchange`
-  instead of a `_gate` object; continuation slot is a single object that upgrades to a list; continuations run inline
-  when the stack guard allows, otherwise go to the pool; a wait event is allocated only by a blocking `Wait`;
-  `ValueTask` completes synchronously without a Task; `ExecutionContext` captured only when non-default.
+- Async: the task layout, continuation policy and execution context of .NET are in place (section 2). Adding the
+  context changed the instructions per operation on a Release build (callgrind) as follows: an async method that
+  completes synchronously 19.0K to 14.5K, an `await Task.Yield()` 69.0K to 58.9K (58.8K with an `AsyncLocal` value
+  set), an await completed inline by `SetResult` 104.1K to 91.8K, `QueueUserWorkItem` and a wait 65.4K to 60.0K, and
+  `Task.Run` with `Wait` 103.5K to 105.8K.
 - Thread pool: one global queue and a few workers (the execution lock limits parallelism anyway), with the internal
   `IThreadPoolWorkItem` shape so work-stealing can come later; a worker blocked in a wait releases the execution lock
   and the starvation check injects another. One timer thread with a deadline min-heap serves `Task.Delay`,
@@ -406,8 +457,7 @@ split:
 
 ## 5. Suggested order of work
 
-1. New Task/builders over the thread pool and timer queue (import the TPL or rewrite along section 4), then
-   `ExecutionContext/AsyncLocal`, `SemaphoreSlim`, `TaskScheduler`.
+1. `TaskScheduler`, `TaskFactory` and the `ContinueWith` family.
 2. `Decimal` (import), `IConvertible`/`TypeCode`/`Convert`/`BitConverter`, and the `decimal` members of `Console`,
    `TextWriter`, `StringBuilder` and `Math`.
 3. Enum parsing and formatting over a cached names-and-values primitive; `Tuple`/`Lazy<T>`.

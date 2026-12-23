@@ -207,17 +207,6 @@ namespace System.Collections.Generic
             }
         }
 
-        // index when it lies in a partition of length elements; .NET scans a partition through a span over it, so an
-        // inconsistent comparer that scans past it raises IndexOutOfRangeException (reported as Arg_BogusIComparer).
-        internal static int PartitionIndex(int index, int length)
-        {
-            if ((uint)index >= (uint)length)
-            {
-                throw new IndexOutOfRangeException();
-            }
-            return index;
-        }
-
         // Partitions keys[lo, lo + length) and returns the pivot's position relative to lo.
         private static int PickPivotAndPartition(TKey[] keys, TValue[] values, int lo, int length, Comparison<TKey> comparer)
         {
@@ -233,13 +222,33 @@ namespace System.Collections.Generic
             int left = 0;
             int right = hi - 1;
 
+            // .NET scans a partition through a span over it, so an inconsistent comparer that scans past it raises
+            // IndexOutOfRangeException (reported as Arg_BogusIComparer).
             while (left < right)
             {
-                while (comparer(keys[lo + PartitionIndex(++left, length)], pivot) < 0)
+                while (true)
                 {
+                    left++;
+                    if ((uint)left >= (uint)length)
+                    {
+                        throw new IndexOutOfRangeException();
+                    }
+                    if (comparer(keys[lo + left], pivot) >= 0)
+                    {
+                        break;
+                    }
                 }
-                while (comparer(pivot, keys[lo + PartitionIndex(--right, length)]) < 0)
+                while (true)
                 {
+                    right--;
+                    if ((uint)right >= (uint)length)
+                    {
+                        throw new IndexOutOfRangeException();
+                    }
+                    if (comparer(pivot, keys[lo + right]) >= 0)
+                    {
+                        break;
+                    }
                 }
 
                 if (left >= right)

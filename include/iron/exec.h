@@ -41,6 +41,10 @@
 /* Native stack kept free below the deepest managed call, for the native work a call does before the next check. */
 #define IRON_NATIVE_STACK_RESERVE (256u * 1024u)
 
+/* The least native stack a thread started with a maximum stack size gets: the runtime's own native work (internal
+ * calls, collections) needs more than the platform minimum. */
+#define IRON_EXEC_MIN_THREAD_STACK ((iron_size)256u * 1024u)
+
 /* Evaluation stack */
 typedef struct iron_eval_stack {
     iron_stack_value_t *data;
@@ -156,6 +160,8 @@ struct iron_stack_frame {
 
     /* Native memory allocated by localloc is valid until this frame returns. */
     iron_arena_mark_t arena_mark;
+
+    uintptr_t native_stack;                 /* the native stack address at the frame's entry */
     
     /* Previous frame (call stack) */
     iron_stack_frame_t *prev;
@@ -205,6 +211,10 @@ struct iron_thread_context {
     iron_stack_frame_t *current_frame;
     iron_u32 frame_count;
     uintptr_t native_stack_limit; /* calls below this address overflow; 0 until computed, 1 when unknown */
+    iron_size native_stack_span;  /* the native stack above native_stack_limit at the thread's first managed call */
+    iron_size native_call_bytes;  /* the native stack a managed call made by an old-interpreter frame takes, averaged */
+    struct iron_stack_frame *ir_entry_frame; /* current_frame when the innermost IronIR activation started */
+    iron_size max_stack_size;     /* Thread(start, maxStackSize): the native stack and frame stack bound; 0: defaults */
     
     /* Evaluation stack */
     iron_eval_stack_t eval_stack;
@@ -259,6 +269,11 @@ IRON_API iron_result_t iron_thread_create_delegate(iron_thread_context_t **out_t
                                                     void *parameter,
                                                     iron_bool has_parameter);
 IRON_API void iron_thread_destroy(iron_thread_context_t *thread);
+
+/* Thread(start, maxStackSize) for a thread not started yet: bytes of native stack the thread is started with (raised to
+ * IRON_EXEC_MIN_THREAD_STACK, then by the platform to its page size and minimum), which also bound its IronIR frame
+ * stack below the context's stack_limit. 0 restores the defaults. IRON_ERR_INVALID_STATE once the thread started. */
+IRON_API iron_result_t iron_thread_set_max_stack_size(iron_thread_context_t *thread, iron_size bytes);
 
 /* Thread.IsBackground of the thread started for managed_thread. IRON_ERR_NOT_FOUND when that thread has not been
  * started: the corlib keeps the flag in the managed Thread until Start, and sets it once the native thread exists. */
@@ -367,6 +382,11 @@ IRON_API iron_result_t iron_exec_create(iron_exec_context_t **out_ctx,
                                          const iron_exec_config_t *config);
 IRON_API void iron_exec_destroy(iron_exec_context_t *ctx);
 IRON_API iron_thread_context_t *iron_exec_get_current_thread(iron_exec_context_t *ctx);
+
+/* RuntimeHelpers.TryEnsureSufficientExecutionStack for thread: at least 128 KiB (64 KiB on 32-bit hosts, CoreCLR's
+ * margin) left in IronIR's frame stack, and above the point where a managed call overflows the native stack a margin
+ * of at least that size scaled by the native stack the thread's old-interpreter calls take (design/ironir.md 4.3). */
+IRON_API iron_bool iron_exec_sufficient_execution_stack(iron_thread_context_t *thread);
 IRON_API iron_thread_context_t *iron_exec_find_managed_thread(iron_exec_context_t *ctx, void *managed_thread);
 IRON_API iron_bool iron_exec_enter_execution(iron_exec_context_t *ctx);
 IRON_API void iron_exec_leave_execution(iron_exec_context_t *ctx, iron_bool acquired);

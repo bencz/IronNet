@@ -3,9 +3,12 @@ using System.Threading.Tasks;
 
 namespace System.Runtime.CompilerServices
 {
+    // The awaits go through a task builder, whose state-machine box restores the ExecutionContext of each await, as in
+    // .NET; the box completes when the method does and nothing observes it.
     public struct AsyncVoidMethodBuilder
     {
         private SynchronizationContext _context;
+        private AsyncTaskMethodBuilder<VoidTaskResult> _builder;
 
         public static AsyncVoidMethodBuilder Create()
         {
@@ -22,6 +25,15 @@ namespace System.Runtime.CompilerServices
         public void SetResult()
         {
             NotifyCompletion();
+            CompleteBox();
+        }
+
+        private void CompleteBox()
+        {
+            if (_builder.HasTask)
+            {
+                _builder.SetResult(default(VoidTaskResult));
+            }
         }
 
         private void NotifyCompletion()
@@ -54,6 +66,7 @@ namespace System.Runtime.CompilerServices
             {
                 NotifyCompletion();
             }
+            CompleteBox();
         }
 
         public void SetStateMachine(IAsyncStateMachine stateMachine)
@@ -73,16 +86,14 @@ namespace System.Runtime.CompilerServices
             where TAwaiter : INotifyCompletion
             where TStateMachine : IAsyncStateMachine
         {
-            IAsyncStateMachine boxedStateMachine = stateMachine;
-            awaiter.OnCompleted(boxedStateMachine.MoveNext);
+            _builder.AwaitOnCompleted(ref awaiter, ref stateMachine);
         }
 
         public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
             where TAwaiter : ICriticalNotifyCompletion
             where TStateMachine : IAsyncStateMachine
         {
-            IAsyncStateMachine boxedStateMachine = stateMachine;
-            awaiter.UnsafeOnCompleted(boxedStateMachine.MoveNext);
+            _builder.AwaitUnsafeOnCompleted(ref awaiter, ref stateMachine);
         }
     }
 }

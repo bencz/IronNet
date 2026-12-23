@@ -79,15 +79,17 @@ Reviewed at commit 435832d (branch v2). Host: Fedora 45 x86-64, GCC 16.2.1, Clan
 - Category: portability. CONFIRMED.
 - Each managed call recurses natively through `iron_exec_method`, `iron_exec_instructions` and `call_method`: about 1.2
   KB at `-O2` (optimized builds use `-O2`: at `-O3` the interpreter frame grows to 8.6 KB) and 4.2 KB at `-O0`.
-- Managed threads are created with the OS default stack (`iron_thread_start`): 8 MB on glibc, 512 KB on macOS
-  secondary threads, 128 KB on musl. Overflow is detected (`Stack overflow.`) where the backend knows the stack bounds
-  (Linux, macOS, Windows); on BSD and AIX it is still a SIGSEGV.
-- Fix: explicit stack size for managed threads and stack bounds for the other POSIX systems now; a non-recursive call
-  path in the interpreter later.
+- Managed threads are created with the OS default stack unless a maximum stack size is set for them
+  (`iron_thread_set_max_stack_size`, which `iron_thread_start` applies with `pthread_attr_setstacksize` or a
+  `CreateThread` reservation): 8 MB on glibc, 512 KB on macOS secondary threads, 128 KB on musl. Overflow is detected
+  (`Stack overflow.`) where the backend knows the stack bounds (Linux, macOS, Windows); on BSD and AIX it is still a
+  SIGSEGV.
+- Fix: a fixed stack size for every managed thread and stack bounds for the other POSIX systems now; a non-recursive
+  call path in the interpreter later.
 
 ### [MEDIUM] Native tests are thin; no CI
 - Category: tests/ci. CONFIRMED.
-- The native unit tests are one CTest entry (`iron.unit`, 31 cases in `tests/test_main.c`). Malformed images are
+- The native unit tests are one CTest entry (`iron.unit`, 45 cases in `tests/test_main.c`). Malformed images are
   covered by `iron.images` (`tests/test_images.c`), which corrupts two example assemblies; there is no fuzz target.
 - No `.github/`. The former conformance plan (since removed) recorded that Linux, macOS, AIX and BE were not run.
 
