@@ -1,0 +1,10 @@
+string[] is IList<object>: True
+string[] is ICollection<IComparable>: True
+int[] is IList<object>: False
+int[] is IList<int>: True
+count: 2, first: a, index of b: 1
+after store: c
+wrong element type: ArrayTypeMismatchException
+reference to a covariant element: ArrayTypeMismatchException
+reference to an exact element: 7
+add: Collection was of a fixed size.

@@ -3,50 +3,6 @@ using System.Runtime.CompilerServices;
 
 namespace System.Threading.Tasks
 {
-    public enum TaskStatus
-    {
-        Created = 0,
-        WaitingForActivation = 1,
-        WaitingToRun = 2,
-        Running = 3,
-        WaitingForChildrenToComplete = 4,
-        RanToCompletion = 5,
-        Canceled = 6,
-        Faulted = 7
-    }
-
-    [Flags]
-    public enum TaskCreationOptions
-    {
-        None = 0,
-        PreferFairness = 1,
-        LongRunning = 2,
-        AttachedToParent = 4,
-        DenyChildAttach = 8,
-        HideScheduler = 16,
-        RunContinuationsAsynchronously = 64
-    }
-
-    public class TaskCanceledException : OperationCanceledException
-    {
-        private readonly Task _task;
-
-        public TaskCanceledException() : base("A task was canceled.")
-        {
-        }
-
-        public TaskCanceledException(string message) : base(message)
-        {
-        }
-
-        public TaskCanceledException(Task task) : base("A task was canceled.", task == null ? default(CancellationToken) : task.CancellationToken)
-        {
-            _task = task;
-        }
-
-        public Task Task => _task;
-    }
-
     public class Task : IDisposable
     {
         private static readonly Task _completedTask = CreateCompletedTask();
@@ -59,6 +15,7 @@ namespace System.Threading.Tasks
         private volatile TaskStatus _status;
         private Exception[] _exceptions;
         private bool _disposed;
+        private readonly FlowedCultures _cultures = FlowedCultures.Capture();
 
         public Task(Action action) : this(action, CancellationToken.None)
         {
@@ -178,7 +135,6 @@ namespace System.Threading.Tasks
                 throw new ArgumentOutOfRangeException("millisecondsTimeout");
             }
 
-            ThrowIfDisposed();
             bool completed = WaitWithoutThrow(millisecondsTimeout, cancellationToken);
             if (!completed)
             {
@@ -287,21 +243,24 @@ namespace System.Threading.Tasks
                     Task inner = function();
                     if (inner == null)
                     {
-                        source.TrySetException(new InvalidOperationException("The asynchronous delegate returned a null task."));
+                        source.TrySetCanceled();
                     }
                     else
                     {
                         inner.RegisterContinuation(() => PropagateCompletion(inner, source));
                     }
                 }
-                catch (OperationCanceledException exception)
-                {
-                    CancellationToken token = exception.CancellationToken.CanBeCanceled ? exception.CancellationToken : cancellationToken;
-                    source.TrySetCanceled(token);
-                }
                 catch (Exception exception)
                 {
-                    source.TrySetException(exception);
+                    if (exception is OperationCanceledException canceled && cancellationToken.IsCancellationRequested &&
+                        canceled.CancellationToken == cancellationToken)
+                    {
+                        source.TrySetCanceled(cancellationToken);
+                    }
+                    else
+                    {
+                        source.TrySetException(exception);
+                    }
                 }
             });
             launcher.Start();
@@ -338,21 +297,24 @@ namespace System.Threading.Tasks
                     Task<TResult> inner = function();
                     if (inner == null)
                     {
-                        source.TrySetException(new InvalidOperationException("The asynchronous delegate returned a null task."));
+                        source.TrySetCanceled();
                     }
                     else
                     {
                         inner.RegisterContinuation(() => PropagateCompletion(inner, source));
                     }
                 }
-                catch (OperationCanceledException exception)
-                {
-                    CancellationToken token = exception.CancellationToken.CanBeCanceled ? exception.CancellationToken : cancellationToken;
-                    source.TrySetCanceled(token);
-                }
                 catch (Exception exception)
                 {
-                    source.TrySetException(exception);
+                    if (exception is OperationCanceledException canceled && cancellationToken.IsCancellationRequested &&
+                        canceled.CancellationToken == cancellationToken)
+                    {
+                        source.TrySetCanceled(cancellationToken);
+                    }
+                    else
+                    {
+                        source.TrySetException(exception);
+                    }
                 }
             });
             launcher.Start();
@@ -519,7 +481,7 @@ namespace System.Threading.Tasks
 
         private static bool WaitAllCore(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
         {
-            Task[] copy = ValidateTaskArray(tasks, true);
+            Task[] copy = ValidateTaskArray(tasks, true, true);
             List<Exception> exceptions = null;
             bool canceled = false;
             int start = Environment.TickCount;
@@ -629,6 +591,30 @@ namespace System.Threading.Tasks
             return source.Task;
         }
 
+        public static Task WhenAll(IEnumerable<Task> tasks)
+        {
+            ArgumentNullException.ThrowIfNull(tasks);
+            return WhenAll(new List<Task>(tasks).ToArray());
+        }
+
+        public static Task<TResult[]> WhenAll<TResult>(IEnumerable<Task<TResult>> tasks)
+        {
+            ArgumentNullException.ThrowIfNull(tasks);
+            return WhenAll(new List<Task<TResult>>(tasks).ToArray());
+        }
+
+        public static Task<Task> WhenAny(IEnumerable<Task> tasks)
+        {
+            ArgumentNullException.ThrowIfNull(tasks);
+            return WhenAny(new List<Task>(tasks).ToArray());
+        }
+
+        public static Task<Task<TResult>> WhenAny<TResult>(IEnumerable<Task<TResult>> tasks)
+        {
+            ArgumentNullException.ThrowIfNull(tasks);
+            return WhenAny(new List<Task<TResult>>(tasks).ToArray());
+        }
+
         public static int WaitAny(params Task[] tasks)
         {
             return WaitAny(tasks, -1);
@@ -656,7 +642,11 @@ namespace System.Threading.Tasks
                 throw new ArgumentOutOfRangeException("millisecondsTimeout");
             }
 
-            Task[] copy = ValidateTaskArray(tasks, false);
+            Task[] copy = ValidateTaskArray(tasks, true, true);
+            if (copy.Length == 0)
+            {
+                return -1;
+            }
             Task<Task> completion = WhenAny(copy);
             if (!completion.Wait(millisecondsTimeout, cancellationToken))
             {
@@ -690,7 +680,7 @@ namespace System.Threading.Tasks
                     Task inner = task.GetResultValue();
                     if (inner == null)
                     {
-                        source.TrySetException(new InvalidOperationException("The asynchronous delegate returned a null task."));
+                        source.TrySetCanceled();
                     }
                     else
                     {
@@ -716,7 +706,7 @@ namespace System.Threading.Tasks
                     Task<TResult> inner = task.GetResultValue();
                     if (inner == null)
                     {
-                        source.TrySetException(new InvalidOperationException("The asynchronous delegate returned a null task."));
+                        source.TrySetCanceled();
                     }
                     else
                     {
@@ -780,6 +770,12 @@ namespace System.Threading.Tasks
             ThrowIfExceptional(false);
         }
 
+        internal void WaitForResult()
+        {
+            WaitWithoutThrow(-1);
+            ThrowIfExceptional(true);
+        }
+
         internal bool TrySetResult()
         {
             return Finish(TaskStatus.RanToCompletion, null, CancellationToken.None, null);
@@ -820,19 +816,29 @@ namespace System.Threading.Tasks
             }
 
             _status = TaskStatus.Running;
+            FlowedCultures previousCultures = _cultures.Apply();
             try
             {
                 Execute();
                 Finish(TaskStatus.RanToCompletion, null, CancellationToken.None, null);
             }
-            catch (OperationCanceledException exception)
-            {
-                CancellationToken token = exception.CancellationToken.CanBeCanceled ? exception.CancellationToken : _cancellationToken;
-                Finish(TaskStatus.Canceled, null, token, null);
-            }
             catch (Exception exception)
             {
-                Finish(TaskStatus.Faulted, new Exception[] { exception }, CancellationToken.None, null);
+                // Only an OperationCanceledException for the task's own token, once it is canceled, cancels the task;
+                // any other exception faults it, as in .NET.
+                if (exception is OperationCanceledException canceled && _cancellationToken.IsCancellationRequested &&
+                    canceled.CancellationToken == _cancellationToken)
+                {
+                    Finish(TaskStatus.Canceled, null, _cancellationToken, null);
+                }
+                else
+                {
+                    Finish(TaskStatus.Faulted, new Exception[] { exception }, CancellationToken.None, null);
+                }
+            }
+            finally
+            {
+                previousCultures.Apply();
             }
         }
 
@@ -1059,7 +1065,8 @@ namespace System.Threading.Tasks
             }
         }
 
-        private static Task[] ValidateTaskArray(Task[] tasks, bool allowEmpty)
+        // The checks of WhenAll and WhenAny, or of WaitAll and WaitAny (forWait), with their messages.
+        private static Task[] ValidateTaskArray(Task[] tasks, bool allowEmpty, bool forWait = false)
         {
             if (tasks == null)
             {
@@ -1067,7 +1074,7 @@ namespace System.Threading.Tasks
             }
             if (!allowEmpty && tasks.Length == 0)
             {
-                throw new ArgumentException("The tasks array must contain at least one task.");
+                throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
             }
 
             Task[] copy = new Task[tasks.Length];
@@ -1075,7 +1082,7 @@ namespace System.Threading.Tasks
             {
                 if (tasks[i] == null)
                 {
-                    throw new ArgumentException("The tasks array contains a null task.");
+                    throw new ArgumentException(forWait ? SR.Task_WaitMulti_NullTask : SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
                 }
 
                 copy[i] = tasks[i];
@@ -1084,7 +1091,7 @@ namespace System.Threading.Tasks
             return copy;
         }
 
-        private static Task<TResult>[] ValidateTaskArray<TResult>(Task<TResult>[] tasks, bool allowEmpty)
+        private static Task<TResult>[] ValidateTaskArray<TResult>(Task<TResult>[] tasks, bool allowEmpty, bool forWait = false)
         {
             if (tasks == null)
             {
@@ -1092,7 +1099,7 @@ namespace System.Threading.Tasks
             }
             if (!allowEmpty && tasks.Length == 0)
             {
-                throw new ArgumentException("The tasks array must contain at least one task.");
+                throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
             }
 
             Task<TResult>[] copy = new Task<TResult>[tasks.Length];
@@ -1100,7 +1107,7 @@ namespace System.Threading.Tasks
             {
                 if (tasks[i] == null)
                 {
-                    throw new ArgumentException("The tasks array contains a null task.");
+                    throw new ArgumentException(forWait ? SR.Task_WaitMulti_NullTask : SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
                 }
 
                 copy[i] = tasks[i];
@@ -1363,227 +1370,6 @@ namespace System.Threading.Tasks
             Task task = new Task(true);
             task.TrySetResult();
             return task;
-        }
-    }
-
-    public class Task<TResult> : Task
-    {
-        private readonly Func<TResult> _function;
-        private TResult _result;
-
-        public Task(Func<TResult> function) : this(function, CancellationToken.None)
-        {
-        }
-
-        public Task(Func<TResult> function, CancellationToken cancellationToken) : base(() => { }, cancellationToken)
-        {
-            if (function == null)
-            {
-                throw new ArgumentNullException("function");
-            }
-
-            _function = function;
-        }
-
-        internal Task(bool promiseStyle) : this(promiseStyle, null)
-        {
-        }
-
-        internal Task(bool promiseStyle, object asyncState) : base(promiseStyle, asyncState)
-        {
-        }
-
-        public TResult Result
-        {
-            get
-            {
-                GetResultForAwaiter();
-                return _result;
-            }
-        }
-
-        public new TaskAwaiter<TResult> GetAwaiter()
-        {
-            return new TaskAwaiter<TResult>(this);
-        }
-
-        public new ConfiguredTaskAwaitable<TResult> ConfigureAwait(bool continueOnCapturedContext)
-        {
-            return new ConfiguredTaskAwaitable<TResult>(this, continueOnCapturedContext);
-        }
-
-        public Task ContinueWith(Action<Task<TResult>> continuationAction)
-        {
-            if (continuationAction == null)
-            {
-                throw new ArgumentNullException("continuationAction");
-            }
-
-            return base.ContinueWith(ignored => continuationAction(this));
-        }
-
-        public Task<TNewResult> ContinueWith<TNewResult>(Func<Task<TResult>, TNewResult> continuationFunction)
-        {
-            if (continuationFunction == null)
-            {
-                throw new ArgumentNullException("continuationFunction");
-            }
-
-            return base.ContinueWith(ignored => continuationFunction(this));
-        }
-
-        internal bool TrySetResult(TResult result)
-        {
-            return Finish(TaskStatus.RanToCompletion, null, CancellationToken.None, () => _result = result);
-        }
-
-        internal TResult GetResultValue()
-        {
-            GetResultForAwaiter();
-            return _result;
-        }
-
-        protected override void Execute()
-        {
-            _result = _function();
-        }
-    }
-
-    public class TaskCompletionSource<TResult>
-    {
-        private readonly Task<TResult> _task;
-
-        public TaskCompletionSource()
-        {
-            _task = new Task<TResult>(true);
-        }
-
-        public TaskCompletionSource(object state)
-        {
-            _task = new Task<TResult>(true, state);
-        }
-
-        public TaskCompletionSource(TaskCreationOptions creationOptions)
-        {
-            ValidateCreationOptions(creationOptions);
-            _task = new Task<TResult>(true);
-        }
-
-        public TaskCompletionSource(object state, TaskCreationOptions creationOptions)
-        {
-            ValidateCreationOptions(creationOptions);
-            _task = new Task<TResult>(true, state);
-        }
-
-        public Task<TResult> Task => _task;
-
-        public void SetResult(TResult result)
-        {
-            if (!TrySetResult(result))
-            {
-                throw new InvalidOperationException("The task is already in a final state.");
-            }
-        }
-
-        public bool TrySetResult(TResult result)
-        {
-            return _task.TrySetResult(result);
-        }
-
-        public void SetException(Exception exception)
-        {
-            if (!TrySetException(exception))
-            {
-                throw new InvalidOperationException("The task is already in a final state.");
-            }
-        }
-
-        public bool TrySetException(Exception exception)
-        {
-            return _task.TrySetException(exception);
-        }
-
-        public void SetException(IEnumerable<Exception> exceptions)
-        {
-            if (!TrySetException(exceptions))
-            {
-                throw new InvalidOperationException("The task is already in a final state.");
-            }
-        }
-
-        public bool TrySetException(IEnumerable<Exception> exceptions)
-        {
-            return _task.TrySetExceptions(CopyExceptions(exceptions));
-        }
-
-        public void SetCanceled()
-        {
-            SetCanceled(CancellationToken.None);
-        }
-
-        public void SetCanceled(CancellationToken cancellationToken)
-        {
-            if (!TrySetCanceled(cancellationToken))
-            {
-                throw new InvalidOperationException("The task is already in a final state.");
-            }
-        }
-
-        public bool TrySetCanceled()
-        {
-            return TrySetCanceled(CancellationToken.None);
-        }
-
-        public bool TrySetCanceled(CancellationToken cancellationToken)
-        {
-            return _task.TrySetCanceled(cancellationToken);
-        }
-
-        private static void ValidateCreationOptions(TaskCreationOptions creationOptions)
-        {
-            if (creationOptions != TaskCreationOptions.None && creationOptions != TaskCreationOptions.RunContinuationsAsynchronously)
-            {
-                throw new ArgumentOutOfRangeException("creationOptions");
-            }
-        }
-
-        private static Exception[] CopyExceptions(IEnumerable<Exception> exceptions)
-        {
-            if (exceptions == null)
-            {
-                throw new ArgumentNullException("exceptions");
-            }
-
-            List<Exception> copy = new List<Exception>();
-            foreach (Exception exception in exceptions)
-            {
-                if (exception == null)
-                {
-                    throw new ArgumentException("The exceptions collection contains a null exception.");
-                }
-
-                copy.Add(exception);
-            }
-
-            if (copy.Count == 0)
-            {
-                throw new ArgumentException("The exceptions collection must contain at least one exception.");
-            }
-
-            return copy.ToArray();
-        }
-    }
-
-    public static class TaskExtensions
-    {
-        public static Task Unwrap(this Task<Task> task)
-        {
-            return Task.Unwrap(task);
-        }
-
-        public static Task<TResult> Unwrap<TResult>(this Task<Task<TResult>> task)
-        {
-            return Task.Unwrap(task);
         }
     }
 }

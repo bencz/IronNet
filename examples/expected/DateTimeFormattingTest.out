@@ -1,0 +1,95 @@
+d: 01/05/2024 | 11/30/0987
+D: Friday, 05 January 2024 | Friday, 30 November 0987
+f: Friday, 05 January 2024 13:04 | Friday, 30 November 0987 00:07
+F: Friday, 05 January 2024 13:04:05 | Friday, 30 November 0987 00:07:09
+g: 01/05/2024 13:04 | 11/30/0987 00:07
+G: 01/05/2024 13:04:05 | 11/30/0987 00:07:09
+m: January 05 | November 30
+M: January 05 | November 30
+o: 2024-01-05T13:04:05.1234567Z | 0987-11-30T00:07:09.0500000
+O: 2024-01-05T13:04:05.1234567Z | 0987-11-30T00:07:09.0500000
+r: Fri, 05 Jan 2024 13:04:05 GMT | Fri, 30 Nov 0987 00:07:09 GMT
+R: Fri, 05 Jan 2024 13:04:05 GMT | Fri, 30 Nov 0987 00:07:09 GMT
+s: 2024-01-05T13:04:05 | 0987-11-30T00:07:09
+t: 13:04 | 00:07
+T: 13:04:05 | 00:07:09
+u: 2024-01-05 13:04:05Z | 0987-11-30 00:07:09Z
+y: 2024 January | 0987 November
+Y: 2024 January | 0987 November
+default: 01/05/2024 13:04:05 | 11/30/0987 00:07:09 | 01/01/0001 00:00:00
+U: Friday, 05 January 2024 13:04:05
+01/05/2024 | Friday, 05 January 2024 | 13:04 | 13:04:05
+h hh H HH m mm s ss t tt => [1 01 13 13 4 04 5 05 P PM] [12 12 0 00 7 07 9 09 A AM]
+f ff fff ffff fffff ffffff fffffff => [1 12 123 1234 12345 123456 1234567] [0 05 050 0500 05000 050000 0500000]
+F FF FFF FFFF FFFFF FFFFFF FFFFFFF => [1 12 123 1234 12345 123456 1234567] [ 05 05 05 05 05 05]
+ss.FFF => [05.123] [09.05]
+ss.FFFF'x' => [05.1234x] [09.05x]
+d dd ddd dddd ddddd => [5 05 Fri Friday Friday] [30 30 Fri Friday Friday]
+M MM MMM MMMM MMMMM => [1 01 Jan January January] [11 11 Nov November November]
+y yy yyy yyyy yyyyy yyyyyyy => [24 24 2024 2024 02024 0002024] [87 87 987 0987 00987 0000987]
+g gg => [A.D. A.D.] [A.D. A.D.]
+'quoted: yyyy' "dq" \d\M => [quoted: yyyy dq dM] [quoted: yyyy dq dM]
+%d => [5] [30]
+%M/%y => [1/24] [11/87]
+yyyy/MM/dd HH:mm => [2024/01/05 13:04] [0987/11/30 00:07]
+hh:mm tt => [01:04 PM] [12:07 AM]
+'esc \' in quote' => [esc ' in quote] [esc ' in quote]
+%K => [Z]
+%z => [+0]
+z zz zzz => [+0 +00 +00:00]
+yyyy-MM-ddTHH:mm:ssK => [2024-01-05T13:04:05Z]
+unspecified K: []
+12 P PM | 12 AM
+00.5|00.5|00.5
+00|00|09
+FormatException: Cannot find a matching quote character for the character '''.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+dto o: 2024-01-05T13:04:05.0000070-05:30 | 2023-12-31T23:59:59.0000000+14:00
+dto r: Fri, 05 Jan 2024 18:34:05 GMT | Sun, 31 Dec 2023 09:59:59 GMT
+dto s: 2024-01-05T13:04:05 | 2023-12-31T23:59:59
+dto u: 2024-01-05 18:34:05Z | 2023-12-31 09:59:59Z
+dto d: 01/05/2024 | 12/31/2023
+dto G: 01/05/2024 13:04:05 | 12/31/2023 23:59:59
+dto yyyy-MM-dd HH:mm:ss zzz: 2024-01-05 13:04:05 -05:30 | 2023-12-31 23:59:59 +14:00
+dto %K: -05:30 | +14:00
+dto z zz zzz: -5 -05 -05:30 | +14 +14 +14:00
+dto F: Friday, 05 January 2024 13:04:05 | Sunday, 31 December 2023 23:59:59
+dto default: 01/05/2024 13:04:05 -05:30 | 12/31/2023 23:59:59 +14:00 | 01/01/0001 00:00:00 +00:00
+FormatException: Input string was not in a correct format.
+00:00:00 | 00:00:00 | 0:00:00 | 0:00:00:00.0000000 | 00:00:00 | 00:00:00
+01:02:03 | 01:02:03 | 1:02:03 | 0:01:02:03.0000000 | 01:02:03 | 01:02:03
+4.05:06:07.0890000 | 4.05:06:07.0890000 | 4:5:06:07.089 | 4:05:06:07.0890000 | 4.05:06:07.0890000 | 4.05:06:07.0890000
+-1.02:03:04.0050000 | -1.02:03:04.0050000 | -1:2:03:04.005 | -1:02:03:04.0050000 | -1.02:03:04.0050000 | -1.02:03:04.0050000
+00:00:00.0000001 | 00:00:00.0000001 | 0:00:00.0000001 | 0:00:00:00.0000001 | 00:00:00.0000001 | 00:00:00.0000001
+10675199.02:48:05.4775807 | 10675199.02:48:05.4775807 | 10675199:2:48:05.4775807 | 10675199:02:48:05.4775807 | 10675199.02:48:05.4775807 | 10675199.02:48:05.4775807
+-10675199.02:48:05.4775808 | -10675199.02:48:05.4775808 | -10675199:2:48:05.4775808 | -10675199:02:48:05.4775808 | -10675199.02:48:05.4775808 | -10675199.02:48:05.4775808
+10:00:00.5000000 | 10:00:00.5000000 | 10:00:00.5 | 0:10:00:00.5000000 | 10:00:00.5000000 | 10:00:00.5000000
+d\.hh\:mm\:ss => 3.04:05:06 | 3.04:05:06
+%d => 3 | 3
+%h => 4 | 4
+dddddddd => 00000003 | 00000003
+hh':'mm => 04:05 | 04:05
+ff\ FF\ fffffff\ FFFFFFF => 07 07 0700000 07 | 00  0000000 
+'days:'d => days:3 | days:3
+"x"s\s => x6s | x6s
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Cannot find a matching quote character for the character '''.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+FormatException: Input string was not in a correct format.
+2024-01-05 01:02 -05:30 2024-01-05T13:04:05.1234567Z|01:02:03    |
+Friday -5:00:00 Sun, 31 Dec 2023 09:59:59 GMT
+20240105 0:02:00:00.0000000
+asked for System.Globalization.DateTimeFormatInfo
+Friday, 05 January 2024
+asked for System.Globalization.DateTimeFormatInfo
+2:00:00
+02:00:00

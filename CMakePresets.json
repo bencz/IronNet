@@ -2,7 +2,7 @@
   "version": 3,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 20,
+    "minor": 21,
     "patch": 0
   },
   "configurePresets": [
@@ -20,10 +20,74 @@
       "name": "release",
       "inherits": "default",
       "displayName": "IronNet release",
-      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "shared",
+      "inherits": "default",
+      "displayName": "Shared library",
+      "cacheVariables": {
+        "IRON_BUILD_SHARED": "ON"
+      }
+    },
+    {
+      "name": "asan",
+      "inherits": "default",
+      "displayName": "AddressSanitizer and UndefinedBehaviorSanitizer (Clang)",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "default",
+      "displayName": "ThreadSanitizer (Clang)",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer"
+      }
+    },
+    {
+      "name": "m32",
+      "inherits": "default",
+      "displayName": "32-bit x86 (GCC -m32)",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "gcc",
+        "CMAKE_C_FLAGS": "-m32 -msse2 -mfpmath=sse"
+      }
+    },
+    {
+      "name": "cross-ppc64le",
+      "inherits": "default",
+      "displayName": "Linux ppc64le (cross, run under qemu-ppc64le)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-ppc64le.cmake"
+    },
+    {
+      "name": "cross-ppc64",
+      "inherits": "default",
+      "displayName": "Linux ppc64, big-endian (cross, run under qemu-ppc64)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-ppc64.cmake"
+    },
+    {
+      "name": "cross-s390x",
+      "inherits": "default",
+      "displayName": "Linux s390x, big-endian (cross, run under qemu-s390x)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-s390x.cmake"
+    },
+    {
+      "name": "cross-m68k",
+      "inherits": "default",
+      "displayName": "Linux m68k, big-endian 32-bit (cross, run under qemu-m68k)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-m68k.cmake"
+    },
+    {
+      "name": "cross-aarch64",
+      "inherits": "default",
+      "displayName": "Linux AArch64 (cross, run under qemu-aarch64)",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/linux-aarch64.cmake"
     }
   ],
   "buildPresets": [
@@ -34,6 +98,42 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "shared",
+      "configurePreset": "shared"
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
+    },
+    {
+      "name": "m32",
+      "configurePreset": "m32"
+    },
+    {
+      "name": "cross-ppc64le",
+      "configurePreset": "cross-ppc64le"
+    },
+    {
+      "name": "cross-ppc64",
+      "configurePreset": "cross-ppc64"
+    },
+    {
+      "name": "cross-s390x",
+      "configurePreset": "cross-s390x"
+    },
+    {
+      "name": "cross-m68k",
+      "configurePreset": "cross-m68k"
+    },
+    {
+      "name": "cross-aarch64",
+      "configurePreset": "cross-aarch64"
     }
   ],
   "testPresets": [
@@ -47,6 +147,69 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "shared",
+      "configurePreset": "shared",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "m32",
+      "configurePreset": "m32",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-ppc64le",
+      "configurePreset": "cross-ppc64le",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-ppc64",
+      "configurePreset": "cross-ppc64",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-s390x",
+      "configurePreset": "cross-s390x",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-m68k",
+      "configurePreset": "cross-m68k",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "cross-aarch64",
+      "configurePreset": "cross-aarch64",
       "output": {
         "outputOnFailure": true
       }

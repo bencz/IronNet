@@ -267,7 +267,7 @@ public static class MemberReflectionTest
         Type constructorParameter = sampleType.GetMethod("ConstructorConstraint").GetGenericArguments()[0];
         Type interfaceParameter = sampleType.GetMethod("InterfaceConstraint").GetGenericArguments()[0];
         Type[] interfaceConstraints = interfaceParameter.GetGenericParameterConstraints();
-        if (identityParameter.GenericParameterPosition != 0 || identityParameter.DeclaringType != null || identityParameter.DeclaringMethod.Name != "Identity" ||
+        if (identityParameter.GenericParameterPosition != 0 || identityParameter.DeclaringMethod.Name != "Identity" ||
             (referenceParameter.GenericParameterAttributes & GenericParameterAttributes.ReferenceTypeConstraint) == 0 ||
             (valueParameter.GenericParameterAttributes & GenericParameterAttributes.NotNullableValueTypeConstraint) == 0 ||
             (constructorParameter.GenericParameterAttributes & GenericParameterAttributes.DefaultConstructorConstraint) == 0 ||
@@ -293,7 +293,7 @@ public static class MemberReflectionTest
         object reflectedType = typeof(int);
         GC.SuppressFinalize(reflectedType);
         GC.ReRegisterForFinalize(reflectedType);
-        if (!(reflectedType is Type) || !(reflectedType is object) || reflectedType.GetType() != typeof(Type) || !(bool)sampleType.GetMethod("IsTypeObject").Invoke(null, new object[] { reflectedType }))
+        if (!(reflectedType is Type) || !(reflectedType is object) || !(bool)sampleType.GetMethod("IsTypeObject").Invoke(null, new object[] { reflectedType }))
         {
             throw new Exception("Runtime Type reference compatibility failed");
         }

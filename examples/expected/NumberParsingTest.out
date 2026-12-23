@@ -1,0 +1,110 @@
+int.Parse("0"): 0
+  TryParse=True 0
+int.Parse("42"): 42
+  TryParse=True 42
+int.Parse(" 12 "): 12
+  TryParse=True 12
+int.Parse("+5"): 5
+  TryParse=True 5
+int.Parse("-7"): -7
+  TryParse=True -7
+int.Parse(""): System.FormatException: The input string '' was not in a correct format.
+  TryParse=False 0
+int.Parse("-"): System.FormatException: The input string '-' was not in a correct format.
+  TryParse=False 0
+int.Parse("99999999999"): System.OverflowException: Value was either too large or too small for an Int32.
+  TryParse=False 0
+int.Parse("2147483647"): 2147483647
+  TryParse=True 2147483647
+int.Parse("2147483648"): System.OverflowException: Value was either too large or too small for an Int32.
+  TryParse=False 0
+int.Parse("-2147483648"): -2147483648
+  TryParse=True -2147483648
+int.Parse("-2147483649"): System.OverflowException: Value was either too large or too small for an Int32.
+  TryParse=False 0
+int.Parse("1,234"): System.FormatException: The input string '1,234' was not in a correct format.
+  TryParse=False 0
+int.Parse("1.0"): System.FormatException: The input string '1.0' was not in a correct format.
+  TryParse=False 0
+int.Parse("12x"): System.FormatException: The input string '12x' was not in a correct format.
+  TryParse=False 0
+int.Parse("0x10"): System.FormatException: The input string '0x10' was not in a correct format.
+  TryParse=False 0
+int.Parse(""): System.FormatException: The input string '' was not in a correct format.
+  TryParse=False 0
+int.Parse("007"): 7
+  TryParse=True 7
+int.Parse(" - 3"): System.FormatException: The input string ' - 3' was not in a correct format.
+  TryParse=False 0
+int.Parse("(5)"): System.FormatException: The input string '(5)' was not in a correct format.
+  TryParse=False 0
+int.Parse(null): System.ArgumentNullException: Value cannot be null. (Parameter 's')
+int thousands: 1234567
+int number 1.0: 1
+int number 1.5: System.OverflowException: Value was either too large or too small for an Int32.
+int parens: -42
+int hex FF: 255
+int hex FFFFFFFF: -1
+int hex 1FFFFFFFF: System.OverflowException: Value was either too large or too small for an Int32.
+int bad style: System.ArgumentException: With the AllowHexSpecifier or AllowBinarySpecifier bit set in the enum bit field, the only other valid bits that can be combined into the enum value must be AllowLeadingWhite and AllowTrailingWhite. (Parameter 'style')
+int exponent: 1000
+int trailing sign: -5
+byte 255: 255
+byte 256: System.OverflowException: Value was either too large or too small for an unsigned byte.
+byte -1: System.OverflowException: Value was either too large or too small for an unsigned byte.
+byte -0: 0
+sbyte -128: -128
+sbyte -129: System.OverflowException: Value was either too large or too small for a signed byte.
+sbyte hex 80: -128
+short 40000: System.OverflowException: Value was either too large or too small for an Int16.
+ushort 65535: 65535
+uint 4294967295: 4294967295
+uint -1: System.OverflowException: Value was either too large or too small for a UInt32.
+long min: -9223372036854775808
+long over: System.OverflowException: Value was either too large or too small for an Int64.
+ulong max: 18446744073709551615
+ulong over: System.OverflowException: Value was either too large or too small for a UInt64.
+ulong hex: 18446744073709551615
+double.Parse("0"): 0
+double.Parse("1.5"): 1.5
+double.Parse("-0"): -0
+double.Parse("1e10"): 10000000000
+double.Parse("1E-5"): 1E-05
+double.Parse(".5"): 0.5
+double.Parse("5."): 5
+double.Parse("1,234.5"): 1234.5
+double.Parse("  3.25  "): 3.25
+double.Parse("1e400"): Infinity
+double.Parse("-1e400"): -Infinity
+double.Parse("1e-400"): 0
+double.Parse("NaN"): NaN
+double.Parse("nan"): NaN
+double.Parse("Infinity"): Infinity
+double.Parse("-Infinity"): -Infinity
+double.Parse("+Infinity"): Infinity
+double.Parse("∞"): System.FormatException: The input string '∞' was not in a correct format.
+double.Parse("0.1"): 0.1
+double.Parse("123456789012345678901234567890"): 1.2345678901234568E+29
+double.Parse("2.2250738585072014E-308"): 2.2250738585072014E-308
+double.Parse("4.9406564584124654E-324"): 5E-324
+double.Parse("1.7976931348623157E+308"): 1.7976931348623157E+308
+double.Parse("abc"): System.FormatException: The input string 'abc' was not in a correct format.
+double.Parse(""): System.FormatException: The input string '' was not in a correct format.
+double.Parse("1e"): System.FormatException: The input string '1e' was not in a correct format.
+double.Parse("0x10"): System.FormatException: The input string '0x10' was not in a correct format.
+float.Parse(3.4028235E+38): 3.4028235E+38
+float.Parse(0.1): 0.1
+float.Parse(1e39): Infinity
+double bad style: System.ArgumentException: The number styles AllowHexSpecifier and AllowBinarySpecifier are not supported on floating point data types. (Parameter 'style')
+double no exponent: System.FormatException: The input string '1e5' was not in a correct format.
+bool True: True
+bool false: False
+bool bad: System.FormatException: String 'yes' was not recognized as a valid Boolean.
+char parse: x
+True True False True -1 1 0
+5 0 -2 4259905 1 1072693248 0 0 1069547520 190 -10
+True False False False
+2147483647 -005 ff 1E+21 1E-07 123.456 Infinity NaN
+bad format: System.FormatException: Format specifier was invalid.
+bad double format: System.FormatException: Format specifier was invalid.
+002A 1,234.50|1.2E-004|   3.1|25 %|beef

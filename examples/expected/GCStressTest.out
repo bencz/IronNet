@@ -1,0 +1,15 @@
+=== GC Stress Test ===
+Phase 1: Temporary allocations
+Allocating 100 objects...
+Phase 1 complete
+Phase 2: Retained allocations
+Allocating and keeping 50 objects...
+First object value: 100
+Last object value: 490
+Phase 2 complete
+Phase 3: Nested allocations
+Phase 3 complete
+Phase 4: Large batch
+Allocating 500 objects...
+Phase 4 complete
+=== GC Stress Test Complete ===

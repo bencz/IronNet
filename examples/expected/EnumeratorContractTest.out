@@ -1,0 +1,10 @@
+Current after the end: InvalidOperationException
+queue Current before MoveNext: value 0
+Current after the end: value 0
+stack Current before MoveNext: value 0
+Current after the end: value 0
+Current after the end: value 0
+stack Current after Dispose: 5
+queue Current after Dispose: 0
+Current after the end: InvalidOperationException
+Enumerator contract test passed

@@ -6,6 +6,7 @@ namespace System.Runtime.CompilerServices
     {
         private readonly Action _continuation;
         private readonly SynchronizationContext _context;
+        private readonly FlowedCultures _cultures = FlowedCultures.Capture();
 
         internal AsyncContinuation(Action continuation, bool continueOnCapturedContext)
         {
@@ -46,6 +47,7 @@ namespace System.Runtime.CompilerServices
         private void Invoke()
         {
             SynchronizationContext previous = SynchronizationContext.Current;
+            FlowedCultures previousCultures = _cultures.Apply();
             try
             {
                 SynchronizationContext.SetSynchronizationContext(_context);
@@ -54,6 +56,7 @@ namespace System.Runtime.CompilerServices
             finally
             {
                 SynchronizationContext.SetSynchronizationContext(previous);
+                previousCultures.Apply();
             }
         }
 

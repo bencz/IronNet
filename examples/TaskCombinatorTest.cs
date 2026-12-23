@@ -242,9 +242,9 @@ public static class TaskCombinatorTest
         }
         catch (AggregateException exception)
         {
-            nullRejected = exception.InnerExceptions.Count == 1 && exception.InnerExceptions[0] is InvalidOperationException;
+            nullRejected = exception.InnerExceptions.Count == 1 && exception.InnerExceptions[0] is TaskCanceledException;
         }
-        Require(nullRejected, "Unwrap accepted a null inner task.");
+        Require(nullRejected && nullUnwrap.IsCanceled, "Unwrap of a null inner task did not end canceled.");
 
         Task<int> continuation = Task.FromResult(5).ContinueWith(completed => completed.Result * 3);
         Require(continuation.Result == 15, "Result-producing ContinueWith failed.");

@@ -118,27 +118,27 @@ static iron_bool value_storage_equal(iron_runtime_type_t *type, const void *left
         const iron_u8 *right_field;
 
         field = type->fields[field_index];
-        if (!field || !field->field_type || (field->attrs & IRON_FIELD_STATIC) != 0) {
+        if (!field || !iron_field_get_type(field) || (field->attrs & IRON_FIELD_STATIC) != 0) {
             continue;
         }
 
         instance_field_count++;
         left_field = (const iron_u8 *)left + field->offset;
         right_field = (const iron_u8 *)right + field->offset;
-        if (iron_type_is_managed_reference(field->field_type)) {
+        if (iron_type_is_managed_reference(iron_field_get_type(field))) {
             void *left_object;
             void *right_object;
 
             memcpy(&left_object, left_field, sizeof(left_object));
             memcpy(&right_object, right_field, sizeof(right_object));
-            if (field->field_type->element_type == IRON_TYPE_STRING) {
+            if (iron_field_get_type(field)->element_type == IRON_TYPE_STRING) {
                 if (!strings_equal(left_object, right_object)) {
                     return IRON_FALSE;
                 }
             } else if (left_object != right_object) {
                 return IRON_FALSE;
             }
-        } else if (!value_storage_equal(field->field_type, left_field, right_field)) {
+        } else if (!value_storage_equal(iron_field_get_type(field), left_field, right_field)) {
             return IRON_FALSE;
         }
     }
@@ -216,17 +216,17 @@ static iron_u32 hash_value_storage(iron_runtime_type_t *type, const void *storag
         const iron_u8 *field_storage;
 
         field = type->fields[field_index];
-        if (!field || !field->field_type || (field->attrs & IRON_FIELD_STATIC) != 0) {
+        if (!field || !iron_field_get_type(field) || (field->attrs & IRON_FIELD_STATIC) != 0) {
             continue;
         }
 
         instance_field_count++;
         field_storage = (const iron_u8 *)storage + field->offset;
-        if (iron_type_is_managed_reference(field->field_type)) {
+        if (iron_type_is_managed_reference(iron_field_get_type(field))) {
             void *object;
 
             memcpy(&object, field_storage, sizeof(object));
-            if (object && field->field_type->element_type == IRON_TYPE_STRING) {
+            if (object && iron_field_get_type(field)->element_type == IRON_TYPE_STRING) {
                 iron_u32 string_length;
 
                 string_length = iron_string_get_length(object);
@@ -238,7 +238,7 @@ static iron_u32 hash_value_storage(iron_runtime_type_t *type, const void *storag
                 hash = hash_bytes(hash, &pointer_value, sizeof(pointer_value));
             }
         } else {
-            hash = hash_value_storage(field->field_type, field_storage, hash);
+            hash = hash_value_storage(iron_field_get_type(field), field_storage, hash);
         }
     }
 

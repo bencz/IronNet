@@ -1,0 +1,3 @@
+Starting a finished thread: System.Threading.ThreadStateException: Thread is running or terminated; it cannot restart.
+Joining a thread that was never started: System.Threading.ThreadStateException: Thread has not been started.
+Joining with a timeout a thread that was never started: System.Threading.ThreadStateException: Thread has not been started.

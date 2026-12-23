@@ -1,0 +1,15 @@
+int to string: Unable to cast object of type 'System.Int32' to type 'System.String'.
+int to long: Unable to cast object of type 'System.Int32' to type 'System.Int64'.
+string to int: Unable to cast object of type 'System.String' to type 'System.Int32'.
+list to string: Unable to cast object of type 'System.Collections.Generic.List`1[System.Int32]' to type 'System.String'.
+list to dictionary: Unable to cast object of type 'System.Collections.Generic.List`1[System.Int32]' to type 'System.Collections.Generic.Dictionary`2[System.String,System.Int32]'.
+grid to int[]: Unable to cast object of type 'System.Int32[,]' to type 'System.Int32[]'.
+nested to string: Unable to cast object of type 'Inner' to type 'System.String'.
+enumerator to string: Unable to cast object of type 'Enumerator[System.String]' to type 'System.String'.
+string[] to IList<int>: Unable to cast object of type 'System.String[]' to type 'System.Collections.Generic.IList`1[System.Int32]'.
+list of nested to string: Unable to cast object of type 'System.Collections.Generic.List`1[Outer+Inner]' to type 'System.String'.
+nested array to string: Unable to cast object of type 'Inner[]' to type 'System.String'.
+generic nested to string: Unable to cast object of type 'Box`1[Outer+Inner]' to type 'System.String'.
+nested in generic to string: Unable to cast object of type 'Item[System.Int32]' to type 'System.String'.
+deep to string: Unable to cast object of type 'NS.Deep`1[Outer+Inner[]]' to type 'System.String'.
+string to deep: Unable to cast object of type 'System.String' to type 'NS.Deep`1[Outer+Inner]'.

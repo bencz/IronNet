@@ -1,0 +1,11 @@
+Equals,GetHashCode,GetType,InstanceBase,InstanceDerived,StaticDerived,ToString,add_BaseEvent,get_BaseProperty,remove_BaseEvent,set_BaseProperty
+BaseField,StaticDerivedField
+BaseProperty
+BaseEvent
+Static, Public: StaticDerived | StaticDerivedField
+Static, Public, FlattenHierarchy: Equals,ReferenceEquals,StaticBase,StaticDerived,add_StaticBaseEvent,get_StaticBaseProperty,remove_StaticBaseEvent,set_StaticBaseProperty | StaticBaseField,StaticDerivedField
+Static, NonPublic, FlattenHierarchy: ProtectedStaticBase | 
+DeclaredOnly, Instance, Public: InstanceDerived | 
+True True True True
+True True True True
+True True

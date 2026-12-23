@@ -1,0 +1,23 @@
+k0=0 k1=1 k2=2 y=101 k4=4 k5=5 k6=6 x=100 k8=8 k9=9 k10=10 k11=11 k12=12 k13=13 k14=14 k15=15 k16=16 k17=17 k18=18 k19=19 
+k0
+Enumeration has either not started or has already finished.
+k0 0 0
+k0k1k2yk4k5k6xk8k9k10k11k12k13k14k15k16k17k18k19
+0121014561008910111213141516171819
+k0
+False True True 5 True True
+An item with the same key has already been added. Key: x
+The given key 'nope' was not present in the dictionary.
+Value cannot be null. (Parameter 'key')
+Collection was modified; enumeration operation may not execute.
+101 21
+101 True 21
+The value "1" is not of type "System.String" and cannot be used in this generic collection. (Parameter 'key')
+True
+k0
+1
+True 2
+0 False
+213
+True
+bac

@@ -1,0 +1,13 @@
+=== Generic Test ===
+Testing Box<int>:
+Box contains: 42
+After SetValue: 100
+Testing Box<string>:
+Box contains: Hello
+Testing Pair<int, string>:
+First: 1
+Second: One
+Testing generic method:
+Value: 123
+Value: Test
+=== Generic Test Complete ===

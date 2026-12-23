@@ -1,0 +1,7 @@
+v=text
+v=5
+v=dog
+v=7
+True
+contains equal string key: True
+index of boxed 7: 1

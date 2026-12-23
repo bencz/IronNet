@@ -1,0 +1,6 @@
+jagged field is null: True
+nested field is null: True
+array depth: 100
+element type: System.Int32
+generic depth: 30
+innermost argument: System.Int32

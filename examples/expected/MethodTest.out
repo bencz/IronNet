@@ -1,0 +1,17 @@
+=== Method Test ===
+Add(10, 20) = 30
+Factorial(5) = 120
+Factorial(10) = 3628800
+Fibonacci sequence:
+  Fib(0) = 0
+  Fib(1) = 1
+  Fib(2) = 1
+  Fib(3) = 2
+  Fib(4) = 3
+  Fib(5) = 5
+  Fib(6) = 8
+  Fib(7) = 13
+  Fib(8) = 21
+  Fib(9) = 34
+Message: Hello from method!
+=== Method Test Complete ===

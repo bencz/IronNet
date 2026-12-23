@@ -1,0 +1,14 @@
+=== Inheritance Test ===
+Creating animals...
+Testing virtual methods:
+Rex says: Woof!
+Whiskers says: Meow!
+Testing inherited methods:
+Rex is eating
+Whiskers is eating
+Testing derived-only method:
+Rex is fetching
+Testing polymorphism:
+Rex says: Woof!
+Whiskers says: Meow!
+=== Inheritance Test Complete ===

@@ -1,0 +1,20 @@
+=== Polymorphism Test ===
+Direct calls:
+Toyota car engine starting...
+Opening 4 doors
+Toyota car engine stopped
+Honda motorcycle revving...
+Honda motorcycle stopped
+Polymorphic calls:
+Brand: Toyota
+Toyota car engine starting...
+Toyota car engine stopped
+Brand: Honda
+Honda motorcycle revving...
+Honda motorcycle stopped
+Array of vehicles:
+Vehicle 0:
+Toyota car engine starting...
+Vehicle 1:
+Honda motorcycle revving...
+=== Polymorphism Test Complete ===

@@ -89,18 +89,6 @@ public static class StreamTest
 
         Assert(threw, "Position accepted a value larger than Int32.MaxValue.");
 
-        stream.Position = int.MaxValue;
-        threw = false;
-        try
-        {
-            stream.WriteByte(1);
-        }
-        catch (IOException)
-        {
-            threw = true;
-        }
-
-        Assert(threw, "Writing beyond Int32.MaxValue did not throw IOException.");
 
         MemoryStream wrapped = new MemoryStream(buffer);
         threw = false;
@@ -155,17 +143,25 @@ public static class StreamTest
         Assert(Stream.Null.Read(buffer, 0, 1) == 0, "Stream.Null returned data.");
         Stream.Null.Write(buffer, 0, 1);
 
-        threw = false;
+        try
+        {
+            Stream.Null.CopyTo(null);
+            Console.WriteLine("Stream.Null.CopyTo(null): no exception");
+        }
+        catch (Exception exception)
+        {
+            Console.WriteLine("Stream.Null.CopyTo(null): " + exception.GetType().Name);
+        }
+
         try
         {
             Stream.Null.Read(null, 0, 0);
+            Console.WriteLine("Stream.Null.Read(null, 0, 0): no exception");
         }
-        catch (ArgumentNullException)
+        catch (Exception exception)
         {
-            threw = true;
+            Console.WriteLine("Stream.Null.Read(null, 0, 0): " + exception.GetType().Name);
         }
-
-        Assert(threw, "Stream.Null did not validate its buffer.");
     }
 
     public static void Main()

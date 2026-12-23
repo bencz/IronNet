@@ -1,0 +1,12 @@
+range is IEnumerable<object>: False
+List<int> is IEnumerable<object>: False
+List<int> is IEnumerable<int?>: False
+List<int> is IEnumerable<int>: True
+List<string> is IEnumerable<object>: True
+List<string> is IEnumerable<IComparable>: True
+List<string> is IList<object>: False
+Comparer<object> is IComparer<string>: True
+Comparer<object> is IComparer<int>: False
+int[] is IEnumerable<object>: False
+cast range total: 7
+cast to IEnumerable<object> throws InvalidCastException

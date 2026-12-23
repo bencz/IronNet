@@ -2,7 +2,7 @@
  * IronNet CLR Interpreter
  * memory.h - Memory management with arena allocator and vtable-based allocators
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_MEMORY_H
@@ -12,9 +12,21 @@
 #include "types.h"
 #include "forward.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* Computes count * size + extra; returns IRON_FALSE, leaving *result untouched, when the value does not fit in iron_size. */
+static inline iron_bool iron_size_mul_add(iron_size count, iron_size size, iron_size extra, iron_size *result)
+{
+    if (size != 0 && count > (SIZE_MAX - extra) / size) {
+        return IRON_FALSE;
+    }
+    *result = count * size + extra;
+    return IRON_TRUE;
+}
+
+/* Whether length bytes from offset lie inside a buffer of total bytes; computed without overflow. */
+static inline iron_bool iron_range_fits(iron_u64 total, iron_u64 offset, iron_u64 length)
+{
+    return offset <= total && length <= total - offset;
+}
 
 /* ============================================================================
  * Allocator Interface (vtable-based polymorphism)
@@ -92,8 +104,7 @@ typedef struct iron_arena {
     iron_arena_block_t *current;
     iron_allocator_t *backing;
     iron_size block_size;
-    iron_size total_allocated;
-    iron_size total_used;
+    iron_size total_allocated;     /* bytes held from the backing allocator, block headers included */
 } iron_arena_t;
 
 /* Initialize arena with backing allocator */
@@ -116,7 +127,7 @@ typedef struct iron_arena_mark {
 /* Save arena state */
 IRON_API iron_arena_mark_t iron_arena_save(iron_arena_t *arena);
 
-/* Restore arena to saved state */
+/* Frees, in O(1), everything allocated since mark. Marks nest: restoring one ends every mark saved after it. */
 IRON_API void iron_arena_restore(iron_arena_t *arena, iron_arena_mark_t mark);
 
 /* ============================================================================
@@ -199,15 +210,21 @@ IRON_API void iron_array_free_(void *array, iron_size elem_size);
  * String Builder
  * ============================================================================ */
 
+/* A growable NUL-terminated string. When memory runs out or the length would overflow, failed is set, the string
+ * keeps what it held, and later appends do nothing. It may start in a buffer of the caller (iron_sb_init_buffer) and
+ * moves to the allocator only when it outgrows it. */
 struct iron_string_builder {
     iron_allocator_t *allocator;
     char *data;
     iron_size length;
     iron_size capacity;
+    iron_bool failed;
+    iron_bool owns_data;
 };
 
 IRON_API void iron_sb_init(iron_string_builder_t *sb, iron_allocator_t *alloc,
                             iron_size initial_capacity);
+IRON_API void iron_sb_init_buffer(iron_string_builder_t *sb, iron_allocator_t *alloc, char *buffer, iron_size size);
 IRON_API void iron_sb_destroy(iron_string_builder_t *sb);
 IRON_API void iron_sb_clear(iron_string_builder_t *sb);
 IRON_API void iron_sb_reserve(iron_string_builder_t *sb, iron_size capacity);
@@ -218,6 +235,7 @@ IRON_API void iron_sb_append_char(iron_string_builder_t *sb, char c);
 IRON_API void iron_sb_printf(iron_string_builder_t *sb, const char *fmt, ...) 
     IRON_PRINTF(2, 3);
 IRON_API iron_string_view_t iron_sb_view(const iron_string_builder_t *sb);
+IRON_API iron_bool iron_sb_failed(const iron_string_builder_t *sb);
 IRON_API char *iron_sb_to_cstr(iron_string_builder_t *sb, iron_allocator_t *alloc);
 
 /* ============================================================================
@@ -231,17 +249,15 @@ typedef iron_u32 (*iron_hash_fn)(const void *key, iron_size key_size);
 typedef iron_bool (*iron_key_eq_fn)(const void *a, const void *b, 
                                      iron_size key_size);
 
-/* Hash map entry */
-typedef struct iron_hashmap_entry {
-    iron_u32 hash;
-    void *key;
-    void *value;
-} iron_hashmap_entry_t;
-
-/* Hash map */
+/* An open-addressing hash map with keys and values stored inline: one allocation holds the hashes, then the keys,
+ * then the values of every slot. The capacity is a power of two and at most three quarters of it is used. A stored hash
+ * of 0 marks an empty slot. */
 typedef struct iron_hashmap {
     iron_allocator_t *allocator;
-    iron_hashmap_entry_t *entries;
+    iron_u8 *storage;
+    iron_u32 *hashes;
+    iron_u8 *keys;
+    iron_u8 *values;
     iron_size capacity;
     iron_size count;
     iron_size key_size;
@@ -249,6 +265,12 @@ typedef struct iron_hashmap {
     iron_hash_fn hash_fn;
     iron_key_eq_fn key_eq_fn;
 } iron_hashmap_t;
+
+/* Iteration over the slots 0 .. capacity - 1: the value stored in slot, or NULL when the slot is empty. */
+static inline void *iron_hashmap_slot_value(const iron_hashmap_t *map, iron_size slot)
+{
+    return map->hashes && map->hashes[slot] != 0 ? map->values + slot * map->value_size : NULL;
+}
 
 IRON_API void iron_hashmap_init(iron_hashmap_t *map, iron_allocator_t *alloc,
                                  iron_size key_size, iron_size value_size,
@@ -262,6 +284,7 @@ IRON_API iron_bool iron_hashmap_remove(iron_hashmap_t *map, const void *key);
 IRON_API void iron_hashmap_clear(iron_hashmap_t *map);
 
 /* Common hash functions */
+IRON_API iron_u32 iron_hash_bytes(const void *data, iron_size size);
 IRON_API iron_u32 iron_hash_string(const void *key, iron_size key_size);
 IRON_API iron_u32 iron_hash_ptr(const void *key, iron_size key_size);
 IRON_API iron_u32 iron_hash_u32(const void *key, iron_size key_size);
@@ -297,9 +320,5 @@ IRON_API int iron_strcmp(const char *a, const char *b);
 IRON_API int iron_strncmp(const char *a, const char *b, iron_size n);
 IRON_API char *iron_strcpy(char *dst, const char *src);
 IRON_API char *iron_strncpy(char *dst, const char *src, iron_size n);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_MEMORY_H */

@@ -1,0 +1,9 @@
+through the interface: base explicit
+through the class: derived non-virtual
+through the base: base virtual
+through the derived: derived new
+newslot through the base: slot base
+newslot through the new slot: slot override
+private does not override: private base, own: private derived
+event raised through the interface
+typed collection: ada, alan, count 2

@@ -1,0 +1,61 @@
+set int<-string: InvalidCastException: Object cannot be stored in an array of this type.
+set long<-int: 5:Int64
+set double<-int: 5:Double
+set int<-long: ArgumentException: Cannot widen from source type to target type either because the source type is a not a primitive type or the conversion cannot be accomplished.
+set float<-ulong: 5:Single
+set char<-byte: A:Char
+set int<-char: 65:Int32
+set ushort<-char: 65:UInt16
+set short<-sbyte: -3:Int16
+set int<-bool: ArgumentException: Cannot widen from source type to target type either because the source type is a not a primitive type or the conversion cannot be accomplished.
+set int<-null: 0:Int32
+set int?<-int: 3:Int32
+set int?<-long: InvalidCastException: Object cannot be stored in an array of this type.
+set string<-int: InvalidCastException: Object cannot be stored in an array of this type.
+set object<-int: 3:Int32
+set enum<-int: InvalidCastException: Object cannot be stored in an array of this type.
+set int<-enum: 1:Int32
+set long<-enum: 1:Int64
+set covariant: InvalidCastException: Object cannot be stored in an array of this type.
+copy int->long: 1:Int64,2:Int64
+copy int->double: 1:Double,2:Double
+copy long->int: ArrayTypeMismatchException: Source array type cannot be assigned to destination array type.
+copy int->uint: 4294967295:UInt32,2:UInt32
+copy int->object: 1:Int32,2:Int32
+copy int->IComparable: 1:Int32,2:Int32
+copy int->ValueType: 1:Int32,2:Int32
+copy int->string: ArrayTypeMismatchException: Source array type cannot be assigned to destination array type.
+copy object->int: 1:Int32,2:Int32
+copy object->int bad: InvalidCastException: At least one element in the source array could not be cast down to the destination array type.
+copy object->int null: InvalidCastException: At least one element in the source array could not be cast down to the destination array type.
+copy object->int long: InvalidCastException: At least one element in the source array could not be cast down to the destination array type.
+copy object->string: a:String,null
+copy object->string bad: InvalidCastException: Unable to cast object of type 'System.Int32' to type 'System.String'.
+copy string->object: a:String,b:String
+copy string->int: ArrayTypeMismatchException: Source array type cannot be assigned to destination array type.
+copy enum->int: 1:Int32,0:Int32
+copy int->enum: Green:Color,Red:Color
+copy int->int?: ArrayTypeMismatchException: Source array type cannot be assigned to destination array type.
+copy int?->int: ArrayTypeMismatchException: Source array type cannot be assigned to destination array type.
+copy rank: RankException: The specified arrays must have the same number of dimensions.
+copy IComparable->int: 5:Int32
+copy self overlap: 1:Int32,1:Int32,2:Int32,3:Int32
+constrained int->long: ArrayTypeMismatchException: Array.ConstrainedCopy will only work on array types that are provably compatible, without any form of boxing, unboxing, widening, or casting of each array element.  Change the array types (i.e., copy a Derived[] to a Base[]), or use a mitigation strategy in the CER for Array.Copy's less powerful reliability contract, such as cloning the array or throwing away the potentially corrupt destination array.
+constrained string->object: s:String
+constrained object->string: ArrayTypeMismatchException: Array.ConstrainedCopy will only work on array types that are provably compatible, without any form of boxing, unboxing, widening, or casting of each array element.  Change the array types (i.e., copy a Derived[] to a Base[]), or use a mitigation strategy in the CER for Array.Copy's less powerful reliability contract, such as cloning the array or throwing away the potentially corrupt destination array.
+2 2 False 3 True
+9
+get: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+set: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+add: NotSupportedException: Collection was of a fixed size.
+insert: NotSupportedException: Collection was of a fixed size.
+remove: NotSupportedException: Collection was of a fixed size.
+removeat: NotSupportedException: Collection was of a fixed size.
+clear: NotSupportedException: Collection is read-only.
+0,9,2,3
+copyto short: ArgumentException: Destination array was not long enough. Check the destination index, length, and the array's lower bounds. (Parameter 'destinationArray')
+copyto null: ArgumentNullException: Value cannot be null. (Parameter 'destinationArray')
+copyto neg: ArgumentOutOfRangeException: destinationIndex ('-1') must be greater than or equal to '0'. (Parameter 'destinationIndex')
+Actual value was -1.
+1 True
+covariant store: ArrayTypeMismatchException: Attempted to access an element as a type incompatible with the array.

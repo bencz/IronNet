@@ -23,10 +23,10 @@ static iron_bool type_contains_managed_references(const iron_runtime_type_t *typ
     }
 
     for (field_index = 0; field_index < type->field_count; field_index++) {
-        const iron_runtime_field_t *field;
+        iron_runtime_field_t *field;
 
         field = type->fields[field_index];
-        if (field && (field->attrs & IRON_FIELD_STATIC) == 0 && type_contains_managed_references(field->field_type, depth + 1)) {
+        if (field && (field->attrs & IRON_FIELD_STATIC) == 0 && type_contains_managed_references(iron_field_get_type(field), depth + 1)) {
             return IRON_TRUE;
         }
     }
@@ -137,7 +137,7 @@ static iron_bool initialize_value_from_little_endian(iron_u8 *destination,
 
     memset(destination, 0, size);
     for (field_index = 0; field_index < type->field_count; field_index++) {
-        const iron_runtime_field_t *field;
+        iron_runtime_field_t *field;
         iron_size field_size;
 
         field = type->fields[field_index];
@@ -145,9 +145,9 @@ static iron_bool initialize_value_from_little_endian(iron_u8 *destination,
             continue;
         }
 
-        field_size = iron_type_storage_size(field->field_type);
-        if (!field->field_type || field_size == 0 || field->offset > size || field_size > size - field->offset ||
-            !initialize_value_from_little_endian(destination + field->offset, source + field->offset, field_size, field->field_type, depth + 1)) {
+        field_size = iron_type_storage_size(iron_field_get_type(field));
+        if (!iron_field_get_type(field) || field_size == 0 || field->offset > size || field_size > size - field->offset ||
+            !initialize_value_from_little_endian(destination + field->offset, source + field->offset, field_size, iron_field_get_type(field), depth + 1)) {
             return IRON_FALSE;
         }
     }
@@ -190,11 +190,10 @@ iron_result_t icall_RuntimeHelpers_InitializeArray(iron_exec_context_t *ctx,
     if (!element_type || element_size == 0 || type_contains_managed_references(element_type, 0)) {
         return IRON_ERROR(IRON_ERR_INVALID_TYPE, "RuntimeHelpers.InitializeArray requires a blittable primitive or value type array");
     }
-    if ((iron_size)length > ((iron_size)-1) / element_size) {
+    if (!iron_size_mul_add(length, element_size, 0, &total_size)) {
         return IRON_ERROR(IRON_ERR_BUFFER_OVERFLOW, "RuntimeHelpers.InitializeArray size overflow");
     }
 
-    total_size = (iron_size)length * element_size;
     if (total_size > field->rva_size) {
         return IRON_ERROR(IRON_ERR_INVALID_METADATA, "Field RVA data is smaller than the destination array");
     }

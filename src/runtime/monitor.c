@@ -114,6 +114,26 @@ iron_result_t iron_monitor_enter(iron_exec_context_t *ctx, void *obj)
     return IRON_SUCCESS;
 }
 
+iron_result_t iron_monitor_is_entered(iron_exec_context_t *ctx, void *obj, iron_bool *entered)
+{
+    iron_object_monitor_t *monitor;
+    iron_thread_context_t *thread;
+
+    if (!ctx || !obj || !entered) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Monitor.IsEntered received a null object");
+    }
+
+    *entered = IRON_FALSE;
+    thread = iron_exec_get_current_thread(ctx);
+    monitor = get_object_monitor(ctx, obj, IRON_FALSE);
+    if (thread && monitor) {
+        iron_mutex_lock(&monitor->mutex);
+        *entered = monitor->owner == thread && monitor->recursion != 0;
+        iron_mutex_unlock(&monitor->mutex);
+    }
+    return IRON_SUCCESS;
+}
+
 iron_result_t iron_monitor_exit(iron_exec_context_t *ctx, void *obj)
 {
     iron_object_monitor_t *monitor;

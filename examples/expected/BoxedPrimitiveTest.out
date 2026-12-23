@@ -1,0 +1,14 @@
+Boolean: True
+Boolean: False
+Char: Z
+SByte: -128
+Byte: 255
+Int16: -32768
+UInt16: 65535
+Int32: -2147483648
+UInt32: 4294967295
+Int64: -9223372036854775808
+UInt64: 18446744073709551615
+Single: 1.5
+Double: -2.25
+Boxed primitive test passed

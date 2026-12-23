@@ -7,7 +7,7 @@
  * - Methods, Fields, Properties, Events
  * - Assemblies and Modules
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_RUNTIME_H
@@ -17,12 +17,7 @@
 #include "types.h"
 #include "forward.h"
 #include "memory.h"
-#include "vtable.h"
 #include "metadata.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * Application Domain
@@ -43,9 +38,81 @@ typedef struct iron_domain_config {
     void *load_callback_data;
 } iron_domain_config_t;
 
+/* The corlib types the VM knows by identity. Each is recognized when its TypeDef loads from the corlib (the first
+ * assembly loaded into the domain), so comparing type->well_known needs no lookup and loads nothing. */
+typedef enum iron_well_known_type {
+    IRON_WELL_KNOWN_NONE = 0,
+    IRON_WELL_KNOWN_OBJECT,
+    IRON_WELL_KNOWN_VALUE_TYPE,
+    IRON_WELL_KNOWN_ENUM,
+    IRON_WELL_KNOWN_STRING,
+    IRON_WELL_KNOWN_ARRAY,
+    IRON_WELL_KNOWN_DELEGATE,
+    IRON_WELL_KNOWN_MULTICAST_DELEGATE,
+    IRON_WELL_KNOWN_EXCEPTION,
+    IRON_WELL_KNOWN_TYPE,
+    IRON_WELL_KNOWN_VOID,
+    IRON_WELL_KNOWN_BOOLEAN,
+    IRON_WELL_KNOWN_CHAR,
+    IRON_WELL_KNOWN_SBYTE,
+    IRON_WELL_KNOWN_BYTE,
+    IRON_WELL_KNOWN_INT16,
+    IRON_WELL_KNOWN_UINT16,
+    IRON_WELL_KNOWN_INT32,
+    IRON_WELL_KNOWN_UINT32,
+    IRON_WELL_KNOWN_INT64,
+    IRON_WELL_KNOWN_UINT64,
+    IRON_WELL_KNOWN_SINGLE,
+    IRON_WELL_KNOWN_DOUBLE,
+    IRON_WELL_KNOWN_INTPTR,
+    IRON_WELL_KNOWN_UINTPTR,
+    IRON_WELL_KNOWN_TYPED_REFERENCE,
+    IRON_WELL_KNOWN_NULLABLE,                     /* System.Nullable`1 */
+    IRON_WELL_KNOWN_IENUMERABLE_T,                /* System.Collections.Generic.IEnumerable`1 */
+    IRON_WELL_KNOWN_ICOLLECTION_T,
+    IRON_WELL_KNOWN_ILIST_T,
+    IRON_WELL_KNOWN_IREADONLY_COLLECTION_T,
+    IRON_WELL_KNOWN_IREADONLY_LIST_T,
+    IRON_WELL_KNOWN_IENUMERATOR_T,
+    IRON_WELL_KNOWN_ARRAY_ENUMERATOR,             /* System.Array+ArrayEnumerator */
+    IRON_WELL_KNOWN_TYPE_INITIALIZATION_EXCEPTION,
+    IRON_WELL_KNOWN_FLAGS_ATTRIBUTE,
+    IRON_WELL_KNOWN_THREAD,                       /* System.Threading.Thread */
+    IRON_WELL_KNOWN_RUNTIME_ASSEMBLY,             /* System.Reflection.RuntimeAssembly */
+    IRON_WELL_KNOWN_RUNTIME_METHOD_INFO,
+    IRON_WELL_KNOWN_RUNTIME_CONSTRUCTOR_INFO,
+    IRON_WELL_KNOWN_RUNTIME_FIELD_INFO,
+    IRON_WELL_KNOWN_RUNTIME_PROPERTY_INFO,
+    IRON_WELL_KNOWN_RUNTIME_EVENT_INFO,
+    IRON_WELL_KNOWN_RUNTIME_PARAMETER_INFO,
+    IRON_WELL_KNOWN_METHOD_INFO,
+    IRON_WELL_KNOWN_CONSTRUCTOR_INFO,
+    IRON_WELL_KNOWN_FIELD_INFO,
+    IRON_WELL_KNOWN_PROPERTY_INFO,
+    IRON_WELL_KNOWN_EVENT_INFO,
+    IRON_WELL_KNOWN_PARAMETER_INFO,
+    IRON_WELL_KNOWN_ARGUMENT_OUT_OF_RANGE_EXCEPTION,
+    IRON_WELL_KNOWN_ARGUMENT_NULL_EXCEPTION,
+    IRON_WELL_KNOWN_NULL_REFERENCE_EXCEPTION,
+    IRON_WELL_KNOWN_INDEX_OUT_OF_RANGE_EXCEPTION,
+    IRON_WELL_KNOWN_INVALID_CAST_EXCEPTION,
+    IRON_WELL_KNOWN_OVERFLOW_EXCEPTION,
+    IRON_WELL_KNOWN_DIVIDE_BY_ZERO_EXCEPTION,
+    IRON_WELL_KNOWN_ARITHMETIC_EXCEPTION,
+    IRON_WELL_KNOWN_OUT_OF_MEMORY_EXCEPTION,
+    IRON_WELL_KNOWN_ARRAY_TYPE_MISMATCH_EXCEPTION,
+    IRON_WELL_KNOWN_INVALID_PROGRAM_EXCEPTION,
+    IRON_WELL_KNOWN_MISSING_METHOD_EXCEPTION,
+    IRON_WELL_KNOWN_MISSING_FIELD_EXCEPTION,
+    IRON_WELL_KNOWN_TYPE_LOAD_EXCEPTION,
+    IRON_WELL_KNOWN_RANK_EXCEPTION,
+    IRON_WELL_KNOWN_ARGUMENT_EXCEPTION,
+    IRON_WELL_KNOWN_PLATFORM_NOT_SUPPORTED_EXCEPTION,
+    IRON_WELL_KNOWN_COUNT
+} iron_well_known_type_t;
+
 /* Application domain - isolation boundary */
 struct iron_domain {
-    iron_object_t base;
     iron_allocator_t *allocator;
     
     /* Domain info */
@@ -57,10 +124,10 @@ struct iron_domain {
     iron_u32 assembly_count;
     iron_u32 assembly_capacity;
     
-    /* Type cache */
-    iron_hashmap_t type_cache;        /* Full name -> type */
+    /* Type caches */
+    iron_hashmap_t type_cache;        /* Full name -> TypeDef, for iron_domain_find_type */
+    iron_hashmap_t constructed_types; /* Structural key -> generic instance, array, pointer or byref (constructed_types.c) */
     iron_hashmap_t type_descriptors;  /* Descriptor address -> membership */
-    iron_hashmap_t generic_inst_cache; /* Generic instantiation cache */
     iron_hashmap_t generic_method_cache; /* Generic method instantiation cache */
     
     /* String interner */
@@ -72,31 +139,14 @@ struct iron_domain {
     iron_assembly_load_fn load_callback;
     void *load_callback_data;
     
-    /* Core types (cached) */
-    iron_runtime_type_t *type_object;
-    iron_runtime_type_t *type_value_type;
-    iron_runtime_type_t *type_enum;
-    iron_runtime_type_t *type_string;
-    iron_runtime_type_t *type_array;
-    iron_runtime_type_t *type_delegate;
-    iron_runtime_type_t *type_multicast_delegate;
-    iron_runtime_type_t *type_exception;
-    iron_runtime_type_t *type_type;
-    iron_runtime_type_t *type_void;
-    iron_runtime_type_t *type_boolean;
-    iron_runtime_type_t *type_char;
-    iron_runtime_type_t *type_sbyte;
-    iron_runtime_type_t *type_byte;
-    iron_runtime_type_t *type_int16;
-    iron_runtime_type_t *type_uint16;
-    iron_runtime_type_t *type_int32;
-    iron_runtime_type_t *type_uint32;
-    iron_runtime_type_t *type_int64;
-    iron_runtime_type_t *type_uint64;
-    iron_runtime_type_t *type_single;
-    iron_runtime_type_t *type_double;
-    iron_runtime_type_t *type_intptr;
-    iron_runtime_type_t *type_uintptr;
+    /* The corlib: the first assembly loaded, and the types of it the VM knows (indexed by iron_well_known_type_t) */
+    iron_assembly_t *corlib;
+    iron_runtime_type_t *well_known_types[IRON_WELL_KNOWN_COUNT];
+
+    /* The one execution context running code of this domain. Statics, type initializer results and the per-method
+     * caches (strings of ldstr among them) hold objects of that context's heap, so a domain serves one context. */
+    iron_exec_context_t *exec_context;
+
 };
 
 /* Domain API */
@@ -118,13 +168,20 @@ IRON_API iron_assembly_t *iron_domain_find_assembly(iron_domain_t *domain,
 IRON_API iron_runtime_type_t *iron_domain_find_type(iron_domain_t *domain,
                                                      const char *full_name);
 IRON_API iron_bool iron_domain_is_type_descriptor(const iron_domain_t *domain, const void *pointer);
+/* Binds ctx as the domain's execution context; IRON_FALSE when another context is bound already. */
+IRON_API iron_bool iron_domain_bind_context(iron_domain_t *domain, iron_exec_context_t *ctx);
+/* Releases the binding of ctx, when it is the bound context. */
+IRON_API void iron_domain_unbind_context(iron_domain_t *domain, iron_exec_context_t *ctx);
+/* The well-known type id of the corlib, loading it on first request; NULL when the corlib does not define it. */
+IRON_API iron_runtime_type_t *iron_domain_well_known_type(iron_domain_t *domain, iron_well_known_type_t id);
+/* The corlib type an element type names in a signature (System.Int32 for IRON_TYPE_I4, ...); NULL for other kinds. */
+IRON_API iron_runtime_type_t *iron_domain_primitive_type(iron_domain_t *domain, iron_element_type_t element_type);
 
 /* ============================================================================
  * Assembly
  * ============================================================================ */
 
 struct iron_assembly {
-    iron_object_t base;
     iron_domain_t *domain;
     iron_allocator_t *allocator;
     
@@ -148,15 +205,15 @@ struct iron_assembly {
     /* Modules */
     iron_module_t *module;  /* Main module */
     
-    /* Referenced assemblies */
-    iron_assembly_t **references;
-    iron_u32 reference_count;
-    
     /* Metadata object caches */
     iron_runtime_type_t *types;
     iron_u32 type_count;
     iron_runtime_method_t *methods;
     iron_u32 method_count;
+
+    /* Resolved TypeRef rows (index = row - 1), filled on first resolution under the execution lock */
+    iron_runtime_type_t **type_ref_cache;
+    iron_u32 type_ref_cache_count;
     iron_runtime_field_t *fields;
     iron_u32 field_count;
     iron_runtime_property_t *properties;
@@ -188,22 +245,15 @@ IRON_API iron_runtime_method_t *iron_resolve_method_token(iron_assembly_t *assem
  * ============================================================================ */
 
 struct iron_module {
-    iron_object_t base;
     iron_assembly_t *assembly;
     
     /* Module info */
     const char *name;
-    iron_u8 mvid[16];  /* Module version ID (GUID) */
+    iron_u8 mvid[IRON_METADATA_GUID_SIZE];  /* Module version ID (GUID) */
     
     /* Types defined in this module */
     iron_runtime_type_t **types;
     iron_u32 type_count;
-    
-    /* Global fields and methods */
-    iron_runtime_field_t **global_fields;
-    iron_u32 global_field_count;
-    iron_runtime_method_t **global_methods;
-    iron_u32 global_method_count;
 };
 
 /* ============================================================================
@@ -225,9 +275,34 @@ typedef enum iron_type_kind {
     IRON_KIND_FNPTR
 } iron_type_kind_t;
 
+/* How far a TypeDef or generic instance has loaded (type_loader.c). Each level is reached once, in order; a type found
+ * while it loads (a field or signature naming a type further up the call stack) is used at the level it has. */
+typedef enum iron_load_level {
+    IRON_LOAD_NONE = 0,          /* not read yet */
+    IRON_LOAD_IDENTITY,          /* names, generic parameters and enclosing type known: safe to reference */
+    IRON_LOAD_HIERARCHY,         /* base type, kind and interfaces known: casts and constraint checks can use it */
+    IRON_LOAD_COMPLETE,          /* members and instance layout known */
+    IRON_LOAD_FAILED             /* the load failed and is not retried; resolution returns NULL */
+} iron_load_level_t;
+
+/* The largest array rank IronNet constructs; .NET has the same limit. */
+#define IRON_ARRAY_MAX_RANK 32u
+
+/* A slot of a method table (II.10.3): the virtual method that introduced it and the one a call through it runs. */
+typedef struct iron_vtable_slot {
+    iron_runtime_method_t *declaration;
+    iron_runtime_method_t *implementation;
+} iron_vtable_slot_t;
+
+/* The implementations of one interface's methods for a type (II.12.2), indexed by the interface method's slot. */
+typedef struct iron_interface_map_entry {
+    iron_runtime_type_t *interface_type;
+    iron_runtime_method_t **implementations;  /* NULL entries: no implementation (abstract, or ambiguous defaults) */
+    iron_u32 implementation_count;
+} iron_interface_map_entry_t;
+
 /* Runtime type structure */
 struct iron_runtime_type {
-    const iron_runtime_type_vtable_t *vt;
     
     /* Identity */
     iron_token_t token;
@@ -242,6 +317,10 @@ struct iron_runtime_type {
     iron_type_kind_t kind;
     iron_u32 attrs;
     iron_element_type_t element_type;
+    iron_u8 well_known;                   /* iron_well_known_type_t of a corlib type the VM knows, otherwise NONE */
+    iron_u8 load_level;                   /* iron_load_level_t */
+    iron_bool loading;                    /* set while the next level loads, under the execution lock */
+    iron_bool constraints_pending;        /* a generic instance whose constraints are not checked yet (generics.c) */
     
     /* Layout */
     iron_u32 instance_size;
@@ -249,6 +328,9 @@ struct iron_runtime_type {
     iron_u32 packing_size;
     iron_u32 metadata_size;
     iron_bool layout_computed;
+    iron_bool layout_in_progress;         /* set while its instance layout is computed, under the execution lock */
+    iron_u8 gc_reference_state;           /* 0 not known yet, 1 instances hold no managed reference, 2 they do (gc.c) */
+    iron_bool static_layout_pending;      /* a static field of a value type could not be laid out yet; retried on access */
     
     /* Hierarchy */
     iron_runtime_type_t *base_type;
@@ -256,6 +338,9 @@ struct iron_runtime_type {
     iron_u32 interface_count;
     iron_runtime_type_t *declaring_type;  /* For nested types */
     iron_runtime_type_t *element;         /* For arrays, pointers, byrefs */
+    iron_runtime_type_t *szarray_type;    /* The vector, pointer and byref types of this type, once made; set under the */
+    iron_runtime_type_t *pointer_type;    /* execution lock (constructed_types.c) */
+    iron_runtime_type_t *byref_type;
     iron_u32 array_rank;                  /* Zero for non-arrays */
     
     /* Members */
@@ -281,28 +366,39 @@ struct iron_runtime_type {
     iron_u32 generic_parameter_position;
     iron_runtime_method_t *declaring_method;  /* For method generic parameters */
     
-    /* VTable */
-    iron_runtime_method_t **vtable;
-    iron_u32 vtable_size;
-    
-    /* Interface map */
-    struct {
-        iron_runtime_type_t *interface;
-        iron_u32 vtable_offset;
-    } *interface_map;
+    /* The implementation of each virtual or interface method called on instances of this type, found once
+     * (exec.c, find_virtual_implementation). */
+    iron_token_cache_t *dispatch_cache;
+
+    /* Method table and interface map, built on first use by iron_type_load_method_table (method_table.c). The vtable
+     * starts with the base type's slots; interface_map lists every interface the type implements, inherited ones too. */
+    iron_vtable_slot_t *vtable;
+    iron_u32 vtable_count;
+    iron_u32 vtable_capacity;
+    iron_interface_map_entry_t *interface_map;
     iron_u32 interface_map_count;
+    iron_u32 interface_map_capacity;
+    iron_u8 method_table_state;
     
     /* Static fields storage */
     void *static_data;
     iron_u32 static_data_size;
     iron_bool static_initializing;
     iron_bool static_initialized;
+    iron_thread_context_t *static_init_thread;   /* the thread running the type initializer, while static_initializing */
+    struct iron_gc_handle *static_init_exception; /* the TypeInitializationException of a failed initializer, rethrown */
     
     /* Type initializer (.cctor) */
     iron_runtime_method_t *type_initializer;
 };
 
 /* Type API */
+/* Whether type is the corlib type id (a generic definition for the generic ids: test type->generic_definition). */
+static inline iron_bool iron_type_is_well_known(const iron_runtime_type_t *type, iron_well_known_type_t id)
+{
+    return type && type->well_known == (iron_u8)id;
+}
+
 IRON_API iron_runtime_type_t *iron_type_nullable_argument(const iron_runtime_type_t *type);
 IRON_API iron_bool iron_type_nullable_layout(iron_runtime_type_t *type, iron_u32 *has_value_offset, iron_u32 *value_offset);
 IRON_API iron_runtime_type_t *iron_type_resolve_token(iron_module_t *module,
@@ -330,9 +426,37 @@ IRON_API iron_result_t iron_generic_parameter_get_constraints(iron_runtime_type_
                                                                iron_u32 *constraint_count);
 IRON_API iron_bool iron_type_is_managed_reference(const iron_runtime_type_t *type);
 IRON_API iron_bool iron_type_is_assignable_to(iron_runtime_type_t *source, iron_runtime_type_t *target);
+/* Whether definition is one of the generic interfaces a vector implements (I.8.7.1, II.14.2): IEnumerable`1,
+ * ICollection`1, IList`1, IReadOnlyCollection`1, IReadOnlyList`1. */
+IRON_API iron_bool iron_type_is_array_generic_interface(const iron_runtime_type_t *definition);
 IRON_API iron_runtime_method_t *iron_type_find_method_implementation(iron_runtime_type_t *type, const iron_runtime_method_t *contract);
+/* Builds the method table and interface map of type (and of its bases and interfaces) once; later calls return the
+ * first result. Fails for a type that did not load and for invalid overrides (a final method overridden). */
+IRON_API iron_result_t iron_type_load_method_table(iron_runtime_type_t *type);
+/* The method a callvirt of method runs on an instance whose exact type is type (III.4.2, II.10.3, II.12.2): the
+ * method itself when it is not virtual; for a virtual class method, type's method in its slot; for an interface
+ * method, type's implementation from its interface map (exact interface first, then the first variant-compatible one,
+ * then default interface methods). A generic method instance gives the implementation instantiated over the same
+ * method arguments. NULL when type does not derive from or implement the method's declaring type, when the method
+ * has no implementation (abstract, ambiguous defaults), or for interface methods of a vector's generic interfaces
+ * (iron_type_is_array_generic_interface), which arrays implement through the VM's array bridges. */
+IRON_API iron_runtime_method_t *iron_type_find_implementation(iron_runtime_type_t *type, iron_runtime_method_t *method);
 IRON_API iron_bool iron_type_contains_generic_parameters(const iron_runtime_type_t *type);
+IRON_API iron_runtime_type_t *iron_field_resolve_deferred_type(iron_runtime_field_t *field);
 IRON_API iron_size iron_type_storage_size(const iron_runtime_type_t *type);
+/* A stack buffer that holds most type names; longer ones move to the heap (iron_sb_init_buffer). */
+#define IRON_TYPE_NAME_BUFFER_SIZE 256
+
+/* How iron_type_append_name writes a nested type. */
+typedef enum iron_type_name_style {
+    IRON_TYPE_NAME_TO_STRING,   /* Type.ToString(): enclosing types joined by '+' (System.Collections.Generic.List`1+Enumerator) */
+    IRON_TYPE_NAME_CAST         /* InvalidCastException messages: a nested type by its own name only (Enumerator), in
+                                 * the outermost name and its element types; generic arguments as Type.ToString */
+} iron_type_name_style_t;
+
+/* Appends the name of type as .NET writes it: namespace and name, generic arguments in brackets
+ * (System.Collections.Generic.List`1[System.Int32]), "[]", "[,]", "*" and "&" suffixes; nested types per style. */
+IRON_API void iron_type_append_name(iron_string_builder_t *builder, const iron_runtime_type_t *type, iron_type_name_style_t style);
 IRON_API iron_result_t iron_type_compute_layout(iron_runtime_type_t *type);
 IRON_API iron_result_t iron_type_init_static(iron_runtime_type_t *type,
                                               struct iron_exec_context *ctx);
@@ -358,12 +482,28 @@ typedef enum iron_method_kind {
     IRON_METHOD_OPERATOR
 } iron_method_kind_t;
 
+/* Native implementation of a method marked InternalCall; the managed arguments, including `this`, are in args. */
+typedef iron_result_t (*iron_internal_call_fn)(
+    iron_exec_context_t *ctx,
+    iron_stack_value_t *args,
+    iron_u32 arg_count,
+    iron_stack_value_t *result
+);
+
+/* How a call reaches a method, worked out once from its declaring type and name (exec.c, method_call_flags). */
+#define IRON_CALL_FLAG_CLASSIFIED      0x01u
+#define IRON_CALL_FLAG_DELEGATE_CTOR   0x02u   /* constructor of a delegate type: the VM binds target and method */
+#define IRON_CALL_FLAG_DELEGATE_INVOKE 0x04u   /* Invoke of a delegate type: the VM calls the bound method */
+#define IRON_CALL_FLAG_STRING_CTOR     0x08u   /* constructor of System.String: returns the new string */
+
 struct iron_runtime_method {
-    const iron_runtime_method_vtable_t *vt;
     
     /* Identity */
     iron_token_t token;
     iron_runtime_type_t *declaring_type;
+
+    /* Tokens of the body resolved for this method's generic context (src/runtime/token_cache.h) */
+    iron_token_cache_t *token_cache;
     
     /* Name (interned) */
     const char *name;
@@ -397,15 +537,17 @@ struct iron_runtime_method {
     iron_runtime_type_t **locals;
     iron_u32 local_count;
     
-    /* VTable slot (for virtual methods) */
-    iron_i32 vtable_slot;
-    
     /* Internal call (for runtime-implemented methods) */
     iron_bool is_internal_call;
-    iron_method_invoke_fn internal_call;
+    iron_internal_call_fn internal_call;     /* bound on first use (iron_lookup_internal_call) */
+    iron_u8 call_flags;                      /* IRON_CALL_FLAG_*, classified on first call (exec.c) */
+
+    /* The method's slot, once its declaring type's method table is built: a vtable index for a virtual class method,
+     * the position among the interface's methods for an interface method (method_table.c). */
+    iron_bool has_slot;
+    iron_u32 slot;
     
     /* PInvoke info */
-    iron_bool is_pinvoke;
     const char *pinvoke_module;
     const char *pinvoke_name;
     iron_u16 pinvoke_flags;
@@ -429,8 +571,6 @@ IRON_API iron_result_t iron_method_load_body(iron_runtime_method_t *method);
  * ============================================================================ */
 
 struct iron_runtime_field {
-    iron_object_t base;
-    
     /* Identity */
     iron_token_t token;
     iron_runtime_type_t *declaring_type;
@@ -441,10 +581,11 @@ struct iron_runtime_field {
     /* Attributes */
     iron_u16 attrs;
     
-    /* Type */
+    /* Type. field_type is NULL while field_type_deferred is set: read it through iron_field_get_type. */
     iron_runtime_type_t *field_type;
     iron_element_type_t element_type;
     iron_u32 generic_param_index;
+    iron_bool field_type_deferred;
     
     /* Layout */
     iron_u32 offset;  /* Offset in instance or static data */
@@ -462,6 +603,12 @@ struct iron_runtime_field {
     iron_u32 rva_size;
 };
 
+/* The type of field; a deferred generic class type (see field_type_deferred) is instantiated here on first use. */
+static inline iron_runtime_type_t *iron_field_get_type(iron_runtime_field_t *field)
+{
+    return field->field_type_deferred ? iron_field_resolve_deferred_type(field) : field->field_type;
+}
+
 /* Field API */
 IRON_API iron_runtime_field_t *iron_field_resolve_token(iron_module_t *module,
                                                          iron_token_t token);
@@ -472,8 +619,6 @@ IRON_API void *iron_field_get_address(iron_runtime_field_t *field, void *instanc
  * ============================================================================ */
 
 struct iron_runtime_param {
-    iron_object_t base;
-    
     /* Identity */
     iron_token_t token;
     iron_runtime_method_t *method;
@@ -499,8 +644,6 @@ struct iron_runtime_param {
  * ============================================================================ */
 
 struct iron_runtime_property {
-    iron_object_t base;
-    
     /* Identity */
     iron_token_t token;
     iron_runtime_type_t *declaring_type;
@@ -533,8 +676,6 @@ IRON_API iron_result_t iron_property_load_signature(iron_runtime_property_t *pro
  * ============================================================================ */
 
 struct iron_runtime_event {
-    iron_object_t base;
-    
     /* Identity */
     iron_token_t token;
     iron_runtime_type_t *declaring_type;
@@ -561,24 +702,10 @@ IRON_API iron_runtime_event_t *iron_event_resolve_token(iron_module_t *module, i
  * Generic Instantiation Cache
  * ============================================================================ */
 
-struct iron_generic_inst {
-    iron_runtime_type_t **args;
-    iron_u32 arg_count;
-    iron_u32 hash;
-};
-
 struct iron_generic_method_inst {
     iron_runtime_method_t *definition;
     iron_runtime_type_t **args;
     iron_u32 arg_count;
 };
-
-IRON_API iron_u32 iron_generic_inst_hash(const iron_generic_inst_t *inst);
-IRON_API iron_bool iron_generic_inst_equals(const iron_generic_inst_t *a,
-                                             const iron_generic_inst_t *b);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_RUNTIME_H */

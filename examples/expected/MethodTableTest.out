@@ -1,0 +1,15 @@
+B.M
+B.V NewSlotV.V
+B.V OverridesNewSlot.V
+True
+ExplicitBase.I.M
+Reimplements.M
+TwoBase.IA.Foo TwoDerived.IB.Foo
+CloneBase.Clone CloneDerived.ICloneable.Clone
+OverridesImplicit.M
+Producer.Get
+GenericDerived.G<Int32> GenericDerived.G<String>
+IntBox.Show
+ValueImpl.M
+3,2,1
+Shape:Square

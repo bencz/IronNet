@@ -1,0 +1,18 @@
+/*
+ * IronNet CLR Interpreter
+ * iron/compiler.h - Compiler-specific attributes for Microsoft Visual C (selected by the build)
+ */
+
+#ifndef IRON_COMPILER_H
+#define IRON_COMPILER_H
+
+#include <intrin.h>
+#include <stdint.h>
+
+/* MSVC has no format checking for C functions. */
+#define IRON_PRINTF(format_index, first_argument)
+
+/* An address in the current function's native stack frame. */
+#define IRON_FRAME_ADDRESS() ((uintptr_t)_AddressOfReturnAddress())
+
+#endif /* IRON_COMPILER_H */

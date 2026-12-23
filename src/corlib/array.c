@@ -4,7 +4,12 @@
  */
 
 #include "iron/corlib.h"
+#include "iron/exec.h"
 #include <limits.h>
+#include <string.h>
+
+/* .NET's InvalidCast_StoreArrayElement. */
+#define ARRAY_STORE_MESSAGE "Object cannot be stored in an array of this type."
 
 /* ============================================================================
  * System.Array Internal Calls
@@ -71,7 +76,7 @@ static iron_result_t get_array_element_storage(void *array,
                                                void **storage)
 {
     iron_i32 indices[32];
-    iron_u32 index_count;
+    iron_u32 index_count = 0;
     iron_size offset;
     iron_result_t result;
 
@@ -81,7 +86,7 @@ static iron_result_t get_array_element_storage(void *array,
     }
 
     if (!iron_array_get_element_offset(array, indices, index_count, &offset)) {
-        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "IndexOutOfRangeException");
+        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "Index was outside the bounds of the array.");
     }
 
     *element_type = iron_array_get_element_type(array);
@@ -157,7 +162,7 @@ iron_result_t icall_Array_GetLength(
 
     dimension = args[1].value.i32;
     if (args[1].type != IRON_VAL_I32 || dimension < 0 || !iron_array_get_dimension_length(args[0].value.obj, (iron_u32)dimension, &length)) {
-        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "IndexOutOfRangeException");
+        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "Index was outside the bounds of the array.");
     }
 
     result->type = IRON_VAL_I32;
@@ -184,7 +189,7 @@ iron_result_t icall_Array_GetLowerBound(
 
     dimension = args[1].value.i32;
     if (args[1].type != IRON_VAL_I32 || dimension < 0 || !iron_array_get_lower_bound(args[0].value.obj, (iron_u32)dimension, &lower_bound)) {
-        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "IndexOutOfRangeException");
+        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "Index was outside the bounds of the array.");
     }
 
     result->type = IRON_VAL_I32;
@@ -214,7 +219,7 @@ iron_result_t icall_Array_GetUpperBound(
     if (args[1].type != IRON_VAL_I32 || dimension < 0 ||
         !iron_array_get_lower_bound(args[0].value.obj, (iron_u32)dimension, &lower_bound) ||
         !iron_array_get_dimension_length(args[0].value.obj, (iron_u32)dimension, &length)) {
-        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "IndexOutOfRangeException");
+        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "Index was outside the bounds of the array.");
     }
 
     result->type = IRON_VAL_I32;
@@ -250,21 +255,16 @@ iron_result_t icall_Array_Copy(
 
     (void)result;
 
-    if (arg_count == 3) {
-        src_arr = args[0].value.obj;
-        src_index = 0;
-        dst_arr = args[1].value.obj;
-        dst_index = 0;
-        length = args[2].value.i32;
-    } else if (arg_count == 5) {
-        src_arr = args[0].value.obj;
-        src_index = args[1].value.i32;
-        dst_arr = args[2].value.obj;
-        dst_index = args[3].value.i32;
-        length = args[4].value.i32;
-    } else {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array.Copy requires 3 or 5 arguments");
+    /* Array.CopyCore(source, sourceIndex, destination, destinationIndex, length): the managed Array.Copy has
+     * validated the arguments with .NET's messages; the checks below only keep the copy in bounds. */
+    if (arg_count != 5) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array.CopyCore requires 5 arguments");
     }
+    src_arr = args[0].value.obj;
+    src_index = args[1].value.i32;
+    dst_arr = args[2].value.obj;
+    dst_index = args[3].value.i32;
+    length = args[4].value.i32;
 
     if (!src_arr || !dst_arr) {
         return IRON_ERROR(IRON_ERR_ARGUMENT_NULL, "Source and destination arrays cannot be null");
@@ -279,11 +279,6 @@ iron_result_t icall_Array_Copy(
     if (!iron_array_get_lower_bound(src_arr, 0, &src_lower_bound) || !iron_array_get_lower_bound(dst_arr, 0, &dst_lower_bound)) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid array bounds");
     }
-    if (arg_count == 3) {
-        src_index = src_lower_bound;
-        dst_index = dst_lower_bound;
-    }
-
     src_offset = (iron_i64)src_index - src_lower_bound;
     dst_offset = (iron_i64)dst_index - dst_lower_bound;
     if (src_offset < 0 || dst_offset < 0) {
@@ -303,15 +298,16 @@ iron_result_t icall_Array_Copy(
     src_is_reference = src_element_type && iron_type_is_managed_reference(src_element_type);
     dst_is_reference = dst_element_type && iron_type_is_managed_reference(dst_element_type);
     if (src_is_reference != dst_is_reference) {
-        return IRON_ERROR(IRON_ERR_INVALID_CAST, "ArrayTypeMismatchException");
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array.CopyCore requires both or neither element type to be a reference");
     }
 
     if (!src_is_reference) {
         iron_u8 *destination;
         const iron_u8 *source;
 
-        if (src_element_type != dst_element_type || src_element_size != dst_element_size) {
-            return IRON_ERROR(IRON_ERR_INVALID_CAST, "ArrayTypeMismatchException");
+        /* Same type, an enum and its underlying type, or integers of one size (Array.Copy chose a raw copy). */
+        if (src_element_size != dst_element_size) {
+            return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array.CopyCore requires elements of one size");
         }
 
         source = (const iron_u8 *)iron_array_get_const_data(src_arr) + (iron_size)src_offset * src_element_size;
@@ -338,7 +334,13 @@ iron_result_t icall_Array_Copy(
             for (element_index = 0; element_index < (iron_u32)length; element_index++) {
                 /* Array.Copy can fail after copying a compatible prefix when narrowing references. */
                 if (source[element_index] && dst_element_type && !iron_managed_reference_is_assignable(ctx->domain, source[element_index], dst_element_type)) {
-                    return IRON_ERROR(IRON_ERR_INVALID_CAST, "The destination array cannot store a source element");
+                    iron_thread_context_t *thread = iron_exec_get_current_thread(ctx);
+
+                    if (!thread) {
+                        return IRON_ERROR(IRON_ERR_INVALID_CAST, "The destination array cannot store a source element");
+                    }
+                    iron_throw_cast_failure(thread, iron_managed_reference_get_type(ctx->domain, source[element_index]), dst_element_type);
+                    return IRON_ERROR(IRON_ERR_EXCEPTION, "Array.Copy could not cast an element");
                 }
 
                 destination[element_index] = source[element_index];
@@ -403,7 +405,7 @@ iron_result_t icall_Array_GetValue(
 {
     void *arr;
     iron_runtime_type_t *element_type;
-    void *element_storage;
+    void *element_storage = NULL;
     iron_result_t storage_result;
 
     if (arg_count < 2 || !result) {
@@ -432,6 +434,179 @@ iron_result_t icall_Array_GetValue(
     return IRON_SUCCESS;
 }
 
+/* The primitive widenings of Array.SetValue and Array.Copy, as .NET's PrimitiveWidenTable: for each source element type
+ * (index), the bit set of the element types (bit = element type) it widens to without loss of range. */
+static iron_u32 primitive_widen_mask(iron_element_type_t source)
+{
+    switch (source) {
+        case IRON_TYPE_BOOLEAN:
+            return 0x0004u;
+        case IRON_TYPE_CHAR:
+            return 0x3F88u;
+        case IRON_TYPE_I1:
+            return 0x3550u;
+        case IRON_TYPE_U1:
+            return 0x3FE8u;
+        case IRON_TYPE_I2:
+            return 0x3540u;
+        case IRON_TYPE_U2:
+            return 0x3F88u;
+        case IRON_TYPE_I4:
+            return 0x3500u;
+        case IRON_TYPE_U4:
+            return 0x3E00u;
+        case IRON_TYPE_I8:
+            return 0x3400u;
+        case IRON_TYPE_U8:
+            return 0x3800u;
+        case IRON_TYPE_R4:
+            return 0x3000u;
+        case IRON_TYPE_R8:
+            return 0x2000u;
+        default:
+            return 0;
+    }
+}
+
+static iron_bool primitive_can_widen(iron_element_type_t source, iron_element_type_t target)
+{
+    return target < 32 && (primitive_widen_mask(source) & (1u << target)) != 0;
+}
+
+/* Array.CanPrimitiveWiden(Type source, Type destination), for Array.Copy's choice between widening and mismatch. */
+iron_result_t icall_Array_CanPrimitiveWiden(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    const iron_runtime_type_t *source;
+    const iron_runtime_type_t *destination;
+
+    (void)ctx;
+    if (!args || arg_count < 2 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array.CanPrimitiveWiden requires two types");
+    }
+    source = (const iron_runtime_type_t *)args[0].value.obj;
+    destination = (const iron_runtime_type_t *)args[1].value.obj;
+    result->type = IRON_VAL_I32;
+    result->value.i32 = source && destination && source->kind != IRON_KIND_ENUM && destination->kind != IRON_KIND_ENUM &&
+                        iron_element_type_is_primitive(source->element_type) && iron_element_type_is_primitive(destination->element_type) &&
+                        primitive_can_widen(source->element_type, destination->element_type);
+    return IRON_SUCCESS;
+}
+
+/* Converts the primitive at source (of type source_type) into target (of type target_type); the conversion must be one
+ * primitive_can_widen allows. */
+static void primitive_widen(const void *source, iron_element_type_t source_type, void *target, iron_element_type_t target_type)
+{
+    iron_i64 signed_value = 0;
+    iron_u64 unsigned_value = 0;
+    double float_value = 0.0;
+    iron_bool is_float = IRON_FALSE;
+    iron_bool is_unsigned = IRON_FALSE;
+
+    switch (source_type) {
+        case IRON_TYPE_I1: {
+            iron_i8 v;
+            memcpy(&v, source, sizeof(v));
+            signed_value = v;
+            break;
+        }
+        case IRON_TYPE_U1:
+        case IRON_TYPE_BOOLEAN: {
+            iron_u8 v;
+            memcpy(&v, source, sizeof(v));
+            unsigned_value = v;
+            is_unsigned = IRON_TRUE;
+            break;
+        }
+        case IRON_TYPE_I2: {
+            iron_i16 v;
+            memcpy(&v, source, sizeof(v));
+            signed_value = v;
+            break;
+        }
+        case IRON_TYPE_U2:
+        case IRON_TYPE_CHAR: {
+            iron_u16 v;
+            memcpy(&v, source, sizeof(v));
+            unsigned_value = v;
+            is_unsigned = IRON_TRUE;
+            break;
+        }
+        case IRON_TYPE_I4: {
+            iron_i32 v;
+            memcpy(&v, source, sizeof(v));
+            signed_value = v;
+            break;
+        }
+        case IRON_TYPE_U4: {
+            iron_u32 v;
+            memcpy(&v, source, sizeof(v));
+            unsigned_value = v;
+            is_unsigned = IRON_TRUE;
+            break;
+        }
+        case IRON_TYPE_I8:
+            memcpy(&signed_value, source, sizeof(signed_value));
+            break;
+        case IRON_TYPE_U8:
+            memcpy(&unsigned_value, source, sizeof(unsigned_value));
+            is_unsigned = IRON_TRUE;
+            break;
+        case IRON_TYPE_R4: {
+            float v;
+            memcpy(&v, source, sizeof(v));
+            float_value = v;
+            is_float = IRON_TRUE;
+            break;
+        }
+        default:
+            memcpy(&float_value, source, sizeof(float_value));
+            is_float = IRON_TRUE;
+            break;
+    }
+    if (is_unsigned) {
+        signed_value = (iron_i64)unsigned_value;
+    } else if (!is_float) {
+        unsigned_value = (iron_u64)signed_value;
+    }
+
+    switch (target_type) {
+        case IRON_TYPE_I2:
+        case IRON_TYPE_U2:
+        case IRON_TYPE_CHAR: {
+            iron_u16 v = (iron_u16)unsigned_value;
+            memcpy(target, &v, sizeof(v));
+            break;
+        }
+        case IRON_TYPE_U1: {
+            iron_u8 v = (iron_u8)unsigned_value;
+            memcpy(target, &v, sizeof(v));
+            break;
+        }
+        case IRON_TYPE_I4:
+        case IRON_TYPE_U4: {
+            iron_u32 v = (iron_u32)unsigned_value;
+            memcpy(target, &v, sizeof(v));
+            break;
+        }
+        case IRON_TYPE_I8:
+        case IRON_TYPE_U8:
+            memcpy(target, &unsigned_value, sizeof(unsigned_value));
+            break;
+        case IRON_TYPE_R4: {
+            float v = is_float ? (float)float_value : is_unsigned ? (float)unsigned_value : (float)signed_value;
+            memcpy(target, &v, sizeof(v));
+            break;
+        }
+        case IRON_TYPE_R8: {
+            double v = is_float ? float_value : is_unsigned ? (double)unsigned_value : (double)signed_value;
+            memcpy(target, &v, sizeof(v));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
 iron_result_t icall_Array_SetValue(
     iron_exec_context_t *ctx,
     iron_stack_value_t *args,
@@ -441,7 +616,7 @@ iron_result_t icall_Array_SetValue(
     void *arr;
     void *value;
     iron_runtime_type_t *element_type;
-    void *element_storage;
+    void *element_storage = NULL;
     iron_result_t storage_result;
 
     if (arg_count < 3) {
@@ -466,26 +641,44 @@ iron_result_t icall_Array_SetValue(
 
         storage_result = iron_nullable_unbox(ctx, element_type, value, &nullable_value);
         if (!IRON_RESULT_OK(storage_result)) {
-            return storage_result;
+            return IRON_ERROR(IRON_ERR_INVALID_CAST, ARRAY_STORE_MESSAGE);
         }
         if (!iron_stack_value_store_to_storage(arr, element_storage, element_type, &nullable_value)) {
-            return IRON_ERROR(IRON_ERR_INVALID_CAST, "Failed to store a nullable array element");
+            return IRON_ERROR(IRON_ERR_INVALID_CAST, ARRAY_STORE_MESSAGE);
         }
     } else if (!iron_type_is_managed_reference(element_type)) {
+        iron_runtime_type_t *value_type;
         void *unboxed;
 
-        if (iron_managed_reference_get_type(ctx->domain, value) != element_type) {
-            return IRON_ERROR(IRON_ERR_INVALID_CAST, "ArrayTypeMismatchException");
+        /* .NET's Array.InternalSetValue: the exact type is stored as is; a primitive (or an enum, as its underlying
+         * primitive) is widened into a primitive element; any other value cannot be stored. */
+        value_type = iron_managed_reference_get_type(ctx->domain, value);
+        if (value_type == element_type) {
+            unboxed = iron_gc_unbox(value, element_type);
+            if (!unboxed) {
+                return IRON_ERROR(IRON_ERR_INVALID_CAST, ARRAY_STORE_MESSAGE);
+            }
+            iron_memcpy(element_storage, unboxed, iron_array_get_element_size(arr));
+        } else if (value_type && element_type->kind != IRON_KIND_ENUM && iron_element_type_is_primitive(element_type->element_type) &&
+                   iron_element_type_is_primitive(value_type->element_type)) {
+            unboxed = iron_gc_unbox(value, value_type);
+            if (!unboxed) {
+                return IRON_ERROR(IRON_ERR_INVALID_CAST, ARRAY_STORE_MESSAGE);
+            }
+            if (value_type->element_type == element_type->element_type) {
+                iron_memcpy(element_storage, unboxed, iron_array_get_element_size(arr));
+            } else if (primitive_can_widen(value_type->element_type, element_type->element_type)) {
+                primitive_widen(unboxed, value_type->element_type, element_storage, element_type->element_type);
+            } else {
+                return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT,
+                                  "Cannot widen from source type to target type either because the source type is a not a primitive type or the conversion cannot be accomplished.");
+            }
+        } else {
+            return IRON_ERROR(IRON_ERR_INVALID_CAST, ARRAY_STORE_MESSAGE);
         }
-
-        unboxed = iron_gc_unbox(value, element_type);
-        if (!unboxed) {
-            return IRON_ERROR(IRON_ERR_INVALID_CAST, "ArrayTypeMismatchException");
-        }
-        iron_memcpy(element_storage, unboxed, iron_array_get_element_size(arr));
     } else {
         if (value && !iron_managed_reference_is_assignable(ctx->domain, value, element_type)) {
-            return IRON_ERROR(IRON_ERR_INVALID_CAST, "ArrayTypeMismatchException");
+            return IRON_ERROR(IRON_ERR_INVALID_CAST, ARRAY_STORE_MESSAGE);
         }
         iron_gc_write_barrier(arr, (void **)element_storage, value);
     }

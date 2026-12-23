@@ -1,31 +1,16 @@
+using System.Runtime.CompilerServices;
+
 namespace System
 {
-    public enum DayOfWeek
-    {
-        Sunday = 0,
-        Monday = 1,
-        Tuesday = 2,
-        Wednesday = 3,
-        Thursday = 4,
-        Friday = 5,
-        Saturday = 6
-    }
-
-    public enum DateTimeKind
-    {
-        Unspecified = 0,
-        Utc = 1,
-        Local = 2
-    }
-
     /// <summary>
     /// Represents an instant expressed as a date and time in the Gregorian calendar.
     /// </summary>
-    public partial struct DateTime
+    public struct DateTime : IComparable, IConvertible, IFormattable, IComparable<DateTime>, IEquatable<DateTime>
     {
         public const long MinTicks = 0;
         public const long MaxTicks = 3155378975999999999;
 
+        private const long UnixEpochTicks = 621355968000000000;
         private const int DaysPerYear = 365;
         private const int DaysPer4Years = DaysPerYear * 4 + 1;
         private const int DaysPer100Years = DaysPer4Years * 25 - 1;
@@ -75,7 +60,7 @@ namespace System
             _kind = kind;
         }
 
-        public static DateTime Now => new DateTime(Environment.GetLocalNowTicks(), DateTimeKind.Local);
+        public static DateTime Now => UtcNow.ToLocalTime();
         public static DateTime UtcNow => new DateTime(Environment.GetUtcNowTicks(), DateTimeKind.Utc);
         public static DateTime Today => Now.Date;
 
@@ -213,8 +198,7 @@ namespace System
                 return this;
             }
 
-            long offset = Environment.GetLocalNowTicks() - Environment.GetUtcNowTicks();
-            long localTicks = AddTicksClamped(_ticks, offset);
+            long localTicks = AddTicksClamped(_ticks, UtcOffsetAtUtc(_ticks, out _));
             return new DateTime(localTicks, DateTimeKind.Local);
         }
 
@@ -225,10 +209,99 @@ namespace System
                 return this;
             }
 
-            long offset = Environment.GetLocalNowTicks() - Environment.GetUtcNowTicks();
-            long utcTicks = AddTicksClamped(_ticks, -offset);
+            long utcTicks = AddTicksClamped(_ticks, -UtcOffsetAtLocal(_ticks));
             return new DateTime(utcTicks, DateTimeKind.Utc);
         }
+
+        // The offset of the local time zone from UTC at value: value is a UTC instant when its Kind is Utc, a local time
+        // otherwise (the rule of TimeZoneInfo.Local.GetUtcOffset).
+        internal static TimeSpan LocalUtcOffset(DateTime value)
+        {
+            return new TimeSpan(value._kind == DateTimeKind.Utc ? UtcOffsetAtUtc(value._ticks, out _) : UtcOffsetAtLocal(value._ticks));
+        }
+
+        // The local offset in ticks at the UTC instant utcTicks, from the platform's time-zone rules; zero (UTC) when
+        // the platform cannot convert the instant, as .NET uses UTC when it finds no local time zone.
+        private static long UtcOffsetAtUtc(long utcTicks, out bool isDaylightSaving)
+        {
+            long unixSeconds = (utcTicks - UnixEpochTicks) / TimeSpan.TicksPerSecond;
+            if (utcTicks < UnixEpochTicks && (utcTicks - UnixEpochTicks) % TimeSpan.TicksPerSecond != 0)
+            {
+                unixSeconds--;
+            }
+
+            long packed = GetLocalUtcOffsetCore(unixSeconds);
+            if (packed == long.MinValue)
+            {
+                isDaylightSaving = false;
+                return 0;
+            }
+            isDaylightSaving = (packed & 1) != 0;
+            // Zone data may carry seconds (local mean time). TimeZoneInfo keeps whole minutes: it truncates the base
+            // offset, and the difference of every other offset from the base, toward zero.
+            long baseSeconds = BaseUtcOffsetSeconds();
+            long offsetSeconds = packed >> 1;
+            return (baseSeconds + (offsetSeconds - baseSeconds) / 60 * 60) * TimeSpan.TicksPerSecond;
+        }
+
+        // The standard offset of the local zone now (TimeZoneInfo.Local.BaseUtcOffset), in whole minutes: the offset
+        // without daylight saving time among those in force now and half a year before and after.
+        private static long BaseUtcOffsetSeconds()
+        {
+            int cachedMinutes = s_baseUtcOffsetMinutes;
+            if (cachedMinutes != int.MinValue)
+            {
+                return cachedMinutes * 60L;
+            }
+
+            long nowSeconds = (Environment.GetUtcNowTicks() - UnixEpochTicks) / TimeSpan.TicksPerSecond;
+            int minutes = 0;
+            long[] probes = { nowSeconds, nowSeconds - 183 * 86400L, nowSeconds + 183 * 86400L };
+            for (int i = 0; i < probes.Length; i++)
+            {
+                long packed = GetLocalUtcOffsetCore(probes[i]);
+                if (packed != long.MinValue && (packed & 1) == 0)
+                {
+                    minutes = (int)((packed >> 1) / 60);
+                    break;
+                }
+            }
+            // An int is written atomically, so a thread reads either the sentinel or the computed value.
+            s_baseUtcOffsetMinutes = minutes;
+            return minutes * 60L;
+        }
+
+        private static int s_baseUtcOffsetMinutes = int.MinValue;
+
+        // The local offset in ticks that applies to the local time localTicks. A local time that occurs twice (when the
+        // clock is set back) or never (when it is set forward) takes the standard offset, the one without daylight
+        // saving time, as TimeZoneInfo.GetUtcOffset does. The candidates are the offsets in force a day before and a
+        // day after; one is valid when converting back with it lands on a UTC instant that has it.
+        private static long UtcOffsetAtLocal(long localTicks)
+        {
+            long before = UtcOffsetAtUtc(ClampTicks(localTicks - TimeSpan.TicksPerDay), out bool beforeDst);
+            long after = UtcOffsetAtUtc(ClampTicks(localTicks + TimeSpan.TicksPerDay), out bool afterDst);
+            bool beforeValid = UtcOffsetAtUtc(ClampTicks(localTicks - before), out _) == before;
+            bool afterValid = UtcOffsetAtUtc(ClampTicks(localTicks - after), out _) == after;
+
+            if (before == after || (beforeValid && !afterValid))
+            {
+                return before;
+            }
+            if (afterValid && !beforeValid)
+            {
+                return after;
+            }
+            return beforeDst && !afterDst ? after : before;
+        }
+
+        private static long ClampTicks(long ticks)
+        {
+            return ticks < MinTicks ? MinTicks : ticks > MaxTicks ? MaxTicks : ticks;
+        }
+
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private static extern long GetLocalUtcOffsetCore(long unixSecondsUtc);
 
         public static DateTime SpecifyKind(DateTime value, DateTimeKind kind)
         {
@@ -286,11 +359,21 @@ namespace System
             return (int)_ticks ^ (int)(_ticks >> 32);
         }
 
-        public override string ToString()
-        {
-            return Year.ToString().PadLeft(4, '0') + "-" + Month.ToString().PadLeft(2, '0') + "-" + Day.ToString().PadLeft(2, '0') + " " +
-                   Hour.ToString().PadLeft(2, '0') + ":" + Minute.ToString().PadLeft(2, '0') + ":" + Second.ToString().PadLeft(2, '0');
-        }
+        public override string ToString() => DateTimeFormat.Format(this, null, null);
+
+        public string ToString(string format) => DateTimeFormat.Format(this, format, null);
+
+        public string ToString(IFormatProvider provider) => DateTimeFormat.Format(this, null, provider);
+
+        public string ToString(string format, IFormatProvider provider) => DateTimeFormat.Format(this, format, provider);
+
+        public string ToLongDateString() => DateTimeFormat.Format(this, "D", null);
+
+        public string ToLongTimeString() => DateTimeFormat.Format(this, "T", null);
+
+        public string ToShortDateString() => DateTimeFormat.Format(this, "d", null);
+
+        public string ToShortTimeString() => DateTimeFormat.Format(this, "t", null);
 
         public static DateTime operator +(DateTime value, TimeSpan duration)
         {
@@ -468,5 +551,67 @@ namespace System
 
             return ticks + value;
         }
+
+        public int CompareTo(DateTime value)
+        {
+            return Compare(this, value);
+        }
+
+        public int CompareTo(object value)
+        {
+            if (value == null)
+            {
+                return 1;
+            }
+            if (!(value is DateTime))
+            {
+                throw new ArgumentException(SR.Arg_MustBeDateTime);
+            }
+
+            return CompareTo((DateTime)value);
+        }
+
+        public bool Equals(DateTime value)
+        {
+            return _ticks == value._ticks;
+        }
+
+        //
+        // IConvertible implementation
+        //
+
+        public TypeCode GetTypeCode() => TypeCode.DateTime;
+
+        private static InvalidCastException InvalidCast(string to) => new InvalidCastException(SR.Format(SR.InvalidCast_FromTo, nameof(DateTime), to));
+
+        bool IConvertible.ToBoolean(IFormatProvider provider) => throw InvalidCast(nameof(Boolean));
+
+        char IConvertible.ToChar(IFormatProvider provider) => throw InvalidCast(nameof(Char));
+
+        sbyte IConvertible.ToSByte(IFormatProvider provider) => throw InvalidCast(nameof(SByte));
+
+        byte IConvertible.ToByte(IFormatProvider provider) => throw InvalidCast(nameof(Byte));
+
+        short IConvertible.ToInt16(IFormatProvider provider) => throw InvalidCast(nameof(Int16));
+
+        ushort IConvertible.ToUInt16(IFormatProvider provider) => throw InvalidCast(nameof(UInt16));
+
+        int IConvertible.ToInt32(IFormatProvider provider) => throw InvalidCast(nameof(Int32));
+
+        uint IConvertible.ToUInt32(IFormatProvider provider) => throw InvalidCast(nameof(UInt32));
+
+        long IConvertible.ToInt64(IFormatProvider provider) => throw InvalidCast(nameof(Int64));
+
+        ulong IConvertible.ToUInt64(IFormatProvider provider) => throw InvalidCast(nameof(UInt64));
+
+        float IConvertible.ToSingle(IFormatProvider provider) => throw InvalidCast(nameof(Single));
+
+        double IConvertible.ToDouble(IFormatProvider provider) => throw InvalidCast(nameof(Double));
+
+        decimal IConvertible.ToDecimal(IFormatProvider provider) => throw InvalidCast(nameof(Decimal));
+
+        DateTime IConvertible.ToDateTime(IFormatProvider provider) => this;
+
+        object IConvertible.ToType(Type type, IFormatProvider provider) => Convert.DefaultToType(this, type, provider);
     }
 }

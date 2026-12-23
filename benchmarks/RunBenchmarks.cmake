@@ -1,0 +1,75 @@
+# Runs each benchmark REPEAT times on ironnet and prints the best wall time (cmake -P). A run whose exit code is not 0
+# or whose output differs from EXPECTED_DIR/<name>.out fails the whole script after every benchmark was tried; the
+# expected output is valid for SCALE 1 only, so other scales are not checked.
+# Inputs: IRONNET, CORLIB, PROGRAM_DIR, EXPECTED_DIR, NAMES (a list), REPEAT, SCALE.
+
+if(NOT REPEAT)
+    set(REPEAT 3)
+endif()
+if(NOT SCALE)
+    set(SCALE 1)
+endif()
+
+function(iron_now_us variable)
+    string(TIMESTAMP now "%s%f" UTC)
+    set(${variable} "${now}" PARENT_SCOPE)
+endfunction()
+
+set(failures)
+message("benchmark      best (s)   runs")
+foreach(name IN LISTS NAMES)
+    set(best "")
+    set(runs "")
+    foreach(run RANGE 1 ${REPEAT})
+        iron_now_us(start)
+        execute_process(
+            COMMAND "${IRONNET}" --corlib "${CORLIB}" "${PROGRAM_DIR}/${name}.exe" "${SCALE}"
+            OUTPUT_VARIABLE output
+            ERROR_VARIABLE errors
+            RESULT_VARIABLE exit_code
+        )
+        iron_now_us(finish)
+        math(EXPR elapsed "${finish} - ${start}")
+        if(NOT exit_code STREQUAL "0")
+            message("${name}: exit code ${exit_code}\n${errors}")
+            list(APPEND failures "${name}")
+            break()
+        endif()
+        if(SCALE EQUAL 1 AND EXISTS "${EXPECTED_DIR}/${name}.out")
+            file(READ "${EXPECTED_DIR}/${name}.out" expected)
+            string(REPLACE "\r\n" "\n" expected "${expected}")
+            string(REPLACE "\r\n" "\n" output "${output}")
+            if(NOT output STREQUAL expected)
+                message("${name}: output differs from .NET\n--- expected ---\n${expected}--- actual ---\n${output}")
+                list(APPEND failures "${name}")
+                break()
+            endif()
+        endif()
+        if(best STREQUAL "" OR elapsed LESS best)
+            set(best "${elapsed}")
+        endif()
+        math(EXPR ms "${elapsed} / 1000")
+        list(APPEND runs "${ms}")
+    endforeach()
+    if(best STREQUAL "")
+        continue()
+    endif()
+    # Seconds with three decimals, from microseconds.
+    math(EXPR whole "${best} / 1000000")
+    math(EXPR fraction "(${best} % 1000000) / 1000")
+    string(LENGTH "${fraction}" digits)
+    if(digits EQUAL 1)
+        set(fraction "00${fraction}")
+    elseif(digits EQUAL 2)
+        set(fraction "0${fraction}")
+    endif()
+    list(JOIN runs " ms, " run_text)
+    string(LENGTH "${name}" name_length)
+    math(EXPR pad "15 - ${name_length}")
+    string(REPEAT " " ${pad} padding)
+    message("${name}${padding}${whole}.${fraction}      ${run_text} ms")
+endforeach()
+
+if(failures)
+    message(FATAL_ERROR "Benchmarks failed: ${failures}")
+endif()

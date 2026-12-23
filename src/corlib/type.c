@@ -69,81 +69,58 @@ iron_result_t icall_Type_GetTypeFromHandle(
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_Type_get_Name(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+/* Type.NameCore(): the simple name the type was defined with (its TypeDef or generic parameter name). */
+iron_result_t icall_Type_NameCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_runtime_type_t *type;
-    void *str_obj;
-
-    if (arg_count < 1 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Type.Name requires 'this'");
-    }
 
     type = get_runtime_type_argument(args, arg_count);
-    if (!type) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "NullReferenceException");
+    if (!type || !result) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Type.NameCore requires 'this'");
     }
 
-    str_obj = iron_string_new_utf8(ctx, type->name ? type->name : "");
-
     result->type = IRON_VAL_OBJ;
-    result->value.obj = str_obj;
-
-    return IRON_SUCCESS;
+    result->value.obj = iron_string_new_utf8(ctx, type->name ? type->name : "");
+    return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate Type.Name");
 }
 
-iron_result_t icall_Type_get_FullName(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
-{
-    iron_runtime_type_t *type;
-    void *str_obj;
-
-    if (arg_count < 1 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Type.FullName requires 'this'");
-    }
-
-    type = get_runtime_type_argument(args, arg_count);
-    if (!type) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "NullReferenceException");
-    }
-
-    result->type = IRON_VAL_OBJ;
-    if (type->kind == IRON_KIND_GENERIC_PARAM || (!type->is_generic_definition && iron_type_contains_generic_parameters(type))) {
-        result->value.obj = NULL;
-        return IRON_SUCCESS;
-    }
-
-    str_obj = iron_string_new_utf8(ctx, type->full_name ? type->full_name : (type->name ? type->name : ""));
-    result->value.obj = str_obj;
-    return str_obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate Type.FullName");
-}
-
-iron_result_t icall_Type_get_Namespace(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+/* Type.NamespaceCore(): the namespace of a top-level type definition, "" for the global namespace. */
+iron_result_t icall_Type_NamespaceCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_runtime_type_t *type;
 
-    if (!result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Type.Namespace requires a result slot");
-    }
-
     type = get_runtime_type_argument(args, arg_count);
-    if (!type) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Type.Namespace requires 'this'");
+    if (!type || !result) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Type.NamespaceCore requires 'this'");
     }
 
     result->type = IRON_VAL_OBJ;
-    if (type->kind == IRON_KIND_GENERIC_PARAM) {
-        result->value.obj = NULL;
-        return IRON_SUCCESS;
-    }
     result->value.obj = iron_string_new_utf8(ctx, type->namespace_ ? type->namespace_ : "");
     return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate Type.Namespace");
+}
+
+/* Type.ToStringCore(): the name as Type.ToString writes it (System.Collections.Generic.List`1[System.Int32]). */
+iron_result_t icall_Type_ToStringCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_type_t *type;
+    iron_string_builder_t name;
+    char buffer[IRON_TYPE_NAME_BUFFER_SIZE];
+
+    type = get_runtime_type_argument(args, arg_count);
+    if (!ctx || !type || !result) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Type.ToStringCore requires 'this'");
+    }
+
+    iron_sb_init_buffer(&name, ctx->allocator, buffer, sizeof(buffer));
+    iron_type_append_name(&name, type, IRON_TYPE_NAME_TO_STRING);
+    if (name.failed) {
+        iron_sb_destroy(&name);
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to format the type name");
+    }
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = iron_string_new_utf8(ctx, name.data);
+    iron_sb_destroy(&name);
+    return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate Type.ToString");
 }
 
 iron_result_t icall_Type_get_BaseType(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
@@ -253,6 +230,21 @@ iron_result_t icall_Type_get_IsArray(iron_exec_context_t *ctx, iron_stack_value_
     }
 
     return return_type_boolean(result, type->kind == IRON_KIND_ARRAY);
+}
+
+/* Type.IsSZArrayCore(): whether the type is a vector (ELEMENT_TYPE_SZARRAY), as opposed to an array of rank 1 with
+ * bounds (T[*]) or of a higher rank. */
+iron_result_t icall_Type_IsSZArrayCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_type_t *type;
+
+    (void)ctx;
+    type = get_runtime_type_argument(args, arg_count);
+    if (!type) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Type.IsSZArrayCore requires 'this'");
+    }
+
+    return return_type_boolean(result, type->kind == IRON_KIND_ARRAY && type->element_type == IRON_TYPE_SZARRAY);
 }
 
 iron_result_t icall_Type_get_IsEnum(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
@@ -414,6 +406,47 @@ iron_result_t icall_Type_GetElementType(iron_exec_context_t *ctx, iron_stack_val
     return IRON_SUCCESS;
 }
 
+/* Type.GetEnumUnderlyingTypeCore(): the primitive type of an enum's value__ field (its element type), or null for a
+ * type that is not an enum. */
+iron_result_t icall_Type_GetEnumUnderlyingTypeCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_type_t *type;
+    iron_domain_t *domain;
+    iron_runtime_type_t *underlying;
+
+    type = get_runtime_type_argument(args, arg_count);
+    if (!ctx || !type || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Type.GetEnumUnderlyingTypeCore requires an instance and result slot");
+    }
+
+    domain = ctx->domain;
+    underlying = NULL;
+    if (get_effective_type_kind(type) == IRON_KIND_ENUM) {
+        switch (type->element_type) {
+        case IRON_TYPE_BOOLEAN:
+        case IRON_TYPE_CHAR:
+        case IRON_TYPE_I1:
+        case IRON_TYPE_U1:
+        case IRON_TYPE_I2:
+        case IRON_TYPE_U2:
+        case IRON_TYPE_I4:
+        case IRON_TYPE_U4:
+        case IRON_TYPE_I8:
+        case IRON_TYPE_U8:
+        case IRON_TYPE_I:
+        case IRON_TYPE_U:
+            underlying = iron_domain_primitive_type(domain, type->element_type);
+            break;
+        default:
+            break;
+        }
+    }
+
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = underlying;
+    return IRON_SUCCESS;
+}
+
 iron_result_t icall_Type_GetArrayRank(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_runtime_type_t *type;
@@ -442,7 +475,7 @@ iron_result_t iron_corlib_return_type_array(iron_exec_context_t *ctx,
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Type array creation requires an execution context and result slot");
     }
 
-    array = iron_gc_alloc_array(ctx, ctx->domain->type_type, type_count);
+    array = iron_gc_alloc_array(ctx, iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_TYPE), type_count);
     if (!array) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflected Type array");
     }
@@ -524,6 +557,7 @@ static iron_bool append_interface(iron_allocator_t *allocator,
     iron_runtime_type_t **resized;
     iron_u32 interface_index;
     iron_u32 new_capacity;
+    iron_size new_bytes;
 
     for (interface_index = 0; interface_index < *interface_count; interface_index++) {
         if ((*interfaces)[interface_index] == interface_type) {
@@ -534,13 +568,13 @@ static iron_bool append_interface(iron_allocator_t *allocator,
 
     if (*interface_count == *interface_capacity) {
         new_capacity = *interface_capacity == 0 ? 8 : *interface_capacity * 2;
-        if (new_capacity < *interface_capacity || (iron_size)new_capacity > (iron_size)-1 / sizeof(iron_runtime_type_t *)) {
+        if (new_capacity < *interface_capacity || !iron_size_mul_add(new_capacity, sizeof(iron_runtime_type_t *), 0, &new_bytes)) {
             return IRON_FALSE;
         }
         resized = (iron_runtime_type_t **)iron_realloc(allocator,
                                                        *interfaces,
                                                        (iron_size)*interface_capacity * sizeof(iron_runtime_type_t *),
-                                                       (iron_size)new_capacity * sizeof(iron_runtime_type_t *));
+                                                       new_bytes);
         if (!resized) {
             return IRON_FALSE;
         }
@@ -672,7 +706,13 @@ static iron_result_t return_constructed_element_type(iron_exec_context_t *ctx,
     }
 
     if (kind == IRON_KIND_ARRAY) {
-        constructed_type = rank >= 1 && rank <= 32 ? iron_type_make_array(ctx->domain, element_type, rank) : NULL;
+        /* Rank 0 asks for the vector (MakeArrayType()), any other rank for a multi-dimensional array, rank 1
+         * included (MakeArrayType(1) is T[*], as in .NET). */
+        if (rank == 0) {
+            constructed_type = iron_type_make_array(ctx->domain, element_type, 1);
+        } else {
+            constructed_type = rank <= 32 ? iron_type_make_mdarray(ctx->domain, element_type, rank) : NULL;
+        }
     } else if (kind == IRON_KIND_POINTER) {
         constructed_type = iron_type_make_pointer(ctx->domain, element_type);
     } else {
@@ -687,12 +727,19 @@ static iron_result_t return_constructed_element_type(iron_exec_context_t *ctx,
     return IRON_SUCCESS;
 }
 
+/* Type.MakeArrayType(): the vector of the type. */
 iron_result_t icall_Type_MakeArrayType(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
-    iron_u32 rank;
+    return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_ARRAY, 0);
+}
 
-    rank = arg_count >= 2 ? (iron_u32)args[1].value.i32 : 1;
-    return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_ARRAY, rank);
+/* Type.MakeArrayTypeCore(int rank): the multi-dimensional array type; Type.MakeArrayType checks that rank is positive. */
+iron_result_t icall_Type_MakeArrayTypeCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    if (!args || arg_count < 2 || args[1].value.i32 <= 0) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Type.MakeArrayTypeCore requires a positive rank");
+    }
+    return return_constructed_element_type(ctx, args, arg_count, result, IRON_KIND_ARRAY, (iron_u32)args[1].value.i32);
 }
 
 iron_result_t icall_Type_MakePointerType(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)

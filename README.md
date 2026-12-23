@@ -1,174 +1,52 @@
-# IronNet - Pure C99 CLI Interpreter
+# IronNet
 
-IronNet is a pure C99 implementation of a Common Language Infrastructure (CLI) interpreter. It reads compiled .NET assemblies (PE/COFF format with CLI metadata) and interprets their Intermediate Language (IL) code.
+IronNet is a Common Language Infrastructure (ECMA-335) runtime written in C. It loads .NET assemblies (PE/COFF images
+with CLI metadata) and interprets their IL, with its own base class library (`corlib/`, written in C#) and internal
+calls implemented in C.
 
-## Features
+The goal is to run programs compiled against the official .NET Standard 2.0 reference assemblies with the behavior of
+.NET, fast, on Windows, Linux, macOS and other POSIX systems, on 32- and 64-bit, little- and big-endian CPUs. The
+runtime is not there yet: [docs/review](docs/review/README.md) lists the known defects and
+[docs/roadmap.md](docs/roadmap.md) the plan. Start with [docs/README.md](docs/README.md).
 
-- **Strict C99**: Portable C99 core with platform backends isolated behind stable interfaces
-- **Multi-platform**: Windows, Linux, macOS, BSD, and bare-metal support
-- **Multi-architecture**: x86, x64, ARM, ARM64, MIPS, PowerPC, RISC-V
-- **Multi-endianness**: Little-endian and big-endian support
-- **Full CLI metadata**: Complete ECMA-335 metadata parsing
-- **Generics support**: Generic types and methods
-- **Multi-threading**: Thread support with synchronization primitives
-- **Custom corlib**: Built-in Base Class Library with InternalCall support
-- **Garbage Collection**: Simple mark-and-sweep GC
+## Requirements
 
-## Building
+- CMake 3.21 or later and a C compiler: GCC, Clang or MSVC.
+- The .NET SDK 8 or later, to compile the corlib and the example programs.
 
-### Prerequisites
+## Build and test
 
-- C99-compatible compiler (GCC, Clang, IBM Open XL C/C++, or MSVC)
-- Make (GNU Make recommended)
-
-### Build Commands
-
-```bash
-# Build static library
-make
-
-# Build with debug symbols
-make DEBUG=1
-
-# Build and run tests
-make test
-
-# Clean build artifacts
-make clean
-
-# Install to system (default: /usr/local)
-make install
-
-# Install to custom prefix
-make install PREFIX=/opt/ironnet
+```sh
+cmake --preset default
+cmake --build --preset default
+ctest --preset default
 ```
 
-## Usage
+This builds into `build/default` (Debug): the `iron` static library, the `ironnet` host, the native unit tests, and,
+when `dotnet` is found, `managed/corlib.dll` and one program per file in `examples/`. CTest runs the unit tests and
+every example twice, normally and under `--gc-stress` (see [docs/testing.md](docs/testing.md)). Other presets:
+`release`, `asan` (Address and UndefinedBehavior sanitizers, Clang), `tsan` (ThreadSanitizer, Clang), `m32` (32-bit x86,
+GCC) and `shared` (shared library). A plain `cmake -S . -B <dir>` builds RelWithDebInfo.
 
-### As a Library
+Options: `IRON_BUILD_SHARED` (shared library), `IRON_BUILD_CLI` (the host), `IRON_BUILD_TESTS` (unit tests),
+`IRON_BUILD_MANAGED` (corlib, examples and their tests), `IRON_BUILD_BENCHMARKS` (the managed benchmarks of
+`benchmarks/`, see [docs/testing.md](docs/testing.md)), `IRON_ENABLE_IPO` (link-time optimization in optimized
+builds; a static `libiron` built with it holds compiler-specific objects, so link it with the same compiler),
+`IRON_WARNINGS_AS_ERRORS`.
 
-```c
-#include <iron/iron.h>
+## Run a program
 
-int main(int argc, char **argv) {
-    int exit_code;
-    iron_result_t result;
-    
-    /* Initialize runtime */
-    result = iron_init();
-    if (!IRON_RESULT_OK(result)) {
-        fprintf(stderr, "Failed to initialize: %s\n", result.message);
-        return 1;
-    }
-    
-    /* Run assembly */
-    result = iron_run_assembly("MyApp.exe", argc - 1, (const char**)(argv + 1), &exit_code);
-    if (!IRON_RESULT_OK(result)) {
-        fprintf(stderr, "Execution failed: %s\n", result.message);
-        iron_shutdown();
-        return 1;
-    }
-    
-    iron_shutdown();
-    return exit_code;
-}
+```sh
+build/default/ironnet --corlib build/default/managed/corlib.dll build/default/managed/HelloWorld.exe
 ```
 
-### Low-Level API
+A program of your own is compiled against `corlib.dll` with the same `csc` options as the examples (see
+`cmake/IronManaged.cmake`). Tests, failure diagnosis and comparison with .NET are described in
+[docs/testing.md](docs/testing.md).
 
-```c
-#include <iron/iron.h>
+## Embedding
 
-int main(void) {
-    iron_domain_t *domain;
-    iron_assembly_t *assembly;
-    iron_exec_context_t *ctx;
-    iron_domain_config_t config = {0};
-    
-    iron_init();
-    
-    /* Create application domain */
-    config.name = "MyDomain";
-    iron_domain_create(&domain, &config, NULL);
-    
-    /* Load assembly */
-    iron_domain_load_assembly(domain, "MyApp.exe", &assembly);
-    
-    /* Create execution context */
-    iron_exec_create(&ctx, domain);
-    
-    /* Register internal calls */
-    iron_register_corlib(ctx);
-    
-    /* Execute... */
-    
-    /* Cleanup */
-    iron_exec_destroy(ctx);
-    iron_domain_destroy(domain);
-    iron_shutdown();
-    
-    return 0;
-}
-```
-
-## Architecture
-
-### Memory Management
-
-IronNet uses a vtable-based polymorphic allocator system:
-
-- **System Allocator**: Standard malloc/free wrapper
-- **Arena Allocator**: Fast bump allocation with bulk free
-- **Pool Allocator**: Fixed-size object allocation
-
-### Runtime Type System
-
-Types are represented at runtime with full metadata:
-
-- `iron_runtime_type_t`: Type definitions with fields, methods, vtables
-- `iron_runtime_method_t`: Method definitions with IL bodies
-- `iron_runtime_field_t`: Field definitions with layout info
-
-### Execution Model
-
-- **Stack-based**: Evaluation stack per thread
-- **Frame-based**: Call stack with locals and arguments
-- **Exception handling**: Try/catch/finally support
-
-### Threading
-
-Platform-independent threading primitives:
-
-- Threads, mutexes, condition variables
-- Read-write locks, semaphores, events
-- Atomic operations
-- Thread-local storage
-
-## Supported CLI Features
-
-### Implemented
-- [x] PE/COFF file parsing
-- [x] CLI metadata reading
-- [x] IL interpretation with checked arithmetic, indirect access, typed references, and exception regions
-- [x] Arithmetic and logic opcodes
-- [x] Branch instructions
-- [x] Local variables and arguments
-- [x] Runtime type and member resolution
-- [x] Virtual and interface dispatch
-- [x] Generic type and method instantiation
-- [x] Vector and multidimensional arrays, including non-zero lower bounds, enumeration, and compiler-emitted array access methods
-- [x] Reflection for assemblies, types, methods, constructors, fields, properties, events, and generic metadata
-- [x] Mark-and-sweep GC with finalization, handles, interior value scanning, and thread root scanning
-- [x] Cross-platform threading, monitors, events, semaphores, and atomic operations
-
-### In Progress
-- [ ] Remaining ECMA-335 opcode and verifier edge cases
-- [ ] Broader CoreLib API coverage
-- [ ] Cross-runtime conformance and stress coverage
-
-The [conformance plan](docs/CONFORMANCE-PLAN.md) tracks the ECMA-335 and .NET Standard 2.0 goals, implementation gaps, and validation limits.
-The [API inventory](docs/API-INVENTORY.md) is generated against the official .NET Standard 2.0 reference; API presence alone does not establish conformance.
-
-### Planned
-- [ ] P/Invoke support
-- [ ] JIT compilation (optional)
+The public C API is in `include/iron/` (`iron/iron.h` is the entry point): call `iron_init`, create a domain and an
+execution context, register the internal calls with `iron_register_corlib`, load the corlib and then the program's
+assembly, and execute. `src/main.c` is the reference for the working sequence; the convenience functions
+`iron_run_assembly` and `iron_run_assembly_memory` do not load the corlib yet.

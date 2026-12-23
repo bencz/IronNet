@@ -1,11 +1,5 @@
 namespace System.Threading
 {
-    public enum EventResetMode
-    {
-        AutoReset = 0,
-        ManualReset = 1
-    }
-
     /// <summary>
     /// An unnamed synchronization event with manual or automatic reset semantics.
     /// </summary>

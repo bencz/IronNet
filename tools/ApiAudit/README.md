@@ -1,55 +1,61 @@
 # ApiAudit
 
-Inventaria tipos e assinaturas declaradas públicas/protegidas em duas assemblies, usando `System.Reflection.Metadata` sem carregar ou executar as assemblies inspecionadas.
-Executa no SDK .NET 8 ou superior e não depende de pacotes externos. O CoreLib analisado continua sendo o CoreLib próprio do IronNet.
+Inventories the public and protected types and signatures declared by two assemblies with
+`System.Reflection.Metadata`, without loading or running the inspected assemblies. It runs on the .NET 8 SDK or later
+and needs no external package. The CoreLib it audits is IronNet's own corlib.
 
-## Referência fixa
+## Fixed reference
 
-Use o pacote oficial `NETStandard.Library` 2.0.3:
+Use the official `NETStandard.Library` 2.0.3 package:
 
 https://api.nuget.org/v3-flatcontainer/netstandard.library/2.0.3/netstandard.library.2.0.3.nupkg
 
-SHA-256 do pacote usado nesta revisão: `3EB87644F79BCFFB3C0331DBDAC3C7837265F2CDF58A7BFD93E431776F77C9BA`.
-Extraia o arquivo `build/netstandard2.0/ref/netstandard.dll`. Não substitua pela facade netstandard.dll de um runtime nem pela referência 2.1.
+SHA-256 of the package used for this inventory: `3EB87644F79BCFFB3C0331DBDAC3C7837265F2CDF58A7BFD93E431776F77C9BA`.
+Extract `build/netstandard2.0/ref/netstandard.dll`. Do not substitute the netstandard.dll facade of a runtime or the 2.1
+reference.
 
-## Executar
+## Running
 
-```powershell
-dotnet build corlib/corlib.csproj -c Debug
-dotnet run --project tools/ApiAudit -- <reference/netstandard.dll> corlib/bin/Debug/net8.0/corlib.dll build/conformance/netstandard2.0
+```sh
+cmake --preset default && cmake --build build/default
+dotnet run --project tools/ApiAudit -- <reference/netstandard.dll> build/default/managed/corlib.dll build/conformance/netstandard2.0
 ```
 
-Saídas: `summary.md` (totais e namespaces) e `api-gaps.json` (cada tipo e assinatura ausente, hashes SHA-256 das entradas).
-Código de saída 0 significa que o inventário foi gerado, não que o CoreLib seja conforme. Entradas sem TypeDefs visíveis são rejeitadas para evitar comparar facades vazias.
+Outputs: `summary.md` (totals and namespaces, copied to `docs/API-INVENTORY.md`) and `api-gaps.json` (every missing
+type and signature, with the SHA-256 hashes of the inputs). Exit code 0 means the inventory was produced, not that the
+CoreLib conforms. Inputs without visible TypeDefs are rejected so that empty facades are never compared.
 
-O self-check compara a referência consigo mesma: deve encontrar 2.417 tipos e 32.559 assinaturas, sem diferenças.
+The self-check compares the reference with itself: it must find 2,417 types and 32,559 signatures and no differences.
 
-## Escopo da comparação
+Swapping the two assembly arguments lists what the corlib declares beyond the reference (members of newer .NET
+versions, or surface that does not belong to the contract).
 
-- Inclui métodos, construtores, campos, propriedades e eventos; accessors também aparecem como métodos.
-- Distingue retorno, parâmetros, genericidade, instance/static, arrays, ponteiros, byrefs, modificadores e convenção de chamada.
-- Identifica tipos aninhados pela cadeia completa dos tipos externos.
-- Compara membros declarados, sem expandir herança. Presença do nome de um tipo não valida seus atributos, bases ou interfaces.
-- Não valida constraints, constantes/defaults, todos os atributos, comportamento, ABI nem binding entre assemblies.
-- Normaliza nomes entre a referência e corlib, ignorando a identidade do assembly apenas para este inventário. A VM ainda precisa preservar essa identidade.
-- Não usa a contagem como percentual de conformidade .NET Standard.
+## Scope of the comparison
 
-## Comparação de comportamento
+- Methods, constructors, fields, properties and events are included; accessors also appear as methods.
+- Return types, parameters, genericity, instance or static, arrays, pointers, byrefs, modifiers and calling
+  conventions are distinguished.
+- Nested types are identified by the full chain of their enclosing types.
+- Declared members are compared without expanding inheritance. The presence of a type name does not validate its
+  attributes, base type or interfaces.
+- Constraints, constants and default values, attributes, behavior, ABI and binding between assemblies are not checked.
+- Names are normalized between the reference and the corlib, ignoring assembly identity for this inventory only; the
+  VM still has to honor that identity.
+- The counts are not a percentage of .NET Standard conformance.
 
-`tools/ConformanceHost` executa um exemplo contra o .NET instalado:
+## Behavior comparison
 
-```powershell
+`tools/ConformanceHost` runs an example on the installed .NET:
+
+```sh
 dotnet run --project tools/ConformanceHost
 dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/EnumeratorContractTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/ValueCopyTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/CancellationRegistrationTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/NestedFinallyTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/ReadOnlyCollectionTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/AggregateExceptionTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/NullableBoxingTest.cs
-dotnet run --project tools/ConformanceHost -p:TestSource=../../examples/BasicContractsTest.cs
 ```
 
-O exemplo padrão é SynchronizationContextTest. Compare com a execução do mesmo fonte no IronNet.
-Para verificar binding de contratos, compile também exemplos com csc usando exclusivamente `-nostdlib -reference:<reference/netstandard.dll>` e execute no IronNet com nosso corlib.
-Esse teste binário é diferente de recompilar o exemplo contra as assinaturas oferecidas pelo próprio CoreLib.
+The default example is SynchronizationContextTest; compare its output with the same source run on IronNet. The
+expected outputs of the examples under `examples/expected` are generated from real .NET by the
+`iron_reference_outputs` target (see `docs/testing.md`).
+
+To check contract binding, also compile examples with csc using only `-nostdlib -reference:<reference/netstandard.dll>`
+and run them on IronNet with our corlib. That binary test differs from recompiling the example against the signatures
+the corlib itself offers.

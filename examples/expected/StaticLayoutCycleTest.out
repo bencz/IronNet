@@ -1,0 +1,4 @@
+copy of a static: 0 2 4
+statics: 5 7 9
+optional has value: False
+generic self static: 3

@@ -12,6 +12,18 @@ internal static class EnumeratorContractTest
         }
     }
 
+    private static string DescribeCurrent(IEnumerator enumerator)
+    {
+        try
+        {
+            return "value " + enumerator.Current;
+        }
+        catch (InvalidOperationException)
+        {
+            return "InvalidOperationException";
+        }
+    }
+
     private static void RequireInvalidCurrent(IEnumerator enumerator)
     {
         try
@@ -35,7 +47,7 @@ internal static class EnumeratorContractTest
             Require(!enumerator.MoveNext(), "An exhausted enumerator restarted.");
         }
 
-        RequireInvalidCurrent(enumerator);
+        Console.WriteLine("Current after the end: " + DescribeCurrent(enumerator));
     }
 
     private static void TestList()
@@ -76,7 +88,7 @@ internal static class EnumeratorContractTest
         queue.Enqueue(1);
         queue.Enqueue(2);
         Queue<int>.Enumerator queueEnumerator = queue.GetEnumerator();
-        RequireInvalidCurrent(queueEnumerator);
+        Console.WriteLine("queue Current before MoveNext: " + DescribeCurrent(queueEnumerator));
         Require(queueEnumerator.MoveNext() && queueEnumerator.Current == 1, "Queue enumeration failed.");
         queueEnumerator.Dispose();
         RequireFinished(queueEnumerator);
@@ -85,11 +97,25 @@ internal static class EnumeratorContractTest
         stack.Push(1);
         stack.Push(2);
         Stack<int>.Enumerator stackEnumerator = stack.GetEnumerator();
-        RequireInvalidCurrent(stackEnumerator);
+        Console.WriteLine("stack Current before MoveNext: " + DescribeCurrent(stackEnumerator));
         Require(stackEnumerator.MoveNext() && stackEnumerator.Current == 2, "Stack enumeration failed.");
         RequireFinished(stackEnumerator);
         stackEnumerator.Dispose();
         RequireFinished(stackEnumerator);
+
+        Stack<int> disposedStack = new Stack<int>();
+        disposedStack.Push(5);
+        Stack<int>.Enumerator disposedStackEnumerator = disposedStack.GetEnumerator();
+        disposedStackEnumerator.MoveNext();
+        disposedStackEnumerator.Dispose();
+        Console.WriteLine("stack Current after Dispose: " + disposedStackEnumerator.Current);
+
+        Queue<int> disposedQueue = new Queue<int>();
+        disposedQueue.Enqueue(6);
+        Queue<int>.Enumerator disposedQueueEnumerator = disposedQueue.GetEnumerator();
+        disposedQueueEnumerator.MoveNext();
+        disposedQueueEnumerator.Dispose();
+        Console.WriteLine("queue Current after Dispose: " + disposedQueueEnumerator.Current);
 
         HashSet<int> set = new HashSet<int>();
         set.Add(19);

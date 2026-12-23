@@ -1,0 +1,8 @@
+TaskTest: execution
+TaskTest: worker started
+TaskTest: worker completed
+TaskTest: continuation completed
+TaskTest: completion source completed
+TaskTest: cancellation
+TaskTest: async state machines
+TaskTest: PASS

@@ -40,7 +40,7 @@ namespace System
         {
         }
 
-        private AggregateException(string message, List<Exception> innerExceptions) : base(message, innerExceptions.Count == 0 ? null : innerExceptions[0])
+        private AggregateException(string message, List<Exception> innerExceptions) : base(message ?? DefaultMessage, innerExceptions.Count == 0 ? null : innerExceptions[0])
         {
             // Only private, validated lists reach this constructor. No caller can mutate this snapshot.
             _innerExceptions = new ReadOnlyCollection<Exception>(innerExceptions);

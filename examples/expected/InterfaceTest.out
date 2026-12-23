@@ -1,0 +1,14 @@
+=== Interface Test ===
+Testing Rectangle:
+Drawing rectangle 5x3
+Area: 15
+Testing Circle:
+Drawing circle with radius 4
+Area: 48
+Circle moved to (10, 20)
+Testing interface polymorphism:
+Drawing rectangle 5x3
+Drawing circle with radius 4
+Testing IMovable:
+Circle moved to (5, 5)
+=== Interface Test Complete ===

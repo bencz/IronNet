@@ -1,7 +1,5 @@
 namespace System.Threading
 {
-    public delegate void SendOrPostCallback(object state);
-
     public class SynchronizationContext
     {
         public static SynchronizationContext Current => Thread.CurrentThread.SynchronizationContext;

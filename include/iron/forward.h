@@ -2,7 +2,7 @@
  * IronNet CLR Interpreter
  * forward.h - Consolidated forward declarations
  *
- * All forward typedefs live here to avoid C99 redefinition errors.
+ * All forward typedefs live here to avoid typedef redefinition errors (not allowed before C11).
  * Include this header instead of writing forward declarations inline.
  */
 
@@ -19,11 +19,11 @@ typedef struct iron_assembly iron_assembly_t;
 typedef struct iron_module iron_module_t;
 typedef struct iron_runtime_type iron_runtime_type_t;
 typedef struct iron_runtime_method iron_runtime_method_t;
+typedef struct iron_token_cache iron_token_cache_t;
 typedef struct iron_runtime_field iron_runtime_field_t;
 typedef struct iron_runtime_property iron_runtime_property_t;
 typedef struct iron_runtime_event iron_runtime_event_t;
 typedef struct iron_runtime_param iron_runtime_param_t;
-typedef struct iron_generic_inst iron_generic_inst_t;
 
 /* Execution engine */
 typedef struct iron_exec_context iron_exec_context_t;

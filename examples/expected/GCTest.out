@@ -1,0 +1,7 @@
+=== GC Test ===
+Initial memory is non-negative: True
+Allocating objects...
+Memory after allocation is non-negative: True
+Forcing GC collection...
+Memory after GC is non-negative: True
+=== GC Test Complete ===

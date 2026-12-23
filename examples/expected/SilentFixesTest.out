@@ -1,0 +1,36 @@
+AggregateException -> InvalidOperationException
+AggregateException -> boom
+InvalidOperationException
+Faulted
+TaskCanceledException
+Canceled
+wait after dispose ok
+OverflowException
+OverflowException
+9,3,7,4,1,8,5,2 calls=8
+ccc,bb,dd,a
+0
+ProtectedMethod public=False private=False family=True assembly=False famOrAssem=False famAndAssem=False hideBySig=True
+InternalMethod public=False private=False family=False assembly=True famOrAssem=False famAndAssem=False hideBySig=True
+ProtectedInternalMethod public=False private=False family=False assembly=False famOrAssem=True famAndAssem=False hideBySig=True
+PrivateProtectedMethod public=False private=False family=False assembly=False famOrAssem=False famAndAssem=True hideBySig=True
+PublicMethod public=True private=False family=False assembly=False famOrAssem=False famAndAssem=False hideBySig=True
+InternalField public=False private=False family=False assembly=True initOnly=False literal=False static=False
+ProtectedField public=False private=False family=True assembly=False initOnly=False literal=False static=False
+ReadOnlyField public=True private=False family=False assembly=False initOnly=True literal=False static=False
+Constant public=True private=False family=False assembly=False initOnly=False literal=True static=True
+True True True -1 1.2 3.4.5 -1 5
+Version string portion was too short or too long. (Parameter 'input')
+input ('-2') must be a non-negative value. (Parameter 'input')
+Actual value was -2.
+Argument must be between 0 and 2. (Parameter 'fieldCount')
+False True
+Normal
+Normal
+Highest
+Value of flags is invalid. True
+generation ('-1') must be a non-negative value. (Parameter 'generation')
+Actual value was -1.
+Thread is dead; priority cannot be accessed.
+Thread is dead; priority cannot be accessed.
+Thread is dead; priority cannot be accessed.

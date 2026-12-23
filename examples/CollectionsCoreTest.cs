@@ -76,7 +76,20 @@ internal static class CollectionsCoreTest
         IEnumerator<KeyValuePair<int, int>> enumerator = values.GetEnumerator();
         Assert(enumerator.MoveNext(), "Dictionary enumerator first item");
         values[119] = 7;
-        AssertThrowsInvalidOperation(() => enumerator.MoveNext(), "Dictionary enumerator detects value replacement");
+        Assert(enumerator.MoveNext(), "Dictionary enumerator survives replacing the value of an existing key");
+
+        Dictionary<int, int> shrinking = new Dictionary<int, int>();
+        shrinking.Add(1, 10);
+        shrinking.Add(2, 20);
+        shrinking.Add(3, 30);
+        IEnumerator<KeyValuePair<int, int>> shrinkingEnumerator = shrinking.GetEnumerator();
+        Assert(shrinkingEnumerator.MoveNext() && shrinkingEnumerator.Current.Key == 1, "Dictionary enumerator first key");
+        shrinking.Remove(2);
+        Assert(shrinkingEnumerator.MoveNext() && shrinkingEnumerator.Current.Key == 3, "Dictionary enumerator survives Remove");
+        shrinking.Clear();
+        Assert(!shrinkingEnumerator.MoveNext(), "Dictionary enumerator ends after Clear");
+        shrinking.Add(4, 40);
+        AssertThrowsInvalidOperation(() => shrinkingEnumerator.MoveNext(), "Dictionary enumerator detects Add");
     }
 
     private static void TestHashSet()

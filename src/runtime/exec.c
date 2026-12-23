@@ -5,14 +5,18 @@
 
 #include "iron/exec.h"
 #include "iron/opcodes.h"
+#include "exec_internal.h"
+#include "token_cache.h"
 #include "iron/metadata.h"
 #include "iron/runtime.h"
 #include "iron/gc.h"
 #include "iron/types.h"
 #include "iron/debug.h"
 #include "iron/thread.h"
+#include "iron/corlib.h"
 #include <limits.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -28,16 +32,21 @@ static iron_result_t call_method(iron_thread_context_t *thread,
 static iron_u32 get_method_param_count_from_sig(const iron_u8 *sig_data, iron_u32 sig_size);
 static iron_runtime_field_t *resolve_runtime_field(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_u32 field_token);
 static iron_runtime_type_t *resolve_type_spec(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_token_t token);
-static void build_signature_string_with_metadata(const iron_metadata_t *meta,
-                                                 const iron_u8 *sig_data,
-                                                 iron_u32 sig_size,
-                                                 char *out_sig,
-                                                 iron_u32 out_size);
+static iron_bool build_signature_string_with_metadata(const iron_metadata_t *meta,
+                                                     const iron_u8 *sig_data,
+                                                     iron_u32 sig_size,
+                                                     char *out_sig,
+                                                     iron_u32 out_size);
+static iron_bool format_internal_call_key(char *key, iron_size key_size, const char *namespace_, const char *type_name, const char *method_name, const char *signature);
+
+/* Bytes for the parameter-list part of an internal-call key. */
+#define IRON_INTERNAL_CALL_SIGNATURE_SIZE 512
 static iron_result_t invoke_array_get(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result);
 static iron_result_t invoke_array_set(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result);
 static iron_result_t invoke_array_address(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result);
 static iron_result_t invoke_array_constructor(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result);
 static iron_result_t convert_managed_call_error(iron_thread_context_t *thread, iron_result_t result);
+static iron_interp_result_t throw_unresolved_token(iron_thread_context_t *thread, iron_token_t token);
 
 static iron_assembly_t *get_frame_assembly(const iron_stack_frame_t *frame)
 {
@@ -48,10 +57,69 @@ static iron_assembly_t *get_frame_assembly(const iron_stack_frame_t *frame)
     return frame->method->declaring_type->module->assembly;
 }
 
+/* Appends the name of type as .NET writes it to builder, or "<unknown type>", for diagnostics: constructed types have no
+ * stored name. */
+static void append_diagnostic_type_name(iron_string_builder_t *builder, const iron_runtime_type_t *type)
+{
+    if (type) {
+        iron_type_append_name(builder, type, IRON_TYPE_NAME_TO_STRING);
+    } else {
+        iron_sb_append_cstr(builder, "<unknown type>");
+    }
+}
+
+/* Logs (debug level) that a call of method, or of contract implemented by implementation, failed with result. The text is
+ * built on the heap: this runs on the call path, whose native frames bound the recursion depth. */
+static void log_call_failure(const char *what, const iron_runtime_method_t *method, const iron_runtime_method_t *implementation, iron_result_t result)
+{
+    iron_string_builder_t text;
+
+    if (!iron_debug_should_log(IRON_LOG_DEBUG, IRON_LOG_COMP_EXEC)) {
+        return;
+    }
+    iron_sb_init(&text, NULL, 128);
+    append_diagnostic_type_name(&text, method->declaring_type);
+    iron_sb_append_cstr(&text, "::");
+    iron_sb_append_cstr(&text, method->name ? method->name : "<unknown method>");
+    if (implementation) {
+        iron_sb_append_cstr(&text, " implemented by ");
+        append_diagnostic_type_name(&text, implementation->declaring_type);
+        iron_sb_append_cstr(&text, "::");
+        iron_sb_append_cstr(&text, implementation->name ? implementation->name : "<unknown method>");
+    }
+    IRON_DEBUG_EXEC("%s: %s: %s: %s", what, text.data ? text.data : "", iron_error_str(result.error),
+                    result.message ? result.message : "no diagnostic message");
+    iron_sb_destroy(&text);
+}
+
+/* Logs that an access to field (token) failed; value_type is the type of the value stored, when one is known. */
+static void log_field_failure(const char *what, iron_token_t token, iron_runtime_field_t *field, const iron_runtime_type_t *value_type)
+{
+    iron_string_builder_t text;
+
+    if (!iron_debug_should_log(IRON_LOG_ERROR, IRON_LOG_COMP_EXEC)) {
+        return;
+    }
+    iron_sb_init(&text, NULL, 128);
+    append_diagnostic_type_name(&text, field->declaring_type);
+    iron_sb_append_cstr(&text, "::");
+    iron_sb_append_cstr(&text, field->name ? field->name : "<unknown field>");
+    iron_sb_append_cstr(&text, ", field_type=");
+    append_diagnostic_type_name(&text, iron_field_get_type(field));
+    iron_sb_append_cstr(&text, ", value_type=");
+    if (value_type) {
+        append_diagnostic_type_name(&text, value_type);
+    } else {
+        iron_sb_append_cstr(&text, "<not an object>");
+    }
+    IRON_ERROR_EXEC("%s: token 0x%08X (%s, offset=%u, static storage=%u)", what, token, text.data ? text.data : "", field->offset,
+                    field->declaring_type ? field->declaring_type->static_data_size : 0);
+    iron_sb_destroy(&text);
+}
+
 static const char *get_array_interface_bridge_name(const iron_runtime_method_t *contract)
 {
     const iron_runtime_type_t *interface_definition;
-    const char *interface_name;
 
     if (!contract || !contract->name || !contract->declaring_type || contract->declaring_type->generic_arg_count != 1 ||
         !contract->declaring_type->generic_args || !contract->declaring_type->generic_args[0]) {
@@ -59,13 +127,15 @@ static const char *get_array_interface_bridge_name(const iron_runtime_method_t *
     }
 
     interface_definition = contract->declaring_type->generic_definition;
-    interface_name = interface_definition ? interface_definition->full_name : NULL;
-    if (!interface_name) {
+    if (!iron_type_is_array_generic_interface(interface_definition)) {
         return NULL;
     }
 
-    if (strcmp(interface_name, "System.Collections.Generic.ICollection`1") == 0 ||
-        strcmp(interface_name, "System.Collections.Generic.IReadOnlyCollection`1") == 0) {
+    if (iron_type_is_well_known(interface_definition, IRON_WELL_KNOWN_IENUMERABLE_T) && strcmp(contract->name, "GetEnumerator") == 0) {
+        return "InternalGetEnumerator";
+    }
+    if (iron_type_is_well_known(interface_definition, IRON_WELL_KNOWN_ICOLLECTION_T) ||
+        iron_type_is_well_known(interface_definition, IRON_WELL_KNOWN_IREADONLY_COLLECTION_T)) {
         if (strcmp(contract->name, "get_Count") == 0) {
             return "InternalGetCount";
         }
@@ -89,8 +159,8 @@ static const char *get_array_interface_bridge_name(const iron_runtime_method_t *
         }
     }
 
-    if (strcmp(interface_name, "System.Collections.Generic.IList`1") == 0 ||
-        strcmp(interface_name, "System.Collections.Generic.IReadOnlyList`1") == 0) {
+    if (iron_type_is_well_known(interface_definition, IRON_WELL_KNOWN_ILIST_T) ||
+        iron_type_is_well_known(interface_definition, IRON_WELL_KNOWN_IREADONLY_LIST_T)) {
         if (strcmp(contract->name, "get_Item") == 0) {
             return "InternalGetItem";
         }
@@ -109,6 +179,23 @@ static const char *get_array_interface_bridge_name(const iron_runtime_method_t *
     }
 
     return NULL;
+}
+
+/* Whether candidate and contract have the same parameter types (their signatures are loaded here). */
+static iron_bool method_parameters_match(iron_runtime_method_t *candidate, const iron_runtime_method_t *contract)
+{
+    iron_u32 index;
+
+    if (candidate->param_count != contract->param_count || !IRON_RESULT_OK(iron_method_load_signature(candidate)) ||
+        !IRON_RESULT_OK(iron_method_load_signature((iron_runtime_method_t *)contract))) {
+        return IRON_FALSE;
+    }
+    for (index = 0; index < contract->param_count; index++) {
+        if (candidate->params[index]->param_type != contract->params[index]->param_type) {
+            return IRON_FALSE;
+        }
+    }
+    return IRON_TRUE;
 }
 
 static iron_runtime_method_t *find_array_interface_implementation(iron_runtime_type_t *array_type, const iron_runtime_method_t *contract)
@@ -134,8 +221,6 @@ static iron_runtime_method_t *find_array_interface_implementation(iron_runtime_t
             iron_runtime_method_t *candidate;
             iron_runtime_method_t *bound_candidate;
             iron_domain_t *domain;
-            iron_u32 parameter_index;
-            iron_bool signature_matches;
 
             candidate = current->methods[method_index];
             if (!candidate || !candidate->name || strcmp(candidate->name, bridge_name) != 0 || !candidate->is_generic_definition ||
@@ -147,16 +232,7 @@ static iron_runtime_method_t *find_array_interface_implementation(iron_runtime_t
                 ? candidate->declaring_type->module->assembly->domain
                 : NULL;
             bound_candidate = iron_method_make_generic(domain, candidate, &generic_argument, 1);
-            if (!bound_candidate || !IRON_RESULT_OK(iron_method_load_signature(bound_candidate)) ||
-                !IRON_RESULT_OK(iron_method_load_signature((iron_runtime_method_t *)contract))) {
-                continue;
-            }
-
-            signature_matches = bound_candidate->return_type == contract->return_type;
-            for (parameter_index = 0; signature_matches && parameter_index < contract->param_count; parameter_index++) {
-                signature_matches = bound_candidate->params[parameter_index]->param_type == contract->params[parameter_index]->param_type;
-            }
-            if (signature_matches) {
+            if (bound_candidate && method_parameters_match(bound_candidate, contract) && bound_candidate->return_type == contract->return_type) {
                 return bound_candidate;
             }
         }
@@ -165,22 +241,149 @@ static iron_runtime_method_t *find_array_interface_implementation(iron_runtime_t
     return NULL;
 }
 
-static iron_runtime_method_t *find_virtual_implementation(iron_runtime_type_t *type, const iron_runtime_method_t *contract)
-{
-    iron_runtime_type_t *current;
-    iron_runtime_method_t *array_implementation;
-    iron_u32 method_index;
+static iron_runtime_method_t *find_virtual_implementation_uncached(iron_runtime_type_t *type, const iron_runtime_method_t *contract);
 
-    if (!type || !contract || !contract->name) {
+/* Whether type or one of its bases lists interface among the interfaces it implements (compilers list inherited
+ * interfaces too). */
+static iron_bool type_implements_interface(const iron_runtime_type_t *type, const iron_runtime_type_t *interface)
+{
+    const iron_runtime_type_t *current;
+    iron_u32 index;
+
+    if (!interface || interface->kind != IRON_KIND_INTERFACE) {
+        return IRON_TRUE;
+    }
+    for (current = type; current; current = current->base_type) {
+        for (index = 0; index < current->interface_count; index++) {
+            if (current->interfaces[index] == interface) {
+                return IRON_TRUE;
+            }
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* The method of a variant-compatible interface instance that type implements in place of contract's interface
+ * (II.9.11, II.12.2: IIn<object> serves a call through IIn<string>), or NULL. The method sits at the same position
+ * in both instances of the generic interface; a generic method is instantiated with contract's arguments. */
+static iron_runtime_method_t *variant_interface_method(iron_runtime_type_t *type, const iron_runtime_method_t *contract)
+{
+    iron_runtime_type_t *contract_interface = contract->declaring_type;
+    const iron_runtime_method_t *definition = contract->is_generic_instance && contract->generic_definition ? contract->generic_definition : contract;
+    iron_runtime_type_t *current;
+    iron_u32 position;
+
+    if (!contract_interface || contract_interface->kind != IRON_KIND_INTERFACE || !contract_interface->generic_definition) {
+        return NULL;
+    }
+    position = 0;
+    while (position < contract_interface->method_count && contract_interface->methods[position] != definition) {
+        position++;
+    }
+    if (position == contract_interface->method_count) {
         return NULL;
     }
 
-    array_implementation = find_array_interface_implementation(type, contract);
-    if (array_implementation) {
-        return array_implementation;
+    for (current = type; current; current = current->base_type) {
+        iron_u32 index;
+
+        for (index = 0; index < current->interface_count; index++) {
+            iron_runtime_type_t *candidate = current->interfaces[index];
+            iron_runtime_method_t *method;
+
+            if (!candidate || candidate == contract_interface || candidate->generic_definition != contract_interface->generic_definition ||
+                position >= candidate->method_count || !iron_type_is_assignable_to(candidate, contract_interface)) {
+                continue;
+            }
+            method = candidate->methods[position];
+            if (method && contract->is_generic_instance && contract->generic_args) {
+                iron_domain_t *domain = type->module && type->module->assembly ? type->module->assembly->domain : NULL;
+
+                method = iron_method_make_generic(domain, method, contract->generic_args, contract->generic_arg_count);
+            }
+            if (method) {
+                return method;
+            }
+        }
     }
+    return NULL;
+}
+
+/* find_virtual_implementation_uncached, cached per type (token_cache.h): the search compares names and signatures,
+ * and a call through a variant interface no implementation matches exactly goes to a compatible instance. */
+static iron_runtime_method_t *find_virtual_implementation(iron_runtime_type_t *type, const iron_runtime_method_t *contract)
+{
+    const iron_token_cache_entry_t *entry;
+    iron_runtime_method_t *implementation;
+
+    if (!type || !contract) {
+        return NULL;
+    }
+    entry = iron_token_cache_find(type->dispatch_cache, (uintptr_t)contract, IRON_TOKEN_CACHE_DISPATCH);
+    if (entry) {
+        return (iron_runtime_method_t *)entry->value;
+    }
+    implementation = NULL;
+    if (!type_implements_interface(type, contract->declaring_type)) {
+        const iron_runtime_method_t *variant = variant_interface_method(type, contract);
+
+        implementation = variant ? find_virtual_implementation_uncached(type, variant) : NULL;
+    }
+    if (!implementation) {
+        implementation = find_virtual_implementation_uncached(type, contract);
+    }
+    iron_token_cache_store(&type->dispatch_cache, (uintptr_t)contract, IRON_TOKEN_CACHE_DISPATCH, implementation, NULL);
+    return implementation;
+}
+
+/* Whether type itself declares a newslot virtual method with contract's name and parameter types. */
+static iron_bool type_declares_new_slot(const iron_runtime_type_t *type, const iron_runtime_method_t *contract)
+{
+    iron_u32 index;
+
+    for (index = 0; index < type->method_count; index++) {
+        iron_runtime_method_t *candidate = type->methods[index];
+
+        if (!candidate || candidate == contract || !candidate->name || strcmp(candidate->name, contract->name) != 0 ||
+            (candidate->attrs & (IRON_METHOD_VIRTUAL | IRON_METHOD_NEW_SLOT)) != (IRON_METHOD_VIRTUAL | IRON_METHOD_NEW_SLOT) ||
+            candidate->generic_param_count != contract->generic_param_count) {
+            continue;
+        }
+        if (method_parameters_match(candidate, contract)) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* The nearest class from type towards the root that lists interface among the interfaces it declares itself: II.12.2,
+ * that class (re)implements the interface and its method mapping is the one used; NULL when no class lists it. */
+static iron_runtime_type_t *interface_implementing_class(iron_runtime_type_t *type, const iron_runtime_type_t *interface)
+{
+    iron_runtime_type_t *current;
+    iron_u32 index;
 
     for (current = type; current; current = current->base_type) {
+        for (index = 0; index < current->interface_count; index++) {
+            if (current->interfaces[index] == interface) {
+                return current;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The method that implements or overrides contract, searched from start towards the root: a MethodImpl of a class, or
+ * a virtual method with contract's name and parameter types (any method when the object is outside the contract's
+ * hierarchy, in_hierarchy false). An abstract method counts only for allow_abstract: it is the slot an interface
+ * maps to in an abstract class, which a subclass fills. */
+static iron_runtime_method_t *search_implementation(iron_runtime_type_t *start, const iron_runtime_method_t *contract, iron_bool in_hierarchy,
+                                                    iron_bool allow_abstract)
+{
+    iron_runtime_type_t *current;
+    iron_u32 method_index;
+
+    for (current = start; current; current = current->base_type) {
         iron_runtime_method_t *explicit_implementation;
 
         explicit_implementation = iron_type_find_method_implementation(current, contract);
@@ -193,23 +396,7 @@ static iron_runtime_method_t *find_virtual_implementation(iron_runtime_type_t *t
             iron_runtime_method_t *bound_candidate;
 
             candidate = current->methods[method_index];
-            if (!candidate || !candidate->name) {
-                continue;
-            }
-
-            iron_bool exact_name;
-            iron_bool explicit_name;
-            iron_size candidate_name_length;
-            iron_size contract_name_length;
-
-            exact_name = strcmp(candidate->name, contract->name) == 0;
-            candidate_name_length = strlen(candidate->name);
-            contract_name_length = strlen(contract->name);
-            explicit_name = candidate_name_length > contract_name_length &&
-                            candidate->name[candidate_name_length - contract_name_length - 1U] == '.' &&
-                            strcmp(candidate->name + candidate_name_length - contract_name_length, contract->name) == 0;
-
-            if ((!exact_name && !explicit_name) || candidate->param_count != contract->param_count) {
+            if (!candidate || !candidate->name || strcmp(candidate->name, contract->name) != 0 || candidate->param_count != contract->param_count) {
                 continue;
             }
 
@@ -226,33 +413,16 @@ static iron_runtime_method_t *find_virtual_implementation(iron_runtime_type_t *t
                 }
             }
 
-            if (IRON_RESULT_OK(iron_method_load_signature(bound_candidate)) && IRON_RESULT_OK(iron_method_load_signature((iron_runtime_method_t *)contract))) {
-                iron_u32 parameter_index;
-                iron_bool signature_matches;
-
-                signature_matches = IRON_TRUE;
-                for (parameter_index = 0; parameter_index < contract->param_count; parameter_index++) {
-                    if (bound_candidate->params[parameter_index]->param_type != contract->params[parameter_index]->param_type) {
-                        signature_matches = IRON_FALSE;
-                        break;
-                    }
-                }
-                if (!signature_matches) {
-                    continue;
-                }
-
-                /* Explicit implementations of generic and non-generic interfaces commonly have the same short name and parameter list.
-                 * Their return type is therefore required to identify the correct MethodImpl body. */
-                if (explicit_name && bound_candidate->return_type != contract->return_type) {
-                    continue;
-                }
-            }
-
-            if ((candidate->attrs & IRON_METHOD_STATIC) != 0) {
+            if (!method_parameters_match(bound_candidate, contract)) {
                 continue;
             }
 
-            if ((candidate->attrs & IRON_METHOD_ABSTRACT) != 0) {
+            /* II.10.3.2, II.12.2: only a virtual method overrides or implements one; a non-virtual method of the same
+             * name and parameters hides it in C# but is never its implementation. A class method called on an object
+             * outside that class's hierarchy (a System.Type descriptor reached through MemberInfo, while Type does not
+             * derive from MemberInfo in the corlib) still binds by name and signature. */
+            if ((candidate->attrs & IRON_METHOD_STATIC) != 0 || (!allow_abstract && (candidate->attrs & IRON_METHOD_ABSTRACT) != 0) ||
+                (in_hierarchy && (candidate->attrs & IRON_METHOD_VIRTUAL) == 0)) {
                 continue;
             }
 
@@ -261,6 +431,63 @@ static iron_runtime_method_t *find_virtual_implementation(iron_runtime_type_t *t
     }
 
     return NULL;
+}
+
+static iron_runtime_method_t *find_virtual_implementation_uncached(iron_runtime_type_t *type, const iron_runtime_method_t *contract)
+{
+    iron_runtime_type_t *current;
+    iron_runtime_type_t *start;
+    iron_bool in_hierarchy;
+    iron_runtime_method_t *array_implementation;
+
+    if (!type || !contract || !contract->name) {
+        return NULL;
+    }
+
+    array_implementation = find_array_interface_implementation(type, contract);
+    if (array_implementation) {
+        return array_implementation;
+    }
+
+    if (contract->declaring_type && contract->declaring_type->kind == IRON_KIND_INTERFACE) {
+        iron_runtime_type_t *implementing;
+        iron_runtime_method_t *slot_method;
+        iron_runtime_method_t *overriding;
+
+        /* II.12.2: the class that lists the interface maps it to a method of itself or of its bases; newslot methods of
+         * classes below it open other slots and do not take the interface's. A class below it that overrides the mapped
+         * method's slot is reached by dispatching that method as a class virtual. */
+        implementing = interface_implementing_class(type, contract->declaring_type);
+        if (implementing) {
+            slot_method = search_implementation(implementing, contract, IRON_TRUE, IRON_TRUE);
+            if (!slot_method || (slot_method->attrs & IRON_METHOD_FINAL) != 0 || !slot_method->declaring_type ||
+                slot_method->declaring_type->kind == IRON_KIND_INTERFACE ||
+                (implementing == type && (slot_method->attrs & IRON_METHOD_ABSTRACT) == 0)) {
+                return slot_method;
+            }
+            overriding = find_virtual_implementation_uncached(type, slot_method);
+            return overriding ? overriding : (slot_method->attrs & IRON_METHOD_ABSTRACT) != 0 ? NULL : slot_method;
+        }
+        return search_implementation(type, contract, IRON_TRUE, IRON_FALSE);
+    }
+
+    /* II.10.3.1: a newslot virtual method (C# "new virtual") opens a new slot; it and every override below it belong to
+     * that slot, not to a class method declared above it, so the search for such a method starts above the highest
+     * newslot method of the same signature. */
+    start = type;
+    in_hierarchy = !contract->declaring_type;
+    for (current = type; current && !in_hierarchy; current = current->base_type) {
+        in_hierarchy = current == contract->declaring_type;
+    }
+    if (in_hierarchy && contract->declaring_type) {
+        for (current = type; current && current != contract->declaring_type; current = current->base_type) {
+            if (type_declares_new_slot(current, contract)) {
+                start = current->base_type;
+            }
+        }
+    }
+
+    return search_implementation(start, contract, in_hierarchy, IRON_FALSE);
 }
 
 iron_runtime_method_t *iron_exec_resolve_virtual(iron_runtime_type_t *obj_type, iron_runtime_method_t *method)
@@ -287,12 +514,36 @@ static iron_bool type_is_delegate(const iron_runtime_type_t *type)
     const iron_runtime_type_t *current;
 
     for (current = type; current; current = current->base_type) {
-        if (current->full_name && (strcmp(current->full_name, "System.Delegate") == 0 || strcmp(current->full_name, "System.MulticastDelegate") == 0)) {
+        if (iron_type_is_well_known(current, IRON_WELL_KNOWN_DELEGATE) || iron_type_is_well_known(current, IRON_WELL_KNOWN_MULTICAST_DELEGATE)) {
             return IRON_TRUE;
         }
     }
 
     return IRON_FALSE;
+}
+
+/* The IRON_CALL_FLAG_* of method, worked out on its first call: the checks compare method names, the call path tests
+ * bits. */
+static iron_u8 method_call_flags(iron_runtime_method_t *method)
+{
+    iron_u8 flags;
+
+    if (method->call_flags & IRON_CALL_FLAG_CLASSIFIED) {
+        return method->call_flags;
+    }
+    flags = IRON_CALL_FLAG_CLASSIFIED;
+    if (method->name && type_is_delegate(method->declaring_type)) {
+        if (strcmp(method->name, ".ctor") == 0) {
+            flags |= IRON_CALL_FLAG_DELEGATE_CTOR;
+        } else if (strcmp(method->name, "Invoke") == 0) {
+            flags |= IRON_CALL_FLAG_DELEGATE_INVOKE;
+        }
+    }
+    if (method->name && strcmp(method->name, ".ctor") == 0 && iron_type_is_well_known(method->declaring_type, IRON_WELL_KNOWN_STRING)) {
+        flags |= IRON_CALL_FLAG_STRING_CTOR;
+    }
+    method->call_flags = flags;
+    return flags;
 }
 
 static iron_runtime_method_t *find_bound_method(iron_runtime_type_t *type, const iron_runtime_method_t *definition)
@@ -344,20 +595,27 @@ static iron_result_t initialize_delegate(iron_runtime_type_t *delegate_type, iro
     delegate_header = IRON_GC_HEADER(delegate_object);
     if ((iron_size)target_field->offset > delegate_header->size || sizeof(target) > delegate_header->size - target_field->offset ||
         (iron_size)method_field->offset > delegate_header->size || sizeof(method_pointer) > delegate_header->size - method_field->offset) {
-        IRON_ERROR_EXEC("Delegate layout exceeds allocated storage: runtime=%s constructor=%s size=%zu target=%s+%u method=%s+%u",
-                        delegate_header->type && delegate_header->type->full_name ? delegate_header->type->full_name : "<unknown type>",
-                        delegate_type->full_name ? delegate_type->full_name : "<unknown type>",
-                        delegate_header->size,
-                        target_field->declaring_type && target_field->declaring_type->full_name ? target_field->declaring_type->full_name : "<unknown type>",
-                        target_field->offset,
-                        method_field->declaring_type && method_field->declaring_type->full_name ? method_field->declaring_type->full_name : "<unknown type>",
-                        method_field->offset);
+        /* Names are built on the heap: this runs on the call path, whose native frames bound the recursion depth. */
+        iron_string_builder_t names;
+
+        iron_sb_init(&names, NULL, 128);
+        append_diagnostic_type_name(&names, delegate_header->type);
+        iron_sb_append_cstr(&names, " constructor=");
+        append_diagnostic_type_name(&names, delegate_type);
+        iron_sb_append_cstr(&names, " target field of ");
+        append_diagnostic_type_name(&names, target_field->declaring_type);
+        iron_sb_append_cstr(&names, " method field of ");
+        append_diagnostic_type_name(&names, method_field->declaring_type);
+        IRON_ERROR_EXEC("Delegate layout exceeds allocated storage: runtime=%s size=%zu target+%u method+%u",
+                        names.data ? names.data : "", delegate_header->size, target_field->offset, method_field->offset);
         {
             iron_runtime_type_t *current_type;
 
             for (current_type = delegate_header->type; current_type; current_type = current_type->base_type) {
+                iron_sb_clear(&names);
+                append_diagnostic_type_name(&names, current_type);
                 IRON_ERROR_EXEC("Delegate hierarchy layout: %s size=%u alignment=%u computed=%u",
-                                current_type->full_name ? current_type->full_name : "<unknown type>",
+                                names.data ? names.data : "",
                                 current_type->instance_size,
                                 current_type->alignment,
                                 current_type->layout_computed);
@@ -377,6 +635,7 @@ static iron_result_t initialize_delegate(iron_runtime_type_t *delegate_type, iro
                 }
             }
         }
+        iron_sb_destroy(&names);
         return IRON_ERROR(IRON_ERR_INVALID_TYPE, "Delegate runtime layout exceeds its allocated object storage");
     }
 
@@ -398,6 +657,7 @@ static iron_result_t invoke_delegate(iron_exec_context_t *ctx, iron_runtime_type
     void *target;
     void *method_pointer;
     iron_bool prepend_target;
+    iron_bool acquired;
     iron_result_t execution_result;
 
     if (!ctx || !delegate_type || !args || arg_count == 0 || !result) {
@@ -409,6 +669,9 @@ static iron_result_t invoke_delegate(iron_exec_context_t *ctx, iron_runtime_type
         return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Cannot invoke a null delegate");
     }
 
+    /* A new thread reaches this point without the execution lock; the delegate's layout can be recomputed by another
+     * thread, so it is read under the lock. The lock is released before the target runs. */
+    acquired = iron_exec_enter_execution(ctx);
     invocation_list_field = iron_type_find_instance_field(delegate_type, "_invocationList");
     if (invocation_list_field) {
         void *invocation_list;
@@ -421,6 +684,7 @@ static iron_result_t invoke_delegate(iron_exec_context_t *ctx, iron_runtime_type
 
             delegates = (void **)iron_array_get_data(invocation_list);
             delegate_count = iron_array_get_length(invocation_list);
+            iron_exec_leave_execution(ctx, acquired);
             for (delegate_index = 0; delegate_index < delegate_count; delegate_index++) {
                 iron_stack_value_t *multicast_args;
                 iron_u32 argument_index;
@@ -450,18 +714,20 @@ static iron_result_t invoke_delegate(iron_exec_context_t *ctx, iron_runtime_type
     target_field = iron_type_find_instance_field(delegate_type, "_target");
     method_field = iron_type_find_instance_field(delegate_type, "_methodPtr");
     if (!target_field || !method_field) {
+        iron_exec_leave_execution(ctx, acquired);
         return IRON_ERROR(IRON_ERR_INVALID_TYPE, "Delegate layout does not contain the runtime target fields");
     }
 
     memcpy(&target, (iron_u8 *)delegate_object + target_field->offset, sizeof(target));
     memcpy(&method_pointer, (iron_u8 *)delegate_object + method_field->offset, sizeof(method_pointer));
     target_method = (iron_runtime_method_t *)method_pointer;
+    iron_exec_leave_execution(ctx, acquired);
     if (!target_method) {
         return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Delegate has no target method");
     }
 
     invoke_arg_count = arg_count - 1;
-    prepend_target = target != NULL && (((target_method->attrs & 0x0010) == 0) || target_method->param_count == invoke_arg_count + 1);
+    prepend_target = target != NULL && (((target_method->attrs & IRON_METHOD_STATIC) == 0) || target_method->param_count == invoke_arg_count + 1);
     target_arg_count = invoke_arg_count + (prepend_target ? 1 : 0);
     target_args = NULL;
     if (target_arg_count != 0) {
@@ -894,10 +1160,10 @@ static iron_runtime_method_t *cache_internal_method(iron_exec_context_t *ctx,
     entry->method.token = token;
     entry->method.declaring_type = declaring_type;
     entry->method.is_internal_call = IRON_TRUE;
-    entry->method.internal_call = (iron_method_invoke_fn)(void *)internal_call;
+    entry->method.internal_call = internal_call;
     entry->method.param_count = param_count;
     if (is_static) {
-        entry->method.attrs = 0x0010;
+        entry->method.attrs = IRON_METHOD_STATIC;
     }
 
     entry->next = (iron_internal_method_cache_entry_t *)ctx->resolved_internal_methods;
@@ -952,10 +1218,9 @@ static iron_runtime_method_t *cache_array_method(iron_exec_context_t *ctx,
 void iron_stack_init(iron_eval_stack_t *stack, iron_allocator_t *alloc,
                      iron_u32 capacity)
 {
-    stack->data = (iron_stack_value_t *)iron_alloc(alloc,
-        capacity * sizeof(iron_stack_value_t));
+    stack->data = (iron_stack_value_t *)iron_alloc(alloc, (iron_size)capacity * sizeof(iron_stack_value_t));
     stack->size = 0;
-    stack->capacity = capacity;
+    stack->capacity = stack->data ? capacity : 0;
 }
 
 void iron_stack_destroy(iron_eval_stack_t *stack, iron_allocator_t *alloc)
@@ -968,34 +1233,93 @@ void iron_stack_destroy(iron_eval_stack_t *stack, iron_allocator_t *alloc)
     stack->capacity = 0;
 }
 
+void iron_fail_fast(const char *message)
+{
+    fflush(stdout);
+    fprintf(stderr, "%s\n", message);
+    fflush(stderr);
+    abort();
+}
+
+void iron_exec_fail_unhandled(iron_thread_context_t *thread, iron_exception_t *exception)
+{
+    iron_exec_context_t *ctx;
+    iron_runtime_type_t *object_type;
+    iron_runtime_type_t *exception_type;
+    iron_runtime_method_t *to_string;
+    iron_stack_value_t argument;
+    iron_stack_value_t text_value;
+    char *text;
+    iron_string_builder_t type_name;
+    char type_name_buffer[IRON_TYPE_NAME_BUFFER_SIZE];
+
+    ctx = thread ? thread->exec_ctx : NULL;
+    /* Held until the process ends: collections on other threads read this thread's roots under the lock. */
+    (void)iron_exec_enter_execution(ctx);
+    exception_type = exception ? iron_gc_get_type(exception) : NULL;
+    text = NULL;
+    object_type = ctx ? iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_OBJECT) : NULL;
+    to_string = object_type ? iron_type_find_method(object_type, "ToString") : NULL;
+    if (to_string && exception_type) {
+        to_string = iron_exec_resolve_virtual(exception_type, to_string);
+    }
+
+    if (to_string && exception_type) {
+        /* ToString runs managed code that allocates: the exception stays rooted on the evaluation stack meanwhile. */
+        iron_stack_push_obj(&thread->eval_stack, exception);
+        thread->exception_state.current_exception = NULL;
+        memset(&argument, 0, sizeof(argument));
+        argument.type = IRON_VAL_OBJ;
+        argument.value.obj = exception;
+        memset(&text_value, 0, sizeof(text_value));
+        if (IRON_RESULT_OK(iron_exec_method(ctx, to_string, &argument, 1, &text_value)) && text_value.type == IRON_VAL_OBJ &&
+            text_value.value.obj) {
+            text = iron_string_to_utf8(ctx, text_value.value.obj);
+        }
+    }
+
+    iron_sb_init_buffer(&type_name, NULL, type_name_buffer, sizeof(type_name_buffer));
+    if (!text && exception_type) {
+        append_diagnostic_type_name(&type_name, exception_type);
+    }
+    fflush(stdout);
+    fprintf(stderr, "Unhandled exception. %s\n", text ? text : type_name.length != 0 && type_name.data ? type_name.data : "System.Exception");
+    fflush(stderr);
+    abort();
+}
+
+/* Every frame of a thread shares one evaluation stack: running out of it is a stack overflow, and popping an empty
+ * stack can only come from invalid IL that the interpreter does not verify yet. */
 void iron_stack_push(iron_eval_stack_t *stack, iron_stack_value_t value)
 {
-    IRON_ASSERT(stack->size < stack->capacity);
+    if (stack->size >= stack->capacity) {
+        iron_fail_fast("Stack overflow.");
+    }
     stack->data[stack->size++] = value;
 }
 
 iron_stack_value_t iron_stack_pop(iron_eval_stack_t *stack)
 {
-    IRON_ASSERT(stack->size > 0);
+    if (stack->size == 0) {
+        iron_fail_fast("Fatal error. Invalid program: the evaluation stack underflowed.");
+    }
     return stack->data[--stack->size];
 }
 
 iron_stack_value_t *iron_stack_peek(iron_eval_stack_t *stack, iron_u32 depth)
 {
-    IRON_ASSERT(stack->size > depth);
+    if (depth >= stack->size) {
+        iron_fail_fast("Fatal error. Invalid program: the evaluation stack underflowed.");
+    }
     return &stack->data[stack->size - 1 - depth];
 }
 
 void iron_stack_dup(iron_eval_stack_t *stack)
 {
-    IRON_ASSERT(stack->size > 0 && stack->size < stack->capacity);
-    stack->data[stack->size] = stack->data[stack->size - 1];
-    stack->size++;
-}
-
-void iron_stack_clear(iron_eval_stack_t *stack)
-{
-    stack->size = 0;
+    if (stack->size == 0) {
+        iron_fail_fast("Fatal error. Invalid program: the evaluation stack underflowed.");
+    }
+    iron_stack_push(stack, stack->data[stack->size - 1]);
 }
 
 void iron_stack_push_i32(iron_eval_stack_t *stack, iron_i32 value)
@@ -1136,12 +1460,12 @@ static iron_result_t initialize_execution_synchronization(iron_exec_context_t *c
 {
     iron_tls_key_t *thread_tls;
     iron_mutex_t *thread_lock;
-    iron_rmutex_t *execution_lock;
+    iron_mutex_t *execution_lock;
     iron_result_t result;
 
     thread_tls = (iron_tls_key_t *)iron_alloc(ctx->allocator, sizeof(*thread_tls));
     thread_lock = (iron_mutex_t *)iron_alloc(ctx->allocator, sizeof(*thread_lock));
-    execution_lock = (iron_rmutex_t *)iron_alloc(ctx->allocator, sizeof(*execution_lock));
+    execution_lock = (iron_mutex_t *)iron_alloc(ctx->allocator, sizeof(*execution_lock));
     if (!thread_tls || !thread_lock || !execution_lock) {
         if (thread_tls) {
             iron_free(ctx->allocator, thread_tls, sizeof(*thread_tls));
@@ -1170,7 +1494,7 @@ static iron_result_t initialize_execution_synchronization(iron_exec_context_t *c
         goto synchronization_failed;
     }
 
-    result = iron_rmutex_init(execution_lock);
+    result = iron_mutex_init(execution_lock);
     if (!IRON_RESULT_OK(result)) {
         iron_mutex_destroy(thread_lock);
         iron_tls_destroy(thread_tls);
@@ -1192,8 +1516,8 @@ synchronization_failed:
 static void destroy_execution_synchronization(iron_exec_context_t *ctx)
 {
     if (ctx->execution_lock) {
-        iron_rmutex_destroy((iron_rmutex_t *)ctx->execution_lock);
-        iron_free(ctx->allocator, ctx->execution_lock, sizeof(iron_rmutex_t));
+        iron_mutex_destroy((iron_mutex_t *)ctx->execution_lock);
+        iron_free(ctx->allocator, ctx->execution_lock, sizeof(iron_mutex_t));
         ctx->execution_lock = NULL;
     }
     if (ctx->thread_lock) {
@@ -1208,7 +1532,58 @@ static void destroy_execution_synchronization(iron_exec_context_t *ctx)
     }
 }
 
-iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *domain)
+/* The intern table hashes and compares strings by their characters. */
+static iron_u32 interned_string_hash(const void *key, iron_size key_size)
+{
+    void *string;
+
+    (void)key_size;
+    memcpy(&string, key, sizeof(string));
+    return iron_hash_bytes(iron_string_get_chars(string), (iron_size)iron_string_get_length(string) * sizeof(iron_u16));
+}
+
+static iron_bool interned_string_equal(const void *left_key, const void *right_key, iron_size key_size)
+{
+    void *left;
+    void *right;
+    iron_u32 length;
+
+    (void)key_size;
+    memcpy(&left, left_key, sizeof(left));
+    memcpy(&right, right_key, sizeof(right));
+    length = iron_string_get_length(left);
+    return length == iron_string_get_length(right) &&
+           memcmp(iron_string_get_chars(left), iron_string_get_chars(right), (iron_size)length * sizeof(iron_u16)) == 0;
+}
+
+void *iron_exec_find_interned_string(iron_exec_context_t *ctx, void *string)
+{
+    iron_gc_handle_t *handle;
+
+    if (!ctx || !string || !iron_hashmap_get(&ctx->interned_strings, &string, &handle)) {
+        return NULL;
+    }
+    return handle->target;
+}
+
+void *iron_exec_intern_string(iron_exec_context_t *ctx, void *string)
+{
+    iron_gc_handle_t *handle;
+    void *interned;
+
+    interned = iron_exec_find_interned_string(ctx, string);
+    if (interned || !ctx || !string) {
+        return interned ? interned : string;
+    }
+    /* Neither the handle nor the table entry allocates managed memory, so string needs no other root here. */
+    handle = iron_gc_handle_alloc(&ctx->gc, string, IRON_GC_HANDLE_NORMAL);
+    if (handle && !iron_hashmap_set(&ctx->interned_strings, &string, &handle)) {
+        iron_gc_handle_free(&ctx->gc, handle);
+    }
+    return string;
+}
+
+iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *domain, const iron_exec_config_t *config)
 {
     iron_exec_context_t *ctx;
     iron_thread_context_t *main_thread;
@@ -1225,6 +1600,11 @@ iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *dom
     }
 
     memset(ctx, 0, sizeof(iron_exec_context_t));
+    /* One execution context per domain: the per-method caches and the statics of the domain's types belong to it. */
+    if (!iron_domain_bind_context(domain, ctx)) {
+        iron_free(alloc, ctx, sizeof(iron_exec_context_t));
+        return IRON_ERROR(IRON_ERR_INVALID_STATE, "The domain already has an execution context");
+    }
     ctx->allocator = alloc;
     ctx->domain = domain;
     ctx->next_thread_id = 2;
@@ -1233,6 +1613,7 @@ iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *dom
     iron_hashmap_init(&ctx->internal_calls, alloc,
                       sizeof(const char*), sizeof(iron_internal_call_fn),
                       iron_hash_string, iron_string_eq);
+    iron_hashmap_init(&ctx->interned_strings, alloc, sizeof(void *), sizeof(iron_gc_handle_t *), interned_string_hash, interned_string_equal);
 
     {
         iron_result_t synchronization_result;
@@ -1240,6 +1621,8 @@ iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *dom
         synchronization_result = initialize_execution_synchronization(ctx);
         if (!IRON_RESULT_OK(synchronization_result)) {
             iron_hashmap_destroy(&ctx->internal_calls);
+            iron_hashmap_destroy(&ctx->interned_strings);
+            iron_domain_unbind_context(domain, ctx);
             iron_free(alloc, ctx, sizeof(iron_exec_context_t));
             return synchronization_result;
         }
@@ -1250,6 +1633,8 @@ iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *dom
     if (!main_thread) {
         destroy_execution_synchronization(ctx);
         iron_hashmap_destroy(&ctx->internal_calls);
+        iron_hashmap_destroy(&ctx->interned_strings);
+        iron_domain_unbind_context(domain, ctx);
         iron_free(alloc, ctx, sizeof(iron_exec_context_t));
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate main thread");
     }
@@ -1260,11 +1645,10 @@ iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *dom
     main_thread->thread_id = 1;
     main_thread->name = "Main";
     main_thread->state = IRON_THREAD_RUNNING;
-    main_thread->max_stack_depth = 1024;
     iron_arena_init(&main_thread->frame_arena, alloc, 4096);
 
     /* Initialize evaluation stack */
-    iron_stack_init(&main_thread->eval_stack, alloc, 256);
+    iron_stack_init(&main_thread->eval_stack, alloc, IRON_EVAL_STACK_CAPACITY);
 
     ctx->main_thread = main_thread;
     ctx->current_thread = main_thread;
@@ -1272,13 +1656,16 @@ iron_result_t iron_exec_create(iron_exec_context_t **out_ctx, iron_domain_t *dom
 
     /* Initialize GC */
     {
-        iron_result_t gc_res = iron_gc_init(&ctx->gc, ctx, NULL);
+        iron_result_t gc_res = main_thread->eval_stack.data ? iron_gc_init(&ctx->gc, ctx, config ? &config->gc : NULL)
+                                                            : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the evaluation stack");
         if (!IRON_RESULT_OK(gc_res)) {
             iron_stack_destroy(&main_thread->eval_stack, alloc);
             main_thread->frame_arena.base.vt->destroy(&main_thread->frame_arena.base);
             iron_free(alloc, main_thread, sizeof(iron_thread_context_t));
             destroy_execution_synchronization(ctx);
             iron_hashmap_destroy(&ctx->internal_calls);
+            iron_hashmap_destroy(&ctx->interned_strings);
+            iron_domain_unbind_context(domain, ctx);
             iron_free(alloc, ctx, sizeof(iron_exec_context_t));
             return gc_res;
         }
@@ -1323,36 +1710,69 @@ iron_thread_context_t *iron_exec_find_managed_thread(iron_exec_context_t *ctx, v
     return found;
 }
 
-iron_bool iron_exec_enter_execution(iron_exec_context_t *ctx)
+/* Every acquisition of the execution lock goes through here, so a thread handing the lock over can see that another
+ * one is waiting (execution_waiters) and when it has taken the lock (execution_turns). */
+static void execution_lock_acquire(iron_exec_context_t *ctx)
 {
-    iron_thread_context_t *thread;
+    iron_atomic_inc_i32(&ctx->execution_waiters);
+    iron_mutex_lock((iron_mutex_t *)ctx->execution_lock);
+    iron_atomic_dec_i32(&ctx->execution_waiters);
+    iron_atomic_inc_i32(&ctx->execution_turns);
+}
 
-    if (!ctx || !ctx->execution_lock) {
+iron_bool iron_exec_enter_execution_as(iron_thread_context_t *thread)
+{
+    if (!thread || thread->owns_execution_lock || !thread->exec_ctx || !thread->exec_ctx->execution_lock) {
         return IRON_FALSE;
     }
 
-    thread = iron_exec_get_current_thread(ctx);
-    if (!thread || thread->owns_execution_lock) {
-        return IRON_FALSE;
-    }
-
-    iron_rmutex_lock((iron_rmutex_t *)ctx->execution_lock);
+    execution_lock_acquire(thread->exec_ctx);
     thread->owns_execution_lock = IRON_TRUE;
     return IRON_TRUE;
 }
 
-void iron_exec_leave_execution(iron_exec_context_t *ctx, iron_bool acquired)
+void iron_exec_yield_execution(iron_thread_context_t *thread)
 {
-    iron_thread_context_t *thread;
+    iron_exec_context_t *ctx;
+    iron_i32 turn;
 
-    if (!ctx || !ctx->execution_lock || !acquired) {
+    if (!thread || !thread->owns_execution_lock) {
+        return;
+    }
+    ctx = thread->exec_ctx;
+    if (iron_atomic_load_i32(&ctx->execution_waiters) == 0) {
         return;
     }
 
-    thread = iron_exec_get_current_thread(ctx);
-    if (thread && thread->owns_execution_lock) {
+    /* A mutex does not hand itself over: the releasing thread usually takes it back before the woken waiter runs. Stay
+     * out until another thread has had its turn, or nobody waits any more. */
+    turn = iron_atomic_load_i32(&ctx->execution_turns);
+    thread->owns_execution_lock = IRON_FALSE;
+    iron_mutex_unlock((iron_mutex_t *)ctx->execution_lock);
+    while (iron_atomic_load_i32(&ctx->execution_waiters) != 0 && iron_atomic_load_i32(&ctx->execution_turns) == turn) {
+        iron_thread_yield();
+    }
+    execution_lock_acquire(ctx);
+    thread->owns_execution_lock = IRON_TRUE;
+}
+
+void iron_exec_leave_execution_as(iron_thread_context_t *thread, iron_bool acquired)
+{
+    if (acquired && thread && thread->owns_execution_lock) {
         thread->owns_execution_lock = IRON_FALSE;
-        iron_rmutex_unlock((iron_rmutex_t *)ctx->execution_lock);
+        iron_mutex_unlock((iron_mutex_t *)thread->exec_ctx->execution_lock);
+    }
+}
+
+iron_bool iron_exec_enter_execution(iron_exec_context_t *ctx)
+{
+    return ctx && ctx->execution_lock ? iron_exec_enter_execution_as(iron_exec_get_current_thread(ctx)) : IRON_FALSE;
+}
+
+void iron_exec_leave_execution(iron_exec_context_t *ctx, iron_bool acquired)
+{
+    if (acquired && ctx && ctx->execution_lock) {
+        iron_exec_leave_execution_as(iron_exec_get_current_thread(ctx), acquired);
     }
 }
 
@@ -1370,7 +1790,7 @@ iron_bool iron_exec_suspend_execution(iron_exec_context_t *ctx)
     }
 
     thread->owns_execution_lock = IRON_FALSE;
-    iron_rmutex_unlock((iron_rmutex_t *)ctx->execution_lock);
+    iron_mutex_unlock((iron_mutex_t *)ctx->execution_lock);
     return IRON_TRUE;
 }
 
@@ -1384,7 +1804,7 @@ void iron_exec_resume_execution(iron_exec_context_t *ctx, iron_bool suspended)
 
     thread = iron_exec_get_current_thread(ctx);
     if (thread && !thread->owns_execution_lock) {
-        iron_rmutex_lock((iron_rmutex_t *)ctx->execution_lock);
+        execution_lock_acquire(ctx);
         thread->owns_execution_lock = IRON_TRUE;
     }
 }
@@ -1453,12 +1873,12 @@ static iron_result_t allocate_thread_context(iron_thread_context_t **out_thread,
     thread->allocator = ctx->allocator;
     thread->thread_id = ctx->next_thread_id++;
     thread->state = IRON_THREAD_CREATED;
-    thread->max_stack_depth = 1024;
     thread->execution_result = IRON_SUCCESS;
     iron_arena_init(&thread->frame_arena, ctx->allocator, 4096);
-    iron_stack_init(&thread->eval_stack, ctx->allocator, 256);
+    iron_stack_init(&thread->eval_stack, ctx->allocator, IRON_EVAL_STACK_CAPACITY);
 
-    result = add_thread_context(ctx, thread);
+    result = thread->eval_stack.data ? add_thread_context(ctx, thread)
+                                     : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the evaluation stack");
     if (!IRON_RESULT_OK(result)) {
         iron_stack_destroy(&thread->eval_stack, ctx->allocator);
         thread->frame_arena.base.vt->destroy(&thread->frame_arena.base);
@@ -1551,6 +1971,25 @@ static void *managed_thread_entry(void *argument)
                                                      &result_value);
     }
 
+    if (thread->execution_result.error == IRON_ERR_EXCEPTION && thread->exception_state.current_exception) {
+        iron_exec_fail_unhandled(thread, thread->exception_state.current_exception);
+    }
+
+    /* A finished thread's context outlives it (Join and IsAlive look it up); it must not keep the start delegate,
+     * its closure, a pending exception or its evaluation stack and frame memory. Collections read these roots under
+     * the execution lock. */
+    {
+        iron_bool acquired;
+
+        acquired = iron_exec_enter_execution(thread->exec_ctx);
+        thread->start_delegate = NULL;
+        thread->start_parameter = NULL;
+        thread->exception_state.current_exception = NULL;
+        iron_stack_destroy(&thread->eval_stack, thread->allocator);
+        thread->frame_arena.base.vt->destroy(&thread->frame_arena.base);
+        iron_exec_leave_execution(thread->exec_ctx, acquired);
+    }
+
     iron_atomic_store_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_STOPPED);
     iron_tls_set((iron_tls_key_t *)thread->exec_ctx->thread_tls, NULL);
     return thread;
@@ -1575,7 +2014,7 @@ iron_result_t iron_thread_ctx_start(iron_thread_context_t *thread)
 
     memset(native_thread, 0, sizeof(*native_thread));
     iron_atomic_store_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_RUNNING);
-    result = iron_thread_create_simple(native_thread, managed_thread_entry, thread);
+    result = iron_thread_start(native_thread, managed_thread_entry, thread);
     if (!IRON_RESULT_OK(result)) {
         iron_atomic_store_i32((volatile iron_i32 *)&thread->state, IRON_THREAD_CREATED);
         iron_free(thread->allocator, native_thread, sizeof(*native_thread));
@@ -1676,6 +2115,8 @@ void iron_exec_destroy(iron_exec_context_t *ctx)
 
     destroy_execution_synchronization(ctx);
     iron_hashmap_destroy(&ctx->internal_calls);
+    iron_hashmap_destroy(&ctx->interned_strings);
+    iron_domain_unbind_context(ctx->domain, ctx);
     iron_free(ctx->allocator, ctx, sizeof(iron_exec_context_t));
 }
 
@@ -1689,16 +2130,16 @@ iron_result_t iron_register_internal_call(iron_exec_context_t *ctx,
                                           const char *signature,
                                           iron_internal_call_fn fn)
 {
-    char key[512];
+    char key[IRON_INTERNAL_CALL_KEY_SIZE];
     const char *key_ptr;
 
     if (!ctx || !type_name || !method_name || !fn) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
     }
 
-    /* Build key: "TypeName::MethodName(Signature)" */
-    snprintf(key, sizeof(key), "%s::%s(%s)", type_name, method_name,
-             signature ? signature : "");
+    if (!format_internal_call_key(key, sizeof(key), NULL, type_name, method_name, signature ? signature : "")) {
+        return IRON_ERROR(IRON_ERR_BUFFER_OVERFLOW, "Internal call name is too long");
+    }
 
     key_ptr = iron_intern_cstr(&ctx->domain->interner, key);
     if (!key_ptr || !iron_hashmap_set(&ctx->internal_calls, &key_ptr, &fn)) {
@@ -1728,74 +2169,72 @@ iron_result_t iron_register_internal_calls(iron_exec_context_t *ctx,
     return IRON_SUCCESS;
 }
 
-iron_internal_call_fn iron_lookup_internal_call(iron_exec_context_t *ctx,
-                                                iron_runtime_method_t *method)
+iron_bool iron_internal_call_key(iron_runtime_method_t *method, char *key, iron_size key_size)
 {
-    char key[512];
-    const char *key_ptr;
-    iron_internal_call_fn fn = NULL;
+    char signature[IRON_INTERNAL_CALL_SIGNATURE_SIZE];
+    const char *namespace_;
     const char *type_name;
+    const iron_runtime_type_t *definition;
     iron_assembly_t *assembly;
+    iron_method_def_row_t method_row;
+    const iron_u8 *signature_data;
+    iron_u32 signature_size;
 
-    if (!ctx || !method) return NULL;
-
-    /* Get type name - prefer full_name, fallback to namespace.name */
-    type_name = "";
-    if (method->declaring_type) {
-        if (method->declaring_type->full_name) {
-            type_name = method->declaring_type->full_name;
-        } else if (method->declaring_type->namespace_ && method->declaring_type->name) {
-            char type_buf[256];
-            snprintf(type_buf, sizeof(type_buf), "%s.%s",
-                     method->declaring_type->namespace_, method->declaring_type->name);
-            type_name = type_buf;
-        } else if (method->declaring_type->name) {
-            type_name = method->declaring_type->name;
-        }
+    if (!method || !key || key_size == 0) {
+        return IRON_FALSE;
     }
 
-    /* Build key from method info - try with empty signature first */
-    snprintf(key, sizeof(key), "%s::%s()", type_name, method->name ? method->name : "");
-    IRON_TRACE_EXEC("Internal call lookup: %s", key);
-
-    key_ptr = key;
-    if (iron_hashmap_get(&ctx->internal_calls, &key_ptr, &fn)) {
-        return fn;
+    /* The TypeDef's full name (it carries the enclosing type of nested types); a generic instance binds through its
+     * definition, constructed types having no stored name. */
+    namespace_ = NULL;
+    type_name = "";
+    definition = method->declaring_type && method->declaring_type->generic_definition ? method->declaring_type->generic_definition
+                                                                                      : method->declaring_type;
+    if (definition) {
+        if (definition->full_name) {
+            type_name = definition->full_name;
+        } else if (definition->name) {
+            namespace_ = definition->namespace_;
+            type_name = definition->name;
+        }
     }
 
     assembly = method->declaring_type && method->declaring_type->module ? method->declaring_type->module->assembly : NULL;
-    if (assembly && IRON_TOKEN_TABLE(method->token) == IRON_TABLE_METHOD_DEF) {
-        iron_method_def_row_t method_row;
-        iron_result_t metadata_result;
+    return assembly && IRON_TOKEN_TABLE(method->token) == IRON_TABLE_METHOD_DEF &&
+           IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, method->token, &method_row)) && method_row.signature != 0 &&
+           IRON_RESULT_OK(iron_metadata_get_blob(&assembly->metadata, method_row.signature, &signature_data, &signature_size)) &&
+           build_signature_string_with_metadata(&assembly->metadata, signature_data, signature_size, signature, sizeof(signature)) &&
+           format_internal_call_key(key, key_size, namespace_, type_name, method->name ? method->name : "", signature);
+}
 
-        metadata_result = iron_metadata_read_row(&assembly->metadata, method->token, &method_row);
-        if (IRON_RESULT_OK(metadata_result) && method_row.signature != 0) {
-            const iron_u8 *signature_data;
-            iron_u32 signature_size;
+iron_internal_call_fn iron_lookup_internal_call(iron_exec_context_t *ctx,
+                                                iron_runtime_method_t *method)
+{
+    char key[IRON_INTERNAL_CALL_KEY_SIZE];
+    const char *key_ptr;
+    iron_internal_call_fn fn = NULL;
 
-            metadata_result = iron_metadata_get_blob(&assembly->metadata, method_row.signature, &signature_data, &signature_size);
-            if (IRON_RESULT_OK(metadata_result)) {
-                char signature[384];
-
-                build_signature_string_with_metadata(&assembly->metadata, signature_data, signature_size, signature, sizeof(signature));
-                snprintf(key, sizeof(key), "%s::%s(%s)", type_name, method->name ? method->name : "", signature);
-                IRON_TRACE_EXEC("Internal call lookup: %s", key);
-                key_ptr = key;
-                if (iron_hashmap_get(&ctx->internal_calls, &key_ptr, &fn)) {
-                    return fn;
-                }
-            }
-        }
+    if (method && method->internal_call) {
+        return method->internal_call;
     }
-
-    return NULL;
+    /* Internal calls bind by exact signature: a same-named entry with other parameters is a different method. */
+    if (!ctx || !iron_internal_call_key(method, key, sizeof(key))) {
+        return NULL;
+    }
+    IRON_TRACE_EXEC("Internal call lookup: %s", key);
+    key_ptr = key;
+    if (!iron_hashmap_get(&ctx->internal_calls, &key_ptr, &fn)) {
+        return NULL;
+    }
+    method->internal_call = fn;
+    return fn;
 }
 
 /* ============================================================================
  * Field Offset Resolution
  * ============================================================================ */
 
-static iron_runtime_field_t *resolve_runtime_field(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_u32 field_token)
+static iron_runtime_field_t *resolve_runtime_field_uncached(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_u32 field_token)
 {
     iron_member_ref_row_t member_ref;
     iron_token_t parent_token;
@@ -1832,6 +2271,23 @@ static iron_runtime_field_t *resolve_runtime_field(iron_thread_context_t *thread
     return iron_field_resolve_token(assembly->module, field_token);
 }
 
+/* resolve_runtime_field_uncached, cached per calling method (token_cache.h). */
+static iron_runtime_field_t *resolve_runtime_field(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_u32 field_token)
+{
+    iron_runtime_method_t *caller = thread && thread->current_frame ? thread->current_frame->method : NULL;
+    const iron_token_cache_entry_t *entry = caller ? iron_token_cache_find(caller->token_cache, field_token, IRON_TOKEN_CACHE_FIELD) : NULL;
+    iron_runtime_field_t *field;
+
+    if (entry) {
+        return (iron_runtime_field_t *)entry->value;
+    }
+    field = resolve_runtime_field_uncached(thread, assembly, field_token);
+    if (caller) {
+        iron_token_cache_store(&caller->token_cache, field_token, IRON_TOKEN_CACHE_FIELD, field, NULL);
+    }
+    return field;
+}
+
 static iron_runtime_field_t *bind_runtime_field(void *object, iron_value_type_t object_value_type, iron_runtime_field_t *definition_field)
 {
     iron_runtime_type_t *runtime_type;
@@ -1858,31 +2314,90 @@ static iron_runtime_field_t *bind_runtime_field(void *object, iron_value_type_t 
     return definition_field;
 }
 
-static iron_bool instance_field_fits_object(void *object, iron_value_type_t object_value_type, const iron_runtime_field_t *field)
+/* Whether field lies within the storage target designates (object is its address): an object, or the managed object
+ * a pointer or byref points into when it is known, or the stack slot of a byref. An unmanaged pointer has no known
+ * bound and is trusted, as IL that uses one is unverifiable. */
+/* The managed object an address on the evaluation stack points into, or NULL when it points elsewhere (a stack slot,
+ * unmanaged memory) or is not known. An IRON_VAL_PTR carries its owner, which every producer validated (ldflda below,
+ * ldelema, pointer arithmetic), so the GC keeps that owner alive and no lookup is needed here; a byref to a value-type
+ * local points at the box its slot holds. Other byrefs are looked up. */
+static void *stack_value_owner(iron_exec_context_t *ctx, const iron_stack_value_t *target, const void *address)
+{
+    const iron_stack_value_t *slot;
+
+    if (target->type == IRON_VAL_OBJ) {
+        return target->value.obj;
+    }
+    if (target->type == IRON_VAL_PTR) {
+        return target->value.interior.owner;
+    }
+    slot = (const iron_stack_value_t *)target->value.byref.stack_slot;
+    if (slot && slot->type == IRON_VAL_VALUETYPE && slot->value.obj == target->value.byref.ptr) {
+        return target->value.byref.ptr;
+    }
+    return iron_gc_object_containing(&ctx->gc, target->value.byref.ptr, address);
+}
+
+/* The owner of a pointer computed from one with owner: kept while the new address stays inside it (its end included),
+ * so an IRON_VAL_PTR's owner always contains its address and the GC marks it. */
+static void *derived_pointer_owner(void *owner, const void *address)
+{
+    uintptr_t start;
+
+    if (!owner) {
+        return NULL;
+    }
+    start = (uintptr_t)owner;
+    return (uintptr_t)address >= start && (uintptr_t)address - start <= IRON_GC_HEADER(owner)->size ? owner : NULL;
+}
+
+/* Whether field lies inside the storage object (reached through target) belongs to; owner receives that storage's
+ * managed object, NULL when it has none or it is unknown. */
+static iron_bool instance_field_fits_object(iron_exec_context_t *ctx, const iron_stack_value_t *target, void *object, iron_runtime_field_t *field,
+                                            void **owner_out)
 {
     iron_gc_header_t *header;
     iron_size field_size;
+    iron_size start;
+    iron_size limit;
+    void *owner;
+    iron_string_builder_t names;
 
-    if (!object || !field || !field->field_type) {
+    *owner_out = NULL;
+    if (!object || !field || !iron_field_get_type(field)) {
         return IRON_FALSE;
     }
-    if (object_value_type != IRON_VAL_OBJ) {
+
+    field_size = iron_type_storage_size(iron_field_get_type(field));
+    owner = stack_value_owner(ctx, target, object);
+    *owner_out = owner;
+    if (owner) {
+        header = IRON_GC_HEADER(owner);
+        start = (iron_size)((iron_u8 *)object - (iron_u8 *)owner);
+        limit = header->size;
+    } else if (target->type == IRON_VAL_BYREF && target->value.byref.stack_slot &&
+               ((const iron_stack_value_t *)target->value.byref.stack_slot)->type != IRON_VAL_VALUETYPE) {
+        header = NULL;
+        start = 0;
+        limit = sizeof(iron_value_t);
+    } else {
         return IRON_TRUE;
     }
-
-    header = IRON_GC_HEADER(object);
-    field_size = iron_type_storage_size(field->field_type);
-    if ((iron_size)field->offset <= header->size && field_size <= header->size - field->offset) {
+    if (start <= limit && (iron_size)field->offset <= limit - start && field_size <= limit - start - field->offset) {
         return IRON_TRUE;
     }
+    if (!header) {
+        IRON_ERROR_EXEC("Instance field %s is outside the stack slot it is accessed through", field->name ? field->name : "<unknown field>");
+        return IRON_FALSE;
+    }
 
-    IRON_ERROR_EXEC("Instance field storage is outside the object: runtime=%s field=%s::%s offset=%u field_size=%zu object_size=%zu",
-                    header->type && header->type->full_name ? header->type->full_name : "<unknown type>",
-                    field->declaring_type && field->declaring_type->full_name ? field->declaring_type->full_name : "<unknown type>",
-                    field->name ? field->name : "<unknown field>",
-                    field->offset,
-                    field_size,
-                    header->size);
+    iron_sb_init(&names, NULL, 128);
+    append_diagnostic_type_name(&names, header->type);
+    iron_sb_append_cstr(&names, " field=");
+    append_diagnostic_type_name(&names, field->declaring_type);
+    IRON_ERROR_EXEC("Instance field storage is outside the object: runtime=%s::%s offset=%u field_size=%zu object_size=%zu",
+                    names.data ? names.data : "", field->name ? field->name : "<unknown field>", field->offset, field_size, header->size);
+    iron_sb_destroy(&names);
     return IRON_FALSE;
 }
 
@@ -2037,7 +2552,7 @@ iron_runtime_type_t *iron_managed_reference_get_type(iron_domain_t *domain, void
         return NULL;
     }
     if (domain && iron_domain_is_type_descriptor(domain, object)) {
-        return domain->type_type;
+        return iron_domain_well_known_type(domain, IRON_WELL_KNOWN_TYPE);
     }
 
     return iron_gc_get_type(object);
@@ -2062,9 +2577,8 @@ iron_bool iron_managed_reference_is_assignable(iron_domain_t *domain, void *obje
     /* System.Array.GetEnumerator is the storage-efficient non-generic enumerator used by the CoreLib Array base class. When an SZ array is consumed
      * through IEnumerable<T>, the VM adapts its boxed Current value to T. Preserve type safety here by accepting the adapter only when its backing
      * array element is compatible with the requested IEnumerator<T>. */
-    if (object_type && object_type->full_name && strcmp(object_type->full_name, "System.Array+ArrayEnumerator") == 0 &&
-        target_type->generic_definition && target_type->generic_definition->full_name &&
-        strcmp(target_type->generic_definition->full_name, "System.Collections.Generic.IEnumerator`1") == 0 &&
+    if (iron_type_is_well_known(object_type, IRON_WELL_KNOWN_ARRAY_ENUMERATOR) &&
+        iron_type_is_well_known(target_type->generic_definition, IRON_WELL_KNOWN_IENUMERATOR_T) &&
         target_type->generic_arg_count == 1 && target_type->generic_args && target_type->generic_args[0]) {
         iron_runtime_type_t *current_type;
 
@@ -2224,11 +2738,11 @@ static iron_bool push_storage_value(iron_exec_context_t *ctx,
         iron_size storage_size;
 
         storage_size = iron_type_storage_size(type);
-        value_copy = iron_gc_alloc_object(&ctx->gc, type, storage_size);
+        /* The owner of storage may already be off the evaluation stack (ldfld, ldelem, ldobj popped it). */
+        value_copy = iron_gc_alloc_copy(&ctx->gc, type, storage_size, storage);
         if (!value_copy) {
             return IRON_FALSE;
         }
-        memcpy(value_copy, storage, storage_size);
         {
             iron_stack_value_t value;
 
@@ -2405,7 +2919,7 @@ static iron_result_t get_array_intrinsic_storage(iron_stack_value_t *args,
                                                  iron_runtime_type_t **element_type,
                                                  void **storage)
 {
-    iron_i32 indices[32];
+    iron_i32 indices[IRON_ARRAY_MAX_RANK];
     iron_u32 rank;
     iron_u32 dimension;
     iron_size offset;
@@ -2420,7 +2934,7 @@ static iron_result_t get_array_intrinsic_storage(iron_stack_value_t *args,
     }
 
     rank = iron_array_get_rank(*array);
-    if (rank == 0 || rank > 32 || arg_count != rank + 1U) {
+    if (rank == 0 || rank > IRON_ARRAY_MAX_RANK || arg_count != rank + 1U) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Array intrinsic index count does not match the array rank");
     }
 
@@ -2450,7 +2964,7 @@ static iron_result_t invoke_array_get(iron_exec_context_t *ctx,
                                       iron_stack_value_t *result)
 {
     void *array;
-    void *storage;
+    void *storage = NULL;
     iron_runtime_type_t *element_type;
     iron_result_t resolution;
 
@@ -2476,11 +2990,10 @@ static iron_result_t invoke_array_set(iron_exec_context_t *ctx,
                                       iron_stack_value_t *result)
 {
     void *array;
-    void *storage;
+    void *storage = NULL;
     iron_runtime_type_t *element_type;
     iron_result_t resolution;
 
-    (void)ctx;
     if (!args || arg_count < 3) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid array Set invocation");
     }
@@ -2491,7 +3004,13 @@ static iron_result_t invoke_array_set(iron_exec_context_t *ctx,
     }
 
     if (!iron_stack_value_store_to_storage(array, storage, element_type, &args[arg_count - 1U])) {
-        return IRON_ERROR(IRON_ERR_INVALID_CAST, "ArrayTypeMismatchException");
+        /* As stelem.ref (III.4.27): a reference the element type does not accept raises ArrayTypeMismatchException. */
+        if (iron_type_is_managed_reference(element_type) && args[arg_count - 1U].type == IRON_VAL_OBJ &&
+            iron_throw_new(iron_exec_get_current_thread(ctx), "System.ArrayTypeMismatchException",
+                           "Attempted to access an element as a type incompatible with the array.")) {
+            return IRON_ERROR(IRON_ERR_EXCEPTION, "ArrayTypeMismatchException");
+        }
+        return IRON_ERROR(IRON_ERR_INVALID_CAST, "Array element store failed");
     }
 
     if (result) {
@@ -2506,7 +3025,7 @@ static iron_result_t invoke_array_address(iron_exec_context_t *ctx,
                                           iron_stack_value_t *result)
 {
     void *array;
-    void *storage;
+    void *storage = NULL;
     iron_runtime_type_t *element_type;
     iron_result_t resolution;
 
@@ -2714,16 +3233,18 @@ static iron_bool store_stack_slot_value(iron_exec_context_t *ctx,
         }
 
         value_copy = slot->type == IRON_VAL_VALUETYPE && slot->value.obj && iron_gc_get_type(slot->value.obj) == type ? slot->value.obj : NULL;
-        if (!value_copy) {
-            value_copy = iron_gc_alloc_object(&ctx->gc, type, storage_size);
+        if (value_copy) {
+            if (source) {
+                memmove(value_copy, source, storage_size);
+            } else {
+                memset(value_copy, 0, storage_size);
+            }
+        } else {
+            /* The source may be a value already popped from the evaluation stack (stloc, starg). */
+            value_copy = iron_gc_alloc_copy(&ctx->gc, type, storage_size, source);
         }
         if (!value_copy) {
             return IRON_FALSE;
-        }
-        if (source) {
-            memmove(value_copy, source, storage_size);
-        } else {
-            memset(value_copy, 0, storage_size);
         }
         memset(&slot->value, 0, sizeof(slot->value));
         slot->type = IRON_VAL_VALUETYPE;
@@ -2832,22 +3353,15 @@ static iron_bool store_address_value(iron_exec_context_t *ctx,
     return store_storage_value(NULL, stack_value_address(address_value), type, value);
 }
 
-static iron_runtime_type_t *resolve_primitive_type(iron_domain_t *domain, iron_element_type_t element_type)
-{
-    const char *name;
-
-    name = iron_element_type_managed_name(element_type);
-    if (!name) {
-        return NULL;
-    }
-
-    return iron_domain_find_type(domain, name);
-}
-
-static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_sig_reader_t *reader)
+static iron_runtime_type_t *resolve_type_signature_at_depth(iron_thread_context_t *thread, iron_assembly_t *assembly,
+                                                            iron_sig_reader_t *reader, iron_u32 depth)
 {
     iron_element_type_t element_type;
     iron_result_t result;
+
+    if (depth >= IRON_SIGNATURE_MAX_DEPTH) {
+        return NULL;
+    }
 
     result = iron_sig_read_element_type(reader, &element_type);
     if (!IRON_RESULT_OK(result)) {
@@ -2857,7 +3371,7 @@ static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread
     {
         iron_runtime_type_t *primitive;
 
-        primitive = resolve_primitive_type(thread->exec_ctx->domain, element_type);
+        primitive = iron_domain_primitive_type(thread->exec_ctx->domain, element_type);
         if (primitive) {
             return primitive;
         }
@@ -2894,7 +3408,7 @@ static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread
     if (element_type == IRON_TYPE_SZARRAY) {
         iron_runtime_type_t *array_element;
 
-        array_element = resolve_type_signature(thread, assembly, reader);
+        array_element = resolve_type_signature_at_depth(thread, assembly, reader, depth + 1);
         return array_element ? iron_type_make_array(assembly->domain, array_element, 1) : NULL;
     }
 
@@ -2905,8 +3419,8 @@ static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread
         iron_u32 lower_bound_count;
         iron_u32 index;
 
-        array_element = resolve_type_signature(thread, assembly, reader);
-        if (!array_element || !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &rank)) || rank == 0 || rank > 32 ||
+        array_element = resolve_type_signature_at_depth(thread, assembly, reader, depth + 1);
+        if (!array_element || !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &rank)) || rank == 0 || rank > IRON_ARRAY_MAX_RANK ||
             !IRON_RESULT_OK(iron_sig_read_compressed_u32(reader, &size_count)) || size_count > rank) {
             return NULL;
         }
@@ -2936,7 +3450,7 @@ static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread
     if (element_type == IRON_TYPE_PTR || element_type == IRON_TYPE_BYREF) {
         iron_runtime_type_t *pointed_type;
 
-        pointed_type = resolve_type_signature(thread, assembly, reader);
+        pointed_type = resolve_type_signature_at_depth(thread, assembly, reader, depth + 1);
         if (!pointed_type) {
             return NULL;
         }
@@ -2975,7 +3489,7 @@ static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread
         }
 
         for (generic_index = 0; generic_index < generic_arg_count; generic_index++) {
-            generic_args[generic_index] = resolve_type_signature(thread, assembly, reader);
+            generic_args[generic_index] = resolve_type_signature_at_depth(thread, assembly, reader, depth + 1);
             if (!generic_args[generic_index]) {
                 iron_free(thread->exec_ctx->allocator, generic_args, generic_arg_count * sizeof(iron_runtime_type_t *));
                 return NULL;
@@ -2988,6 +3502,11 @@ static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread
     }
 
     return NULL;
+}
+
+static iron_runtime_type_t *resolve_type_signature(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_sig_reader_t *reader)
+{
+    return resolve_type_signature_at_depth(thread, assembly, reader, 0);
 }
 
 static iron_runtime_type_t *resolve_type_spec(iron_thread_context_t *thread, iron_assembly_t *assembly, iron_token_t token)
@@ -3012,7 +3531,7 @@ static iron_runtime_type_t *resolve_type_spec(iron_thread_context_t *thread, iro
     return resolve_type_signature(thread, assembly, &reader);
 }
 
-static iron_runtime_type_t *resolve_runtime_type_token(iron_thread_context_t *thread, iron_token_t token)
+static iron_runtime_type_t *resolve_runtime_type_token_uncached(iron_thread_context_t *thread, iron_token_t token)
 {
     iron_assembly_t *assembly;
 
@@ -3028,6 +3547,23 @@ static iron_runtime_type_t *resolve_runtime_type_token(iron_thread_context_t *th
         return resolve_type_spec(thread, assembly, token);
     }
     return iron_type_resolve_token(assembly->module, token);
+}
+
+/* resolve_runtime_type_token_uncached, cached per calling method (token_cache.h). */
+static iron_runtime_type_t *resolve_runtime_type_token(iron_thread_context_t *thread, iron_token_t token)
+{
+    iron_runtime_method_t *caller = thread && thread->current_frame ? thread->current_frame->method : NULL;
+    const iron_token_cache_entry_t *entry = caller ? iron_token_cache_find(caller->token_cache, token, IRON_TOKEN_CACHE_TYPE) : NULL;
+    iron_runtime_type_t *type;
+
+    if (entry) {
+        return (iron_runtime_type_t *)entry->value;
+    }
+    type = resolve_runtime_type_token_uncached(thread, token);
+    if (caller) {
+        iron_token_cache_store(&caller->token_cache, token, IRON_TOKEN_CACHE_TYPE, type, NULL);
+    }
+    return type;
 }
 
 static iron_bool checked_instruction_target(iron_u32 base, iron_i32 displacement, iron_u32 code_size, iron_u32 *target)
@@ -3149,6 +3685,41 @@ iron_bool iron_exec_enter_finally(iron_thread_context_t *thread, iron_u32 handle
     return IRON_TRUE;
 }
 
+void iron_exec_end_catches(iron_thread_context_t *thread, iron_u32 offset)
+{
+    iron_stack_frame_t *frame;
+
+    frame = thread ? thread->current_frame : NULL;
+    while (frame && frame->active_catch &&
+           (offset < frame->active_catch->handler_offset || offset - frame->active_catch->handler_offset >= frame->active_catch->handler_length)) {
+        iron_active_catch_t *ended;
+
+        ended = frame->active_catch;
+        frame->active_catch = ended->previous;
+        iron_free(thread->exec_ctx->allocator, ended, sizeof(*ended));
+    }
+}
+
+iron_bool iron_exec_enter_catch(iron_thread_context_t *thread, const iron_exception_clause_t *clause, iron_exception_t *exception)
+{
+    iron_active_catch_t *entered;
+
+    if (!thread || !thread->current_frame || !clause) {
+        return IRON_FALSE;
+    }
+    iron_exec_end_catches(thread, clause->handler_offset);
+    entered = (iron_active_catch_t *)iron_alloc(thread->exec_ctx->allocator, sizeof(*entered));
+    if (!entered) {
+        return IRON_FALSE;
+    }
+    entered->previous = thread->current_frame->active_catch;
+    entered->exception = exception;
+    entered->handler_offset = clause->handler_offset;
+    entered->handler_length = clause->handler_length;
+    thread->current_frame->active_catch = entered;
+    return IRON_TRUE;
+}
+
 void iron_exec_discard_finally(iron_thread_context_t *thread, iron_u32 target_offset)
 {
     iron_stack_frame_t *frame;
@@ -3174,7 +3745,7 @@ void iron_exec_discard_finally(iron_thread_context_t *thread, iron_u32 target_of
     }
 }
 
-iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
+iron_interp_result_t iron_exec_instructions(iron_thread_context_t *thread, iron_u32 budget)
 {
     iron_stack_frame_t *frame;
     iron_eval_stack_t *stack;
@@ -3186,15 +3757,17 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
     iron_stack_value_t val1, val2;
     const iron_opcode_info_t *opcode_info;
 
-    if (!thread || !thread->current_frame) {
+    if (!thread || !thread->current_frame || budget == 0) {
         IRON_ERROR_EXEC("No thread or current frame");
         return IRON_INTERP_ERROR;
     }
 
+next_instruction:
     frame = thread->current_frame;
     stack = &thread->eval_stack;
     code = frame->code;
     ip = frame->ip;
+    frame->instruction_ip = ip;
     
     if (ip >= frame->code_size) {
         IRON_ERROR_EXEC("IP %u out of bounds (code_size=%u)", ip, frame->code_size);
@@ -3205,25 +3778,24 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
     opcode = iron_opcode_decode(code + ip, &opcode_size);
     ip += opcode_size;
     
-    /* Trace opcode execution */
-    opcode_info = iron_opcode_info(opcode);
-    IRON_TRACE_EXEC("IP=%04X opcode=0x%04X %-12s stack=%u locals=%u args=%u", 
-                    frame->ip, opcode, 
-                    opcode_info ? opcode_info->name : "???",
-                    stack->size,
-                    frame->local_count,
-                    frame->arg_count);
-    
-    /* Debug: show stack top values */
-    if (stack->size > 0) {
-        IRON_TRACE_EXEC("  Stack[0]: type=%d val=0x%llX", 
-                        stack->data[stack->size-1].type,
-                        (unsigned long long)stack->data[stack->size-1].value.i64);
-    }
-    if (stack->size > 1) {
-        IRON_TRACE_EXEC("  Stack[1]: type=%d val=0x%llX", 
-                        stack->data[stack->size-2].type,
-                        (unsigned long long)stack->data[stack->size-2].value.i64);
+    if (iron_debug_should_log(IRON_LOG_TRACE, IRON_LOG_COMP_EXEC)) {
+        opcode_info = iron_opcode_info(opcode);
+        IRON_TRACE_EXEC("IP=%04X opcode=0x%04X %-12s stack=%u locals=%u args=%u",
+                        frame->ip, opcode,
+                        opcode_info ? opcode_info->name : "???",
+                        stack->size,
+                        frame->local_count,
+                        frame->arg_count);
+        if (stack->size > 0) {
+            IRON_TRACE_EXEC("  Stack[0]: type=%d val=0x%llX",
+                            stack->data[stack->size-1].type,
+                            (unsigned long long)stack->data[stack->size-1].value.i64);
+        }
+        if (stack->size > 1) {
+            IRON_TRACE_EXEC("  Stack[1]: type=%d val=0x%llX",
+                            stack->data[stack->size-2].type,
+                            (unsigned long long)stack->data[stack->size-2].value.i64);
+        }
     }
     
     switch (opcode) {
@@ -3235,29 +3807,62 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
             return IRON_INTERP_BREAK;
 
         /* Loading a value type produces an independent value. Only ldloca/ldarga
-         * expose variable storage, which remains stable across subsequent stores. */
+         * expose variable storage, which remains stable across subsequent stores.
+         * The one-byte forms are the most frequent instructions and have their own cases. */
         case IRON_CEE_LDARG_0:
         case IRON_CEE_LDARG_1:
         case IRON_CEE_LDARG_2:
         case IRON_CEE_LDARG_3:
+            {
+                iron_u32 index = (iron_u32)(opcode - IRON_CEE_LDARG_0);
+
+                if (index >= frame->arg_count || !push_stack_value_copy(thread->exec_ctx, stack, &frame->args[index])) {
+                    frame->ip = ip;
+                    return IRON_INTERP_ERROR;
+                }
+            }
+            break;
+
+        case IRON_CEE_LDLOC_0:
+        case IRON_CEE_LDLOC_1:
+        case IRON_CEE_LDLOC_2:
+        case IRON_CEE_LDLOC_3:
+            {
+                iron_u32 index = (iron_u32)(opcode - IRON_CEE_LDLOC_0);
+
+                if (index >= frame->local_count || !push_stack_value_copy(thread->exec_ctx, stack, &frame->locals[index])) {
+                    frame->ip = ip;
+                    return IRON_INTERP_ERROR;
+                }
+            }
+            break;
+
+        case IRON_CEE_STLOC_0:
+        case IRON_CEE_STLOC_1:
+        case IRON_CEE_STLOC_2:
+        case IRON_CEE_STLOC_3:
+            {
+                iron_u32 index = (iron_u32)(opcode - IRON_CEE_STLOC_0);
+
+                if (index >= frame->local_count || stack->size <= frame->stack_base ||
+                    !store_variable_value(thread->exec_ctx, &frame->locals[index], &stack->data[stack->size - 1])) {
+                    frame->ip = ip;
+                    return IRON_INTERP_ERROR;
+                }
+                stack->size--;
+            }
+            break;
+
         case IRON_CEE_LDARG_S:
         case IRON_CEE_LDARG:
         case IRON_CEE_LDARGA_S:
         case IRON_CEE_LDARGA:
         case IRON_CEE_STARG_S:
         case IRON_CEE_STARG:
-        case IRON_CEE_LDLOC_0:
-        case IRON_CEE_LDLOC_1:
-        case IRON_CEE_LDLOC_2:
-        case IRON_CEE_LDLOC_3:
         case IRON_CEE_LDLOC_S:
         case IRON_CEE_LDLOC:
         case IRON_CEE_LDLOCA_S:
         case IRON_CEE_LDLOCA:
-        case IRON_CEE_STLOC_0:
-        case IRON_CEE_STLOC_1:
-        case IRON_CEE_STLOC_2:
-        case IRON_CEE_STLOC_3:
         case IRON_CEE_STLOC_S:
         case IRON_CEE_STLOC:
             {
@@ -3268,18 +3873,11 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 iron_stack_value_t *slot;
 
                 argument = opcode == IRON_CEE_LDARG || opcode == IRON_CEE_LDARG_S || opcode == IRON_CEE_LDARGA || opcode == IRON_CEE_LDARGA_S ||
-                           opcode == IRON_CEE_STARG || opcode == IRON_CEE_STARG_S || (opcode >= IRON_CEE_LDARG_0 && opcode <= IRON_CEE_LDARG_3);
+                           opcode == IRON_CEE_STARG || opcode == IRON_CEE_STARG_S;
                 address = opcode == IRON_CEE_LDARGA || opcode == IRON_CEE_LDARGA_S || opcode == IRON_CEE_LDLOCA || opcode == IRON_CEE_LDLOCA_S;
-                store = opcode == IRON_CEE_STARG || opcode == IRON_CEE_STARG_S || opcode == IRON_CEE_STLOC || opcode == IRON_CEE_STLOC_S ||
-                        (opcode >= IRON_CEE_STLOC_0 && opcode <= IRON_CEE_STLOC_3);
+                store = opcode == IRON_CEE_STARG || opcode == IRON_CEE_STARG_S || opcode == IRON_CEE_STLOC || opcode == IRON_CEE_STLOC_S;
 
-                if (opcode >= IRON_CEE_LDARG_0 && opcode <= IRON_CEE_LDARG_3) {
-                    index = opcode - IRON_CEE_LDARG_0;
-                } else if (opcode >= IRON_CEE_LDLOC_0 && opcode <= IRON_CEE_LDLOC_3) {
-                    index = opcode - IRON_CEE_LDLOC_0;
-                } else if (opcode >= IRON_CEE_STLOC_0 && opcode <= IRON_CEE_STLOC_3) {
-                    index = opcode - IRON_CEE_STLOC_0;
-                } else if (opcode == IRON_CEE_LDARG || opcode == IRON_CEE_LDARGA || opcode == IRON_CEE_STARG ||
+                if (opcode == IRON_CEE_LDARG || opcode == IRON_CEE_LDARGA || opcode == IRON_CEE_STARG ||
                            opcode == IRON_CEE_LDLOC || opcode == IRON_CEE_LDLOCA || opcode == IRON_CEE_STLOC) {
                     if (ip > frame->code_size || frame->code_size - ip < 2) {
                         return IRON_INTERP_ERROR;
@@ -3600,9 +4198,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 type = resolve_runtime_type_token(thread, type_token);
 
                 if (!type) {
-                    IRON_ERROR_EXEC("Cannot resolve initobj type token 0x%08X", type_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, type_token);
                 }
 
                 storage_size = iron_type_storage_size(type);
@@ -3727,9 +4324,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 type = resolve_runtime_type_token(thread, type_token);
 
                 if (!type) {
-                    IRON_ERROR_EXEC("Cannot resolve type token 0x%08X", type_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, type_token);
                 }
 
                 value = iron_stack_pop(stack);
@@ -3754,7 +4350,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     }
                 } else if (opcode == IRON_CEE_UNBOX_ANY && iron_type_is_managed_reference(type)) {
                     if (!iron_managed_reference_is_assignable(thread->exec_ctx->domain, object, type)) {
-                        iron_throw_invalid_cast(thread);
+                        iron_throw_cast_failure(thread, iron_managed_reference_get_type(thread->exec_ctx->domain, object), type);
                         frame->ip = ip;
                         return IRON_INTERP_EXCEPTION;
                     }
@@ -3767,7 +4363,14 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     if (nullable_argument) {
                         iron_result_t unbox_result;
 
-                        unbox_result = convert_managed_call_error(thread, iron_nullable_unbox(thread->exec_ctx, type, object, &value));
+                        unbox_result = iron_nullable_unbox(thread->exec_ctx, type, object, &value);
+                        if (unbox_result.error == IRON_ERR_INVALID_CAST) {
+                            /* A box of another type: .NET's cast message names the boxed type and Nullable<T>. */
+                            iron_throw_cast_failure(thread, iron_managed_reference_get_type(thread->exec_ctx->domain, object), type);
+                            frame->ip = ip;
+                            return IRON_INTERP_EXCEPTION;
+                        }
+                        unbox_result = convert_managed_call_error(thread, unbox_result);
                         if (!IRON_RESULT_OK(unbox_result)) {
                             frame->ip = ip;
                             return unbox_result.error == IRON_ERR_EXCEPTION ? IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
@@ -3792,7 +4395,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     }
 
                     if (!iron_type_is_assignable_to(IRON_GC_HEADER(object)->type, type)) {
-                        iron_throw_invalid_cast(thread);
+                        iron_throw_cast_failure(thread, IRON_GC_HEADER(object)->type, type);
                         frame->ip = ip;
                         return IRON_INTERP_EXCEPTION;
                     }
@@ -3827,7 +4430,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     if (opcode == IRON_CEE_ISINST) {
                         iron_stack_push_obj(stack, compatible ? object : NULL);
                     } else if (!compatible) {
-                        iron_throw_invalid_cast(thread);
+                        iron_throw_cast_failure(thread, object_type, type);
                         frame->ip = ip;
                         return IRON_INTERP_EXCEPTION;
                     } else {
@@ -3851,6 +4454,17 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 ip += 4;
                 str_index = str_token & 0x00FFFFFF;
 
+                /* III.4.16: ldstr of equal character sequences yields the same object, so literals are interned; each
+                 * method caches its literals by token. */
+                if (frame->method) {
+                    const iron_token_cache_entry_t *cached = iron_token_cache_find(frame->method->token_cache, str_token, IRON_TOKEN_CACHE_STRING);
+
+                    if (cached) {
+                        iron_stack_push_obj(stack, cached->value);
+                        break;
+                    }
+                }
+
                 /* Get assembly context */
                 if (frame->method && frame->method->declaring_type &&
                     frame->method->declaring_type->module &&
@@ -3873,6 +4487,10 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                             destination = (iron_u16 *)((iron_u8 *)str_obj + sizeof(iron_u32));
                             for (character_index = 0; character_index < str_len; character_index++) {
                                 destination[character_index] = iron_read_u16_le((const iron_u8 *)str_data + (iron_size)character_index * sizeof(iron_u16));
+                            }
+                            str_obj = iron_exec_intern_string(exec_ctx, str_obj);
+                            if (frame->method && iron_exec_find_interned_string(exec_ctx, str_obj) == str_obj) {
+                                iron_token_cache_store(&frame->method->token_cache, str_token, IRON_TOKEN_CACHE_STRING, str_obj, NULL);
                             }
                             iron_stack_push_obj(stack, str_obj);
                         } else {
@@ -3930,9 +4548,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 target_assembly = NULL;
                 resolve_result = resolve_method_token(thread, method_token, &target_method, &target_assembly);
                 if (!IRON_RESULT_OK(resolve_result) || !target_method) {
-                    IRON_ERROR_EXEC("Cannot resolve delegate target token 0x%08X", method_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, method_token);
                 }
 
                 if (opcode == IRON_CEE_LDVIRTFTN) {
@@ -3979,9 +4596,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 target_method = NULL;
                 target_assembly = NULL;
                 if (!IRON_RESULT_OK(resolve_method_token(thread, method_token, &target_method, &target_assembly)) || !target_method) {
-                    IRON_ERROR_EXEC("Cannot resolve jmp target token 0x%08X", method_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, method_token);
                 }
 
                 expected_argument_count = target_method->param_count;
@@ -4173,8 +4789,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                         return call_res.error == IRON_ERR_EXCEPTION ? IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
                     }
                 } else {
-                    IRON_ERROR_EXEC("Cannot resolve call target token 0x%08X", method_token);
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, method_token);
                 }
             }
             break;
@@ -4187,16 +4802,17 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 ip += 4;
                 frame->constrained_type = resolve_runtime_type_token(thread, type_token);
                 if (!frame->constrained_type) {
-                    IRON_ERROR_EXEC("Cannot resolve constrained type token 0x%08X", type_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, type_token);
                 }
 
                 frame->flags |= IRON_FRAME_CONSTRAINED;
+                frame->prefix_pending = IRON_TRUE;
             }
             break;
 
         case IRON_CEE_UNALIGNED:
+            frame->prefix_pending = IRON_TRUE;
             frame->unaligned_prefix = code[ip++];
             if (frame->unaligned_prefix != 1 && frame->unaligned_prefix != 2 && frame->unaligned_prefix != 4) {
                 IRON_ERROR_EXEC("unaligned. prefix must specify 1, 2, or 4");
@@ -4207,11 +4823,13 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
 
         case IRON_CEE_VOLATILE:
             frame->volatile_prefix = IRON_TRUE;
+            frame->prefix_pending = IRON_TRUE;
             break;
 
         case IRON_CEE_TAIL:
             frame->tail_prefix = IRON_TRUE;
             frame->flags |= IRON_FRAME_TAIL_CALL;
+            frame->prefix_pending = IRON_TRUE;
             break;
 
         case IRON_CEE_NO:
@@ -4222,6 +4840,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
             
         case IRON_CEE_READONLY:
             frame->readonly_prefix = IRON_TRUE;
+            frame->prefix_pending = IRON_TRUE;
             break;
             
         case IRON_CEE_CALLVIRT:
@@ -4280,6 +4899,18 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                                 stack->data[stack->size - arg_count - 1].type = IRON_VAL_OBJ;
                                 stack->data[stack->size - arg_count - 1].value.obj = this_obj;
                                 this_val = stack->data[stack->size - arg_count - 1];
+                                /* III.2.1: for a reference type, the pointer is dereferenced and the call is a normal
+                                 * callvirt, dispatched on the object's own type. */
+                                if (requires_virtual_dispatch) {
+                                    runtime_type = iron_managed_reference_get_type(thread->exec_ctx->domain, this_obj);
+                                    if (!runtime_type) {
+                                        iron_throw_invalid_cast(thread);
+                                        frame->flags &= ~IRON_FRAME_CONSTRAINED;
+                                        frame->constrained_type = NULL;
+                                        frame->ip = ip;
+                                        return IRON_INTERP_EXCEPTION;
+                                    }
+                                }
                             }
                         } else {
                             void *this_obj;
@@ -4342,18 +4973,12 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
 
                     call_res = adapt_interface_dispatch_return(thread->exec_ctx, stack, contract_method, target_method);
                     if (!IRON_RESULT_OK(call_res)) {
-                        IRON_DEBUG_EXEC("Interface return adaptation failed for %s::%s implemented by %s::%s: %s",
-                                        contract_method->declaring_type && contract_method->declaring_type->full_name ? contract_method->declaring_type->full_name : "<unknown type>",
-                                        contract_method->name ? contract_method->name : "<unknown method>",
-                                        target_method->declaring_type && target_method->declaring_type->full_name ? target_method->declaring_type->full_name : "<unknown type>",
-                                        target_method->name ? target_method->name : "<unknown method>",
-                                        call_res.message ? call_res.message : "no diagnostic message");
+                        log_call_failure("Interface return adaptation failed", contract_method, target_method, call_res);
                         call_res = convert_managed_call_error(thread, call_res);
                         return call_res.error == IRON_ERR_EXCEPTION ? IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
                     }
                 } else {
-                    IRON_ERROR_EXEC("Cannot resolve callvirt target token 0x%08X", method_token);
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, method_token);
                 }
             }
             break;
@@ -4382,8 +5007,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                         return newobj_res.error == IRON_ERR_EXCEPTION ? IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
                     }
                 } else {
-                    IRON_ERROR_EXEC("Cannot resolve constructor token 0x%08X", ctor_token);
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, ctor_token);
                 }
             }
             break;
@@ -4494,7 +5118,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     result.value.byref.ptr = (void *)(address + (iron_size)offset);
                     result.value.byref.stack_slot = offset == 0 ? address_value->value.byref.stack_slot : NULL;
                 } else {
-                    result.value.ptr = (void *)(address + (iron_size)offset);
+                    result.value.interior.ptr = (void *)(address + (iron_size)offset);
+                    result.value.interior.owner = derived_pointer_owner(address_value->value.interior.owner, result.value.interior.ptr);
                 }
                 iron_stack_push(stack, result);
             } else if (val1.type == IRON_VAL_I32 && val2.type == IRON_VAL_I32) {
@@ -4533,7 +5158,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     result.value.byref.ptr = (void *)(address - (iron_size)offset);
                     result.value.byref.stack_slot = offset == 0 ? val1.value.byref.stack_slot : NULL;
                 } else {
-                    result.value.ptr = (void *)(address - (iron_size)offset);
+                    result.value.interior.ptr = (void *)(address - (iron_size)offset);
+                    result.value.interior.owner = derived_pointer_owner(val1.value.interior.owner, result.value.interior.ptr);
                 }
                 iron_stack_push(stack, result);
             } else if (val1.type == IRON_VAL_I32 && val2.type == IRON_VAL_I32) {
@@ -5296,17 +5922,18 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 element_type = resolve_runtime_type_token(thread, type_token);
                 
                 if (!element_type) {
-                    IRON_ERROR_EXEC("Cannot resolve array element type token 0x%08X", type_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, type_token);
                 }
                 
-                /* Allocate array using exec context's GC alloc */
+                frame->ip = ip;
+                if ((iron_u32)length > IRON_ARRAY_MAX_LENGTH) {
+                    return iron_throw_new(thread, "System.OutOfMemoryException", "Array dimensions exceeded supported range.") ? IRON_INTERP_EXCEPTION
+                                                                                                                                 : IRON_INTERP_ERROR;
+                }
                 array_obj = iron_gc_alloc_array(thread->exec_ctx, element_type, (iron_u32)length);
-                
                 if (!array_obj) {
-                    fprintf(stderr, "[ERROR] Failed to allocate array of length %d\n", length);
-                    return IRON_INTERP_ERROR;
+                    return iron_throw_out_of_memory(thread);
                 }
                 
                 iron_stack_push_obj(stack, array_obj);
@@ -5549,9 +6176,9 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 value_storage.type = IRON_VAL_OBJ;
                 value_storage.value.obj = value;
                 if (!element_type || !iron_type_is_managed_reference(element_type) || !store_storage_value(arr, element_storage, element_type, &value_storage)) {
-                    IRON_ERROR_EXEC("stelem.ref value is incompatible with the array element type");
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return iron_throw_new(thread, "System.ArrayTypeMismatchException", "Attempted to access an element as a type incompatible with the array.") ?
+                           IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
                 }
             }
             break;
@@ -5589,8 +6216,14 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 element_type = iron_array_get_element_type(arr);
                 element_storage = (iron_u8 *)iron_array_get_data(arr) + (iron_size)index * iron_array_get_element_size(arr);
                 if (!element_type || !store_storage_value(arr, element_storage, element_type, &value_val)) {
-                    IRON_ERROR_EXEC("Cannot store array element for type token 0x%08X", type_token);
                     frame->ip = ip;
+                    /* III.4.26: on an array of a reference type stelem behaves as stelem.ref, whose store of a value
+                     * the element type does not accept raises ArrayTypeMismatchException. */
+                    if (element_type && iron_type_is_managed_reference(element_type) && value_val.type == IRON_VAL_OBJ) {
+                        return iron_throw_new(thread, "System.ArrayTypeMismatchException", "Attempted to access an element as a type incompatible with the array.") ?
+                               IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
+                    }
+                    IRON_ERROR_EXEC("Cannot store array element for type token 0x%08X", type_token);
                     return IRON_INTERP_ERROR;
                 }
             }
@@ -5606,7 +6239,6 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 void *arr = (arr_val.type == IRON_VAL_OBJ) ? arr_val.value.obj : arr_val.value.ptr;
                 iron_u32 arr_len;
                 
-                (void)type_token;
                 ip += 4;
                 
                 if (!arr) {
@@ -5621,6 +6253,23 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     frame->ip = ip;
                     return IRON_INTERP_EXCEPTION;
                 }
+
+                /* III.4.9: the address of an element of a reference type is only handed out when the element type is
+                 * exactly the requested one (a store through it could break array covariance), unless readonly. */
+                if (!frame->readonly_prefix) {
+                    iron_runtime_type_t *requested = resolve_runtime_type_token(thread, type_token);
+                    iron_runtime_type_t *actual = iron_array_get_element_type(arr);
+
+                    if (!requested) {
+                        frame->ip = ip;
+                        return throw_unresolved_token(thread, type_token);
+                    }
+                    if (actual != requested && actual && iron_type_is_managed_reference(actual)) {
+                        frame->ip = ip;
+                        return iron_throw_new(thread, "System.ArrayTypeMismatchException", "Attempted to access an element as a type incompatible with the array.") ?
+                               IRON_INTERP_EXCEPTION : IRON_INTERP_ERROR;
+                    }
+                }
                 
                 /* Push address of element (pointer-sized elements) */
                 {
@@ -5628,7 +6277,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     iron_stack_value_t addr_val;
                     memset(&addr_val, 0, sizeof(addr_val));
                     addr_val.type = IRON_VAL_PTR;
-                    addr_val.value.ptr = elements + (iron_size)index * iron_array_get_element_size(arr);
+                    addr_val.value.interior.ptr = elements + (iron_size)index * iron_array_get_element_size(arr);
+                    addr_val.value.interior.owner = arr;
                     iron_stack_push(stack, addr_val);
                 }
             }
@@ -5698,10 +6348,9 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 ip += 4;
                 assembly = get_frame_assembly(frame);
                 field = resolve_runtime_field(thread, assembly, field_token);
-                if (!field || !field->declaring_type || (field->attrs & 0x0010) == 0) {
-                    IRON_ERROR_EXEC("Cannot resolve static field token 0x%08X", field_token);
+                if (!field || !field->declaring_type || (field->attrs & IRON_FIELD_STATIC) == 0) {
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, field_token);
                 }
 
                 init_result = iron_type_init_static(field->declaring_type, thread->exec_ctx);
@@ -5720,7 +6369,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 if (opcode == IRON_CEE_LDSFLDA) {
                     iron_stack_push_ptr(stack, field_address);
                 } else {
-                    if (!field->field_type || !push_storage_value(thread->exec_ctx, stack, field_address, field->field_type)) {
+                    if (!iron_field_get_type(field) || !push_storage_value(thread->exec_ctx, stack, field_address, iron_field_get_type(field))) {
                         IRON_ERROR_EXEC("Failed to load static field token 0x%08X", field_token);
                         frame->ip = ip;
                         return IRON_INTERP_ERROR;
@@ -5740,20 +6389,20 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
 
                 field_token = iron_read_u32_le(code + ip);
                 ip += 4;
-                value = iron_stack_pop(stack);
                 assembly = get_frame_assembly(frame);
                 field = resolve_runtime_field(thread, assembly, field_token);
-                if (!field || !field->declaring_type || (field->attrs & 0x0010) == 0) {
-                    IRON_ERROR_EXEC("Cannot resolve static field token 0x%08X", field_token);
+                if (!field || !field->declaring_type || (field->attrs & IRON_FIELD_STATIC) == 0) {
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, field_token);
                 }
 
+                /* The value stays on the evaluation stack, rooted, while the type initializer runs and allocates. */
                 init_result = iron_type_init_static(field->declaring_type, thread->exec_ctx);
                 if (!IRON_RESULT_OK(init_result)) {
                     frame->ip = ip;
                     return IRON_INTERP_EXCEPTION;
                 }
+                value = iron_stack_pop(stack);
 
                 field_address = iron_field_get_address(field, NULL);
                 if (!field_address) {
@@ -5762,18 +6411,13 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     return IRON_INTERP_ERROR;
                 }
 
-                if ((iron_size)field->offset > field->declaring_type->static_data_size || iron_type_storage_size(field->field_type) > field->declaring_type->static_data_size - field->offset) {
-                    IRON_ERROR_EXEC("Static field storage is too small: %s::%s offset=%u field_size=%zu storage_size=%u",
-                                    field->declaring_type->full_name ? field->declaring_type->full_name : "<unknown type>",
-                                    field->name ? field->name : "<unknown field>",
-                                    field->offset,
-                                    iron_type_storage_size(field->field_type),
-                                    field->declaring_type->static_data_size);
+                if ((iron_size)field->offset > field->declaring_type->static_data_size || iron_type_storage_size(iron_field_get_type(field)) > field->declaring_type->static_data_size - field->offset) {
+                    log_field_failure("Static field storage is too small", field_token, field, NULL);
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
                 }
 
-                if (!field->field_type || !store_storage_value(NULL, field_address, field->field_type, &value)) {
+                if (!iron_field_get_type(field) || !store_storage_value(NULL, field_address, iron_field_get_type(field), &value)) {
                     IRON_ERROR_EXEC("Failed to store static field token 0x%08X", field_token);
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
@@ -5786,6 +6430,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 iron_u32 field_token = iron_read_u32_le(code + ip);
                 iron_stack_value_t obj_val;
                 void *obj;
+                void *owner;
                 iron_assembly_t *assembly;
                 iron_runtime_field_t *field;
                 void *field_address;
@@ -5804,20 +6449,19 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 assembly = get_frame_assembly(frame);
                 field = resolve_runtime_field(thread, assembly, field_token);
                 if (!field) {
-                    IRON_ERROR_EXEC("Cannot resolve field token 0x%08X", field_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, field_token);
                 }
                 field = bind_runtime_field(obj, obj_val.type, field);
 
-                if (!instance_field_fits_object(obj, obj_val.type, field)) {
+                if (!instance_field_fits_object(thread->exec_ctx, &obj_val, obj, field, &owner)) {
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
                 }
 
                 field_address = (iron_u8 *)obj + field->offset;
                 IRON_TRACE_EXEC("ldfld: token=0x%08X field_type=0x%02X offset=%u obj=%p", field_token, field->element_type, field->offset, obj);
-                if (!field->field_type || !push_storage_value(thread->exec_ctx, stack, field_address, field->field_type)) {
+                if (!iron_field_get_type(field) || !push_storage_value(thread->exec_ctx, stack, field_address, iron_field_get_type(field))) {
                     IRON_ERROR_EXEC("Failed to load field token 0x%08X", field_token);
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
@@ -5831,6 +6475,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 iron_u32 field_token = iron_read_u32_le(code + ip);
                 iron_stack_value_t obj_val;
                 void *obj;
+                void *owner;
                 iron_assembly_t *assembly;
                 iron_runtime_field_t *field;
                 
@@ -5848,13 +6493,12 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 assembly = get_frame_assembly(frame);
                 field = resolve_runtime_field(thread, assembly, field_token);
                 if (!field) {
-                    IRON_ERROR_EXEC("Cannot resolve field token 0x%08X", field_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, field_token);
                 }
                 field = bind_runtime_field(obj, obj_val.type, field);
 
-                if (!instance_field_fits_object(obj, obj_val.type, field)) {
+                if (!instance_field_fits_object(thread->exec_ctx, &obj_val, obj, field, &owner)) {
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
                 }
@@ -5863,7 +6507,8 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                     iron_stack_value_t addr_val;
                     memset(&addr_val, 0, sizeof(addr_val));
                     addr_val.type = IRON_VAL_PTR;
-                    addr_val.value.ptr = (iron_u8 *)obj + field->offset;
+                    addr_val.value.interior.ptr = (iron_u8 *)obj + field->offset;
+                    addr_val.value.interior.owner = owner;
                     iron_stack_push(stack, addr_val);
                 }
             }
@@ -5875,6 +6520,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 iron_stack_value_t value_val;
                 iron_stack_value_t obj_val;
                 void *obj;
+                void *owner;
                 iron_assembly_t *assembly;
                 iron_runtime_field_t *field;
                 void *field_address;
@@ -5895,32 +6541,23 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
                 assembly = get_frame_assembly(frame);
                 field = resolve_runtime_field(thread, assembly, field_token);
                 if (!field) {
-                    IRON_ERROR_EXEC("Cannot resolve field token 0x%08X", field_token);
                     frame->ip = ip;
-                    return IRON_INTERP_ERROR;
+                    return throw_unresolved_token(thread, field_token);
                 }
                 field = bind_runtime_field(obj, obj_val.type, field);
 
-                if (!instance_field_fits_object(obj, obj_val.type, field)) {
+                if (!instance_field_fits_object(thread->exec_ctx, &obj_val, obj, field, &owner)) {
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
                 }
 
                 field_address = (iron_u8 *)obj + field->offset;
                 IRON_TRACE_EXEC("stfld: token=0x%08X field_type=0x%02X offset=%u value=%d obj=%p", field_token, field->element_type, field->offset, value_val.value.i32, obj);
-                if (!field->field_type || !store_storage_value(obj_val.type == IRON_VAL_OBJ ? obj : NULL, field_address, field->field_type, &value_val)) {
-                    iron_runtime_type_t *value_type;
-
-                    value_type = (value_val.type == IRON_VAL_OBJ || value_val.type == IRON_VAL_VALUETYPE) && value_val.value.obj
-                                     ? iron_managed_reference_get_type(thread->exec_ctx->domain, value_val.value.obj)
-                                     : NULL;
-                    IRON_ERROR_EXEC("Failed to store field token 0x%08X (%s::%s, field_type=%s, value_kind=%d, value_type=%s)",
-                                    field_token,
-                                    field->declaring_type && field->declaring_type->full_name ? field->declaring_type->full_name : "<unknown type>",
-                                    field->name ? field->name : "<unknown field>",
-                                    field->field_type && field->field_type->full_name ? field->field_type->full_name : "<unknown type>",
-                                    value_val.type,
-                                    value_type && value_type->full_name ? value_type->full_name : "<not an object>");
+                if (!iron_field_get_type(field) || !store_storage_value(obj_val.type == IRON_VAL_OBJ ? obj : NULL, field_address, iron_field_get_type(field), &value_val)) {
+                    log_field_failure("Failed to store field", field_token, field,
+                                      (value_val.type == IRON_VAL_OBJ || value_val.type == IRON_VAL_VALUETYPE) && value_val.value.obj
+                                          ? iron_managed_reference_get_type(thread->exec_ctx->domain, value_val.value.obj)
+                                          : NULL);
                     frame->ip = ip;
                     return IRON_INTERP_ERROR;
                 }
@@ -5950,11 +6587,13 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
 
         case IRON_CEE_RETHROW:
         {
-            /* Re-throw the current exception */
-            if (thread->exception_state.current_exception) {
-                thread->exception_state.is_rethrow = IRON_TRUE;
-            }
+            /* Raises the exception of the innermost catch handler executing in this frame; outside one it is invalid IL. */
             frame->ip = ip;
+            if (!frame->active_catch) {
+                return IRON_INTERP_ERROR;
+            }
+            thread->exception_state.current_exception = frame->active_catch->exception;
+            thread->exception_state.is_rethrow = IRON_TRUE;
             return IRON_INTERP_EXCEPTION;
         }
 
@@ -5983,11 +6622,11 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
 
             stack->size = frame->stack_base;
             thread->exception_state.current_exception = NULL;
+            iron_exec_end_catches(thread, target);
 
             if (frame->method && find_next_leave_finally(frame->method->body, leave_offset, target, 0, &finally_index)) {
                 if (!iron_exec_enter_finally(thread, finally_index, leave_offset, target, NULL)) {
-                    IRON_ERROR_EXEC("Failed to allocate finally continuation");
-                    return IRON_INTERP_ERROR;
+                    return iron_throw_out_of_memory(thread);
                 }
 
                 return IRON_INTERP_OK;
@@ -6078,6 +6717,10 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
             }
             frame->flags &= ~IRON_FRAME_FILTER;
             if (filter_result.value.i32 != 0) {
+                if (!iron_exec_enter_catch(thread, clause, thread->exception_state.current_exception)) {
+                    frame->ip = ip;
+                    return iron_throw_out_of_memory(thread);
+                }
                 memset(&exception_value, 0, sizeof(exception_value));
                 exception_value.type = IRON_VAL_OBJ;
                 exception_value.value.obj = thread->exception_state.current_exception;
@@ -6093,7 +6736,7 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
         }
 
         default:
-            /* Unimplemented opcode */
+            opcode_info = iron_opcode_info(opcode);
             IRON_ERROR_EXEC("Unimplemented opcode: 0x%04X (%s) at IP=%u",
                            opcode,
                            opcode_info ? opcode_info->name : "unknown",
@@ -6102,17 +6745,21 @@ iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
             return IRON_INTERP_ERROR;
     }
     
-    if (!iron_opcode_is_prefix(opcode)) {
+    /* A prefix applies to the one instruction after it (III.2). */
+    if (frame->prefix_pending && !iron_opcode_is_prefix(opcode)) {
+        frame->prefix_pending = IRON_FALSE;
         frame->unaligned_prefix = 0;
         frame->volatile_prefix = IRON_FALSE;
         frame->tail_prefix = IRON_FALSE;
         frame->readonly_prefix = IRON_FALSE;
-        frame->flags &= ~IRON_FRAME_TAIL_CALL;
-        frame->flags &= ~IRON_FRAME_CONSTRAINED;
+        frame->flags &= ~(iron_u32)(IRON_FRAME_TAIL_CALL | IRON_FRAME_CONSTRAINED);
         frame->constrained_type = NULL;
     }
 
     frame->ip = ip;
+    if (--budget != 0 && thread->owns_execution_lock) {
+        goto next_instruction;
+    }
     return IRON_INTERP_OK;
 }
 
@@ -6130,29 +6777,54 @@ void iron_throw(iron_thread_context_t *thread, iron_exception_t *ex)
     thread->exception_state.is_rethrow = IRON_FALSE;
 }
 
-static iron_exception_t *create_managed_exception(iron_exec_context_t *ctx, const char *type_name, const char *message)
+/* The instance constructor of type whose parameter_count parameters are all strings, the first named "message":
+ * (message) for every runtime-raised exception, (message, detail) where the exception records a detail such as
+ * TypeLoadException.TypeName. The name excludes constructors such as ArgumentNullException(paramName). */
+static iron_runtime_method_t *find_string_constructor(iron_runtime_type_t *type, const iron_runtime_type_t *string_type, iron_u32 parameter_count)
+{
+    iron_u32 index;
+    iron_u32 parameter;
+
+    for (index = 0; index < type->method_count; index++) {
+        iron_runtime_method_t *method = type->methods[index];
+
+        if (!method || !method->name || strcmp(method->name, ".ctor") != 0 || (method->attrs & IRON_METHOD_STATIC) != 0 ||
+            !IRON_RESULT_OK(iron_method_load_signature(method)) || method->param_count != parameter_count || !method->params ||
+            !method->params[0] || !method->params[0]->name || strcmp(method->params[0]->name, "message") != 0) {
+            continue;
+        }
+        for (parameter = 0; parameter < parameter_count && method->params[parameter] && method->params[parameter]->param_type == string_type; parameter++) {
+        }
+        if (parameter == parameter_count) {
+            return method;
+        }
+    }
+    return NULL;
+}
+
+/* The corlib exception type named type_name, or System.Exception when the corlib does not define it. */
+static iron_runtime_type_t *named_exception_type(iron_exec_context_t *ctx, const char *type_name)
 {
     iron_runtime_type_t *type;
-    iron_exception_t *exception;
-    iron_gc_handle_t *root;
-    iron_size payload_size;
 
     if (!ctx || !ctx->domain || !type_name) {
         return NULL;
     }
-
     type = iron_domain_find_type(ctx->domain, type_name);
-    if (!type) {
-        type = iron_domain_find_type(ctx->domain, "System.Exception");
-    }
-    if (!type) {
+    return type ? type : iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_EXCEPTION);
+}
+
+static iron_exception_t *create_managed_exception(iron_exec_context_t *ctx, iron_runtime_type_t *type, const char *message, const char *detail)
+{
+    iron_exception_t *exception;
+    iron_gc_handle_t *root;
+    iron_size payload_size;
+
+    if (!ctx || !ctx->domain || !type) {
         return NULL;
     }
 
     payload_size = type->instance_size;
-    if (payload_size < sizeof(iron_exception_t)) {
-        payload_size = sizeof(iron_exception_t);
-    }
     exception = (iron_exception_t *)iron_gc_alloc_object(&ctx->gc, type, payload_size);
     if (!exception) {
         return NULL;
@@ -6160,17 +6832,296 @@ static iron_exception_t *create_managed_exception(iron_exec_context_t *ctx, cons
 
     root = iron_gc_handle_alloc(&ctx->gc, exception, IRON_GC_HANDLE_NORMAL);
     if (message && root) {
+        iron_runtime_method_t *constructor;
         void *managed_message;
+        iron_gc_handle_t *message_root;
+        void *managed_detail;
 
+        constructor = detail ? find_string_constructor(type, iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_STRING), 2) : NULL;
+        if (!constructor) {
+            detail = NULL;
+            constructor = find_string_constructor(type, iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_STRING), 1);
+        }
         managed_message = iron_gc_alloc_string_utf8(ctx, message);
-        if (managed_message) {
-            iron_gc_write_barrier(exception, &exception->message, managed_message);
+        message_root = managed_message ? iron_gc_handle_alloc(&ctx->gc, managed_message, IRON_GC_HANDLE_NORMAL) : NULL;
+        managed_detail = detail && message_root ? iron_gc_alloc_string_utf8(ctx, detail) : NULL;
+        if (constructor && managed_message && message_root && (!detail || managed_detail)) {
+            iron_stack_value_t arguments[3];
+            iron_stack_value_t result;
+
+            /* The constructor runs as when managed code creates the exception (some keep their own message state). */
+            memset(arguments, 0, sizeof(arguments));
+            arguments[0].type = IRON_VAL_OBJ;
+            arguments[0].value.obj = exception;
+            arguments[1].type = IRON_VAL_OBJ;
+            arguments[1].value.obj = managed_message;
+            arguments[2].type = IRON_VAL_OBJ;
+            arguments[2].value.obj = managed_detail;
+            memset(&result, 0, sizeof(result));
+            result.type = IRON_VAL_VOID;
+            (void)iron_exec_method(ctx, constructor, arguments, detail ? 3 : 2, &result);
+        } else if (managed_message) {
+            iron_runtime_field_t *message_field;
+
+            /* Without a (string) constructor, the corlib's layout decides where System.Exception._message lives. */
+            message_field = iron_type_find_instance_field(type, "_message");
+            if (message_field) {
+                void **slot = (void **)((iron_u8 *)exception + message_field->offset);
+
+                memcpy(slot, &managed_message, sizeof(managed_message));
+                iron_gc_write_barrier(exception, slot, managed_message);
+            }
+        }
+        if (message_root) {
+            iron_gc_handle_free(&ctx->gc, message_root);
         }
     }
     if (root) {
         iron_gc_handle_free(&ctx->gc, root);
     }
     return exception;
+}
+
+iron_exception_t *iron_exec_wrap_type_initializer_failure(iron_thread_context_t *thread, iron_runtime_type_t *type)
+{
+    iron_exec_context_t *ctx;
+    iron_runtime_type_t *wrapper_type;
+    iron_runtime_method_t *constructor = NULL;
+    iron_exception_t *inner;
+    iron_exception_t *wrapper = NULL;
+    iron_gc_handle_t *inner_root;
+    iron_gc_handle_t *wrapper_root = NULL;
+    iron_gc_handle_t *name_root = NULL;
+    void *name;
+    iron_u32 index;
+
+    if (!thread || !thread->exec_ctx || !type || !thread->exception_state.current_exception) {
+        return NULL;
+    }
+    ctx = thread->exec_ctx;
+    wrapper_type = iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_TYPE_INITIALIZATION_EXCEPTION);
+    for (index = 0; wrapper_type && index < wrapper_type->method_count && !constructor; index++) {
+        iron_runtime_method_t *method = wrapper_type->methods[index];
+
+        if (method && method->name && strcmp(method->name, ".ctor") == 0 && (method->attrs & IRON_METHOD_STATIC) == 0 &&
+            IRON_RESULT_OK(iron_method_load_signature(method)) && method->param_count == 2 && method->params &&
+            method->params[0] && iron_type_is_well_known(method->params[0]->param_type, IRON_WELL_KNOWN_STRING) &&
+            method->params[1] && iron_type_is_well_known(method->params[1]->param_type, IRON_WELL_KNOWN_EXCEPTION)) {
+            constructor = method;
+        }
+    }
+    if (!constructor) {
+        return NULL;
+    }
+
+    /* The inner exception, the wrapper and the name stay rooted while the wrapper's constructor runs and allocates. */
+    inner = thread->exception_state.current_exception;
+    inner_root = iron_gc_handle_alloc(&ctx->gc, inner, IRON_GC_HANDLE_NORMAL);
+    thread->exception_state.current_exception = NULL;
+    wrapper = inner_root ? (iron_exception_t *)iron_gc_alloc_object(&ctx->gc, wrapper_type, wrapper_type->instance_size) : NULL;
+    wrapper_root = wrapper ? iron_gc_handle_alloc(&ctx->gc, wrapper, IRON_GC_HANDLE_NORMAL) : NULL;
+    name = NULL;
+    if (wrapper_root) {
+        iron_string_builder_t type_name;
+        char type_name_buffer[IRON_TYPE_NAME_BUFFER_SIZE];
+        const iron_runtime_type_t *definition;
+
+        /* TypeName is what .NET puts there: the TypeDef's namespace and name, so a generic instance gives its
+         * definition's "NS.G`1" and a nested type its own name only ("Nested"; C# gives nested TypeDefs no namespace). */
+        definition = type->generic_definition ? type->generic_definition : type;
+        iron_sb_init_buffer(&type_name, ctx->allocator, type_name_buffer, sizeof(type_name_buffer));
+        if (!definition->declaring_type && definition->namespace_ && definition->namespace_[0] != '\0') {
+            iron_sb_append_cstr(&type_name, definition->namespace_);
+            iron_sb_append_char(&type_name, '.');
+        }
+        iron_sb_append_cstr(&type_name, definition->name ? definition->name : "");
+        name = type_name.failed ? NULL : iron_gc_alloc_string_utf8(ctx, type_name.data);
+        iron_sb_destroy(&type_name);
+    }
+    name_root = name ? iron_gc_handle_alloc(&ctx->gc, name, IRON_GC_HANDLE_NORMAL) : NULL;
+    if (name_root) {
+        iron_stack_value_t arguments[3];
+        iron_stack_value_t result;
+
+        memset(arguments, 0, sizeof(arguments));
+        arguments[0].type = IRON_VAL_OBJ;
+        arguments[0].value.obj = wrapper;
+        arguments[1].type = IRON_VAL_OBJ;
+        arguments[1].value.obj = name;
+        arguments[2].type = IRON_VAL_OBJ;
+        arguments[2].value.obj = inner;
+        memset(&result, 0, sizeof(result));
+        result.type = IRON_VAL_VOID;
+        if (!IRON_RESULT_OK(iron_exec_method(ctx, constructor, arguments, 3, &result))) {
+            wrapper = NULL;
+        }
+    } else {
+        wrapper = NULL;
+    }
+    if (!wrapper) {
+        thread->exception_state.current_exception = inner;
+    }
+    if (name_root) {
+        iron_gc_handle_free(&ctx->gc, name_root);
+    }
+    if (wrapper_root) {
+        iron_gc_handle_free(&ctx->gc, wrapper_root);
+    }
+    if (inner_root) {
+        iron_gc_handle_free(&ctx->gc, inner_root);
+    }
+    return wrapper;
+}
+
+static iron_bool throw_new_exception(iron_thread_context_t *thread, iron_runtime_type_t *type, const char *message, const char *detail)
+{
+    iron_exception_t *exception;
+
+    exception = thread ? create_managed_exception(thread->exec_ctx, type, message, detail) : NULL;
+    if (!exception) {
+        return IRON_FALSE;
+    }
+    iron_throw(thread, exception);
+    return IRON_TRUE;
+}
+
+iron_bool iron_throw_new(iron_thread_context_t *thread, const char *type_name, const char *message)
+{
+    return thread && throw_new_exception(thread, named_exception_type(thread->exec_ctx, type_name), message, NULL);
+}
+
+iron_bool iron_throw_new_type(iron_thread_context_t *thread, iron_runtime_type_t *type, const char *message)
+{
+    return throw_new_exception(thread, type, message, NULL);
+}
+
+/* Writes "Namespace.Type.Member", "Namespace.Type" or the member name for a token of the current method's assembly. */
+static void describe_token(iron_assembly_t *assembly, iron_token_t token, char *text, iron_size size)
+{
+    const iron_metadata_t *metadata;
+    const char *namespace_;
+    const char *type_name;
+    const char *member_name;
+    iron_token_t parent;
+
+    snprintf(text, size, "token 0x%08X", token);
+    if (!assembly) {
+        return;
+    }
+    metadata = &assembly->metadata;
+    namespace_ = NULL;
+    type_name = NULL;
+    member_name = NULL;
+    switch (IRON_TOKEN_TABLE(token)) {
+        case IRON_TABLE_MEMBER_REF: {
+            iron_member_ref_row_t row;
+
+            if (!IRON_RESULT_OK(iron_metadata_read_row(metadata, token, &row))) {
+                return;
+            }
+            member_name = iron_metadata_get_string(metadata, row.name);
+            parent = iron_metadata_decode_coded(metadata, IRON_CODED_MEMBER_REF_PARENT, row.class_);
+            if (!IRON_RESULT_OK(iron_metadata_get_type_name(metadata, parent, &namespace_, &type_name))) {
+                type_name = NULL;
+            }
+            break;
+        }
+        case IRON_TABLE_METHOD_DEF: {
+            iron_method_def_row_t row;
+
+            if (IRON_RESULT_OK(iron_metadata_read_row(metadata, token, &row))) {
+                member_name = iron_metadata_get_string(metadata, row.name);
+            }
+            break;
+        }
+        case IRON_TABLE_FIELD: {
+            iron_field_row_t row;
+
+            if (IRON_RESULT_OK(iron_metadata_read_row(metadata, token, &row))) {
+                member_name = iron_metadata_get_string(metadata, row.name);
+            }
+            break;
+        }
+        case IRON_TABLE_TYPE_DEF:
+        case IRON_TABLE_TYPE_REF:
+            if (!IRON_RESULT_OK(iron_metadata_get_type_name(metadata, token, &namespace_, &type_name))) {
+                type_name = NULL;
+            }
+            break;
+        default:
+            return;
+    }
+
+    if (type_name && member_name) {
+        snprintf(text, size, "%s%s%s.%s", namespace_ && namespace_[0] ? namespace_ : "", namespace_ && namespace_[0] ? "." : "", type_name, member_name);
+    } else if (type_name) {
+        snprintf(text, size, "%s%s%s", namespace_ && namespace_[0] ? namespace_ : "", namespace_ && namespace_[0] ? "." : "", type_name);
+    } else if (member_name) {
+        snprintf(text, size, "%s", member_name);
+    }
+}
+
+iron_interp_result_t iron_throw_out_of_memory(iron_thread_context_t *thread)
+{
+    if (thread && thread->exec_ctx) {
+        thread->exec_ctx->gc.allocation_failed = IRON_FALSE;
+    }
+    return iron_throw_new(thread, "System.OutOfMemoryException", "Exception of type 'System.OutOfMemoryException' was thrown.") ? IRON_INTERP_EXCEPTION
+                                                                                                                                     : IRON_INTERP_ERROR;
+}
+
+/* A token that does not resolve is reported the way .NET does when it binds code: MissingMethodException,
+ * MissingFieldException or TypeLoadException, naming the member (without its signature). */
+static iron_interp_result_t throw_unresolved_token(iron_thread_context_t *thread, iron_token_t token)
+{
+    iron_assembly_t *assembly;
+    const char *exception_type;
+    const char *lead;
+    char name[IRON_INTERNAL_CALL_KEY_SIZE];
+    char message[IRON_INTERNAL_CALL_KEY_SIZE + 64];
+
+    assembly = thread && thread->current_frame && thread->current_frame->method && thread->current_frame->method->declaring_type &&
+               thread->current_frame->method->declaring_type->module ? thread->current_frame->method->declaring_type->module->assembly : NULL;
+    describe_token(assembly, token, name, sizeof(name));
+
+    exception_type = "System.MissingMethodException";
+    lead = "Method not found:";
+    switch (IRON_TOKEN_TABLE(token)) {
+        case IRON_TABLE_FIELD:
+            exception_type = "System.MissingFieldException";
+            lead = "Field not found:";
+            break;
+        case IRON_TABLE_MEMBER_REF: {
+            iron_member_ref_row_t row;
+            const iron_u8 *signature;
+            iron_u32 signature_size;
+
+            /* ECMA-335 II.23.2.4: a field signature starts with FIELD (0x06). */
+            if (assembly && IRON_RESULT_OK(iron_metadata_read_row(&assembly->metadata, token, &row)) &&
+                IRON_RESULT_OK(iron_metadata_get_blob(&assembly->metadata, row.signature, &signature, &signature_size)) && signature_size > 0 &&
+                signature[0] == IRON_CALL_FIELD) {
+                exception_type = "System.MissingFieldException";
+                lead = "Field not found:";
+            }
+            break;
+        }
+        case IRON_TABLE_TYPE_DEF:
+        case IRON_TABLE_TYPE_REF:
+        case IRON_TABLE_TYPE_SPEC:
+            exception_type = "System.TypeLoadException";
+            lead = "Could not load type";
+            break;
+        default:
+            break;
+    }
+
+    snprintf(message, sizeof(message), "%s '%s'.", lead, name);
+    IRON_ERROR_EXEC("Cannot resolve token 0x%08X: %s", token, message);
+    /* A TypeLoadException also records the type name (its (message, typeName) constructor sets TypeName). */
+    return throw_new_exception(thread, named_exception_type(thread->exec_ctx, exception_type), message,
+                               strcmp(exception_type, "System.TypeLoadException") == 0 ? name : NULL)
+               ? IRON_INTERP_EXCEPTION
+               : IRON_INTERP_ERROR;
 }
 
 void iron_throw_null_reference(iron_thread_context_t *thread)
@@ -6180,7 +7131,7 @@ void iron_throw_null_reference(iron_thread_context_t *thread)
         return;
     }
 
-    iron_throw(thread, create_managed_exception(thread->exec_ctx, "System.NullReferenceException", "Object reference not set to an instance of an object."));
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.NullReferenceException"), "Object reference not set to an instance of an object.", NULL));
 }
 
 void iron_throw_index_out_of_range(iron_thread_context_t *thread)
@@ -6190,7 +7141,31 @@ void iron_throw_index_out_of_range(iron_thread_context_t *thread)
         return;
     }
 
-    iron_throw(thread, create_managed_exception(thread->exec_ctx, "System.IndexOutOfRangeException", "Index was outside the bounds of the array."));
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.IndexOutOfRangeException"), "Index was outside the bounds of the array.", NULL));
+}
+
+void iron_throw_cast_failure(iron_thread_context_t *thread, const iron_runtime_type_t *source, const iron_runtime_type_t *target)
+{
+    iron_string_builder_t message;
+    char buffer[IRON_TYPE_NAME_BUFFER_SIZE];
+
+    if (!thread || !thread->exec_ctx || !source || !target) {
+        iron_throw_invalid_cast(thread);
+        return;
+    }
+    iron_sb_init_buffer(&message, thread->exec_ctx->allocator, buffer, sizeof(buffer));
+    iron_sb_append_cstr(&message, "Unable to cast object of type '");
+    iron_type_append_name(&message, source, IRON_TYPE_NAME_CAST);
+    iron_sb_append_cstr(&message, "' to type '");
+    iron_type_append_name(&message, target, IRON_TYPE_NAME_CAST);
+    iron_sb_append_cstr(&message, "'.");
+    if (message.failed) {
+        iron_sb_destroy(&message);
+        iron_throw_invalid_cast(thread);
+        return;
+    }
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.InvalidCastException"), message.data, NULL));
+    iron_sb_destroy(&message);
 }
 
 void iron_throw_invalid_cast(iron_thread_context_t *thread)
@@ -6200,7 +7175,7 @@ void iron_throw_invalid_cast(iron_thread_context_t *thread)
         return;
     }
 
-    iron_throw(thread, create_managed_exception(thread->exec_ctx, "System.InvalidCastException", "Specified cast is not valid."));
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.InvalidCastException"), "Specified cast is not valid.", NULL));
 }
 
 void iron_throw_overflow(iron_thread_context_t *thread)
@@ -6210,7 +7185,7 @@ void iron_throw_overflow(iron_thread_context_t *thread)
         return;
     }
 
-    iron_throw(thread, create_managed_exception(thread->exec_ctx, "System.OverflowException", "Arithmetic operation resulted in an overflow."));
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.OverflowException"), "Arithmetic operation resulted in an overflow.", NULL));
 }
 
 void iron_throw_arithmetic(iron_thread_context_t *thread)
@@ -6220,7 +7195,7 @@ void iron_throw_arithmetic(iron_thread_context_t *thread)
         return;
     }
 
-    iron_throw(thread, create_managed_exception(thread->exec_ctx, "System.ArithmeticException", "Floating-point value is not finite."));
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.ArithmeticException"), "Floating-point value is not finite.", NULL));
 }
 
 void iron_throw_divide_by_zero(iron_thread_context_t *thread)
@@ -6230,73 +7205,69 @@ void iron_throw_divide_by_zero(iron_thread_context_t *thread)
         return;
     }
 
-    iron_throw(thread, create_managed_exception(thread->exec_ctx, "System.DivideByZeroException", "Attempted to divide by zero."));
+    iron_throw(thread, create_managed_exception(thread->exec_ctx, named_exception_type(thread->exec_ctx, "System.DivideByZeroException"), "Attempted to divide by zero.", NULL));
 }
+
+/* Runtime error codes that managed code observes as exceptions, with the message .NET uses when the runtime's own
+ * description is not that message (NULL keeps the runtime's). Codes absent here are failures of the runtime itself. */
+static const struct {
+    iron_error_t error;
+    const char *exception_type;
+    const char *message;
+} g_error_exceptions[] = {
+    { IRON_ERR_NULL_REFERENCE, "System.NullReferenceException", NULL },
+    { IRON_ERR_INDEX_OUT_OF_RANGE, "System.IndexOutOfRangeException", NULL },
+    { IRON_ERR_INVALID_CAST, "System.InvalidCastException", NULL },
+    { IRON_ERR_ARRAY_RANK, "System.RankException", NULL },
+    { IRON_ERR_DIVIDE_BY_ZERO, "System.DivideByZeroException", NULL },
+    { IRON_ERR_ARITHMETIC_OVERFLOW, "System.OverflowException", NULL },
+    { IRON_ERR_BUFFER_OVERFLOW, "System.OverflowException", NULL },
+    { IRON_ERR_OUT_OF_MEMORY, "System.OutOfMemoryException", NULL },
+    { IRON_ERR_INVALID_ARGUMENT, "System.ArgumentException", NULL },
+    { IRON_ERR_INVALID_GENERIC_ARGS, "System.ArgumentException", NULL },
+    { IRON_ERR_CONSTRAINT_VIOLATION, "System.ArgumentException", NULL },
+    { IRON_ERR_ARGUMENT_NULL, "System.ArgumentNullException", NULL },
+    { IRON_ERR_ARGUMENT_OUT_OF_RANGE, "System.ArgumentOutOfRangeException", NULL },
+    { IRON_ERR_INVALID_STATE, "System.InvalidOperationException", NULL },
+    { IRON_ERR_NOT_IMPLEMENTED, "System.NotImplementedException", NULL },
+    { IRON_ERR_TYPE_NOT_FOUND, "System.TypeLoadException", NULL },
+    { IRON_ERR_INVALID_TYPE, "System.TypeLoadException", NULL },
+    { IRON_ERR_METHOD_NOT_FOUND, "System.MissingMethodException", NULL },
+    { IRON_ERR_FIELD_NOT_FOUND, "System.MissingFieldException", NULL },
+    { IRON_ERR_INVALID_PROGRAM, "System.InvalidProgramException", NULL },
+    { IRON_ERR_INVALID_OPCODE, "System.InvalidProgramException", NULL },
+    { IRON_ERR_STACK_UNDERFLOW, "System.InvalidProgramException", NULL },
+    { IRON_ERR_MUTEX_ERROR, "System.Threading.SynchronizationLockException", "Object synchronization method was called from an unsynchronized block of code." },
+    { IRON_ERR_INVALID_METADATA, "System.BadImageFormatException", NULL },
+    { IRON_ERR_INVALID_SIGNATURE, "System.BadImageFormatException", NULL },
+    { IRON_ERR_INVALID_TOKEN, "System.BadImageFormatException", NULL },
+    { IRON_ERR_INVALID_BLOB, "System.BadImageFormatException", NULL },
+};
 
 static iron_result_t convert_managed_call_error(iron_thread_context_t *thread, iron_result_t result)
 {
     const char *exception_type;
-    iron_exception_t *exception;
+    const char *message;
+    iron_size index;
 
     if (IRON_RESULT_OK(result) || result.error == IRON_ERR_EXCEPTION) {
         return result;
     }
 
     exception_type = NULL;
-    switch (result.error) {
-        case IRON_ERR_NULL_REFERENCE:
-            exception_type = "System.NullReferenceException";
+    message = result.message ? result.message : iron_error_str(result.error);
+    for (index = 0; index < sizeof(g_error_exceptions) / sizeof(g_error_exceptions[0]); index++) {
+        if (g_error_exceptions[index].error == result.error) {
+            exception_type = g_error_exceptions[index].exception_type;
+            if (g_error_exceptions[index].message) {
+                message = g_error_exceptions[index].message;
+            }
             break;
-        case IRON_ERR_INDEX_OUT_OF_RANGE:
-            exception_type = "System.IndexOutOfRangeException";
-            break;
-        case IRON_ERR_INVALID_CAST:
-            exception_type = "System.InvalidCastException";
-            break;
-        case IRON_ERR_ARRAY_RANK:
-            exception_type = "System.RankException";
-            break;
-        case IRON_ERR_DIVIDE_BY_ZERO:
-            exception_type = "System.DivideByZeroException";
-            break;
-        case IRON_ERR_ARITHMETIC_OVERFLOW:
-        case IRON_ERR_BUFFER_OVERFLOW:
-            exception_type = "System.OverflowException";
-            break;
-        case IRON_ERR_OUT_OF_MEMORY:
-            exception_type = "System.OutOfMemoryException";
-            break;
-        case IRON_ERR_INVALID_ARGUMENT:
-        case IRON_ERR_INVALID_GENERIC_ARGS:
-        case IRON_ERR_CONSTRAINT_VIOLATION:
-            exception_type = "System.ArgumentException";
-            break;
-        case IRON_ERR_ARGUMENT_NULL:
-            exception_type = "System.ArgumentNullException";
-            break;
-        case IRON_ERR_ARGUMENT_OUT_OF_RANGE:
-            exception_type = "System.ArgumentOutOfRangeException";
-            break;
-        case IRON_ERR_INVALID_STATE:
-            exception_type = "System.InvalidOperationException";
-            break;
-        case IRON_ERR_NOT_IMPLEMENTED:
-            exception_type = "System.NotImplementedException";
-            break;
-        default:
-            return result;
+        }
     }
-
-    if (!thread || !thread->exec_ctx) {
+    if (!exception_type || !iron_throw_new(thread, exception_type, message)) {
         return result;
     }
-
-    exception = create_managed_exception(thread->exec_ctx, exception_type, result.message ? result.message : iron_error_str(result.error));
-    if (!exception) {
-        return result;
-    }
-
-    iron_throw(thread, exception);
     return IRON_ERROR(IRON_ERR_EXCEPTION, "Managed call threw an exception");
 }
 
@@ -6435,7 +7406,7 @@ iron_result_t iron_exec_entry_point(iron_exec_context_t *ctx,
         void *string_array = NULL;
         iron_runtime_type_t *string_type;
 
-        string_type = iron_domain_find_type(ctx->domain, "System.String");
+        string_type = iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_STRING);
         if (!string_type) {
             return IRON_ERROR(IRON_ERR_TYPE_NOT_FOUND, "System.String is not loaded");
         }
@@ -6446,7 +7417,13 @@ iron_result_t iron_exec_entry_point(iron_exec_context_t *ctx,
             if (string_array) {
                 int i;
                 void **str_ptrs;
-                
+                iron_gc_handle_t *array_handle;
+
+                /* Each string allocation can collect; the array is in no frame yet. */
+                array_handle = iron_gc_handle_alloc(&ctx->gc, string_array, IRON_GC_HANDLE_NORMAL);
+                if (!array_handle) {
+                    return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to root the entry-point argument array");
+                }
                 str_ptrs = (void **)iron_array_get_data(string_array);
                 
                 /* Create string objects for each argument */
@@ -6457,6 +7434,7 @@ iron_result_t iron_exec_entry_point(iron_exec_context_t *ctx,
                         str_obj = iron_gc_alloc_string_utf8(ctx, args[i]);
 
                         if (!str_obj) {
+                            iron_gc_handle_free(&ctx->gc, array_handle);
                             return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate entry-point argument");
                         }
 
@@ -6466,6 +7444,7 @@ iron_result_t iron_exec_entry_point(iron_exec_context_t *ctx,
                         str_ptrs[i] = NULL;
                     }
                 }
+                iron_gc_handle_free(&ctx->gc, array_handle);
             }
         } else {
             /* Create empty string array */
@@ -6483,6 +7462,15 @@ iron_result_t iron_exec_entry_point(iron_exec_context_t *ctx,
     } else {
         /* Main() with no args */
         result = iron_exec_method(ctx, entry_point, NULL, 0, &ret_val);
+    }
+
+    if (result.error == IRON_ERR_EXCEPTION) {
+        iron_thread_context_t *thread;
+
+        thread = iron_exec_get_current_thread(ctx);
+        if (thread && thread->exception_state.current_exception) {
+            iron_exec_fail_unhandled(thread, thread->exception_state.current_exception);
+        }
     }
 
     if (IRON_RESULT_OK(result)) {
@@ -6549,7 +7537,7 @@ static iron_bool signature_append_type(const iron_metadata_t *metadata,
     const char *managed_name;
     iron_result_t parse_result;
 
-    if (depth >= 64 || !reader) {
+    if (depth >= IRON_SIGNATURE_MAX_DEPTH || !reader) {
         return IRON_FALSE;
     }
 
@@ -6707,12 +7695,12 @@ static iron_bool signature_append_type(const iron_metadata_t *metadata,
     }
 }
 
-/* Build a deterministic internal-call key from an ECMA-335 method signature. */
-static void build_signature_string_with_metadata(const iron_metadata_t *metadata,
-                                                 const iron_u8 *signature_data,
-                                                 iron_u32 signature_size,
-                                                 char *output,
-                                                 iron_u32 output_size)
+/* Writes the parameter list of an ECMA-335 method signature in internal-call key form; IRON_FALSE when it cannot be decoded or does not fit. */
+static iron_bool build_signature_string_with_metadata(const iron_metadata_t *metadata,
+                                                     const iron_u8 *signature_data,
+                                                     iron_u32 signature_size,
+                                                     char *output,
+                                                     iron_u32 output_size)
 {
     iron_sig_reader_t reader;
     iron_call_conv_t calling_convention;
@@ -6724,16 +7712,16 @@ static void build_signature_string_with_metadata(const iron_metadata_t *metadata
     iron_u32 return_written;
 
     if (!output || output_size == 0) {
-        return;
+        return IRON_FALSE;
     }
     output[0] = '\0';
     if (!metadata || !signature_data || signature_size == 0) {
-        return;
+        return IRON_FALSE;
     }
 
     iron_sig_init(&reader, signature_data, signature_size);
     if (!IRON_RESULT_OK(iron_sig_read_method_header(&reader, &calling_convention, &generic_param_count, &parameter_count))) {
-        return;
+        return IRON_FALSE;
     }
     (void)calling_convention;
     (void)generic_param_count;
@@ -6741,7 +7729,7 @@ static void build_signature_string_with_metadata(const iron_metadata_t *metadata
     return_written = 0;
     return_type[0] = '\0';
     if (!signature_append_type(metadata, &reader, return_type, sizeof(return_type), &return_written, 0)) {
-        return;
+        return IRON_FALSE;
     }
 
     written = 0;
@@ -6749,16 +7737,30 @@ static void build_signature_string_with_metadata(const iron_metadata_t *metadata
         if ((parameter_index > 0 && !signature_append_text(output, output_size, &written, ",")) ||
             !signature_append_type(metadata, &reader, output, output_size, &written, 0)) {
             output[0] = '\0';
-            return;
+            return IRON_FALSE;
         }
     }
+    return IRON_TRUE;
+}
+
+/* Internal calls are registered as "Namespace.Type::Method(ParamType,...)"; IRON_FALSE when the key does not fit. */
+static iron_bool format_internal_call_key(char *key, iron_size key_size, const char *namespace_, const char *type_name, const char *method_name, const char *signature)
+{
+    int written;
+
+    if (namespace_ && namespace_[0]) {
+        written = snprintf(key, key_size, "%s.%s::%s(%s)", namespace_, type_name, method_name, signature);
+    } else {
+        written = snprintf(key, key_size, "%s::%s(%s)", type_name, method_name, signature);
+    }
+    return written >= 0 && (iron_size)written < key_size;
 }
 
 /* Resolve a method token (MethodDef or MemberRef) to a runtime method */
-static iron_result_t resolve_method_token(iron_thread_context_t *thread,
-                                          iron_u32 token,
-                                          iron_runtime_method_t **out_method,
-                                          iron_assembly_t **out_assembly)
+static iron_result_t resolve_method_token_uncached(iron_thread_context_t *thread,
+                                                   iron_u32 token,
+                                                   iron_runtime_method_t **out_method,
+                                                   iron_assembly_t **out_assembly)
 {
     iron_exec_context_t *ctx;
     iron_assembly_t *assembly = NULL;
@@ -6973,49 +7975,31 @@ static iron_result_t resolve_method_token(iron_thread_context_t *thread,
         
         /* Build full type name for internal call lookup */
         if (type_name && method_name) {
-            char full_type_name[256];
             iron_internal_call_fn icall = NULL;
             const char *key_ptr;
-            char key[600];
+            char key[IRON_INTERNAL_CALL_KEY_SIZE];
             iron_u32 param_count = 0;
             const iron_u8 *sig_data = NULL;
             iron_u32 sig_size = 0;
-            
-            if (type_namespace && type_namespace[0]) {
-                snprintf(full_type_name, sizeof(full_type_name), "%s.%s", type_namespace, type_name);
-            } else {
-                snprintf(full_type_name, sizeof(full_type_name), "%s", type_name);
-            }
             
             /* Get signature from blob and build signature string using metadata */
             if (member_ref.signature > 0) {
                 res = iron_metadata_get_blob(&assembly->metadata, member_ref.signature,
                                               &sig_data, &sig_size);
                 if (IRON_RESULT_OK(res)) {
-                    char sig_str[512];
+                    char sig_str[IRON_INTERNAL_CALL_SIGNATURE_SIZE];
                     param_count = get_method_param_count_from_sig(sig_data, sig_size);
-                    build_signature_string_with_metadata(&assembly->metadata, sig_data, sig_size, sig_str, sizeof(sig_str));
                     
                     /* Try with parsed signature first */
-                    snprintf(key, sizeof(key), "%s::%s(%s)", full_type_name, method_name, sig_str);
-                    IRON_DEBUG_EXEC("Looking up internal call: %s (sig_size=%u, bytes: %02X %02X %02X %02X)", 
-                                   key, sig_size, 
-                                   sig_size > 0 ? sig_data[0] : 0,
-                                   sig_size > 1 ? sig_data[1] : 0,
-                                   sig_size > 2 ? sig_data[2] : 0,
-                                   sig_size > 3 ? sig_data[3] : 0);
-                    key_ptr = iron_intern_cstr(&ctx->domain->interner, key);
-                    if (!iron_hashmap_get(&ctx->internal_calls, &key_ptr, &icall)) {
-                        /* Fallback: try with empty signature */
-                        snprintf(key, sizeof(key), "%s::%s()", full_type_name, method_name);
-                        IRON_DEBUG_EXEC("Fallback lookup: %s", key);
+                    if (build_signature_string_with_metadata(&assembly->metadata, sig_data, sig_size, sig_str, sizeof(sig_str)) &&
+                        format_internal_call_key(key, sizeof(key), type_namespace, type_name, method_name, sig_str)) {
+                        IRON_DEBUG_EXEC("Looking up internal call: %s", key);
                         key_ptr = iron_intern_cstr(&ctx->domain->interner, key);
                         iron_hashmap_get(&ctx->internal_calls, &key_ptr, &icall);
                     }
                 }
-            } else {
+            } else if (format_internal_call_key(key, sizeof(key), type_namespace, type_name, method_name, "")) {
                 /* No signature - try empty */
-                snprintf(key, sizeof(key), "%s::%s()", full_type_name, method_name);
                 key_ptr = iron_intern_cstr(&ctx->domain->interner, key);
                 iron_hashmap_get(&ctx->internal_calls, &key_ptr, &icall);
             }
@@ -7024,7 +8008,7 @@ static iron_result_t resolve_method_token(iron_thread_context_t *thread,
                 iron_bool is_static;
 
                 if (resolved_definition) {
-                    resolved_definition->internal_call = (iron_method_invoke_fn)(void *)icall;
+                    resolved_definition->internal_call = icall;
                     *out_method = resolved_definition;
                     update_method_assembly(*out_method, out_assembly);
                     return IRON_SUCCESS;
@@ -7039,8 +8023,8 @@ static iron_result_t resolve_method_token(iron_thread_context_t *thread,
                 return IRON_SUCCESS;
             } else {
                 /* Log unresolved method with full details */
-                IRON_WARN_EXEC("Unresolved method: %s::%s (token 0x%08X, params=%u)",
-                              full_type_name, method_name, token, param_count);
+                IRON_WARN_EXEC("Unresolved method: %s%s%s::%s (token 0x%08X, params=%u)",
+                              type_namespace ? type_namespace : "", type_namespace && type_namespace[0] ? "." : "", type_name, method_name, token, param_count);
             }
         }
         
@@ -7050,13 +8034,43 @@ static iron_result_t resolve_method_token(iron_thread_context_t *thread,
     return IRON_ERROR(IRON_ERR_INVALID_TOKEN, "Unsupported method token type");
 }
 
+/* resolve_method_token_uncached, cached per calling method (token_cache.h). */
+static iron_result_t resolve_method_token(iron_thread_context_t *thread,
+                                          iron_u32 token,
+                                          iron_runtime_method_t **out_method,
+                                          iron_assembly_t **out_assembly)
+{
+    iron_runtime_method_t *caller = thread && thread->current_frame ? thread->current_frame->method : NULL;
+    const iron_token_cache_entry_t *entry = caller ? iron_token_cache_find(caller->token_cache, token, IRON_TOKEN_CACHE_METHOD) : NULL;
+    iron_assembly_t *assembly = NULL;
+    iron_result_t result;
+
+    if (entry && out_method) {
+        *out_method = (iron_runtime_method_t *)entry->value;
+        if (out_assembly) {
+            *out_assembly = entry->assembly;
+        }
+        return IRON_SUCCESS;
+    }
+    result = resolve_method_token_uncached(thread, token, out_method, &assembly);
+    if (out_assembly) {
+        *out_assembly = assembly;
+    }
+    if (IRON_RESULT_OK(result) && out_method && *out_method) {
+        if (caller) {
+            iron_token_cache_store(&caller->token_cache, token, IRON_TOKEN_CACHE_METHOD, *out_method, assembly);
+        }
+    }
+    return result;
+}
+
 static iron_result_t allocate_array_for_constructor(iron_exec_context_t *ctx,
                                                     iron_eval_stack_t *stack,
                                                     iron_runtime_method_t *method,
                                                     void **array)
 {
-    iron_u32 lengths[32];
-    iron_i32 lower_bounds[32];
+    iron_u32 lengths[IRON_ARRAY_MAX_RANK];
+    iron_i32 lower_bounds[IRON_ARRAY_MAX_RANK];
     iron_u32 first_argument;
     iron_u32 rank;
     iron_u32 dimension;
@@ -7070,7 +8084,7 @@ static iron_result_t allocate_array_for_constructor(iron_exec_context_t *ctx,
 
     rank = method->declaring_type->array_rank;
     has_explicit_lower_bounds = method->param_count == rank * 2U;
-    if (rank == 0 || rank > 32 || (!has_explicit_lower_bounds && method->param_count != rank) || stack->size < method->param_count) {
+    if (rank == 0 || rank > IRON_ARRAY_MAX_RANK || (!has_explicit_lower_bounds && method->param_count != rank) || stack->size < method->param_count) {
         return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Multidimensional array constructor signature does not match its rank");
     }
 
@@ -7111,133 +8125,6 @@ static iron_result_t allocate_array_for_constructor(iron_exec_context_t *ctx,
     return IRON_SUCCESS;
 }
 
-typedef struct iron_call_argument_roots {
-    iron_gc_handle_t **handles;
-    iron_u32 count;
-} iron_call_argument_roots_t;
-
-static void *get_call_argument_managed_owner(iron_exec_context_t *ctx, const iron_stack_value_t *argument)
-{
-    const void *address;
-
-    if (!ctx || !argument) {
-        return NULL;
-    }
-
-    address = NULL;
-    switch (argument->type) {
-        case IRON_VAL_OBJ:
-        case IRON_VAL_VALUETYPE:
-            address = argument->value.obj;
-            break;
-        case IRON_VAL_PTR:
-            address = argument->value.ptr;
-            break;
-        case IRON_VAL_BYREF:
-            address = argument->value.byref.ptr;
-            break;
-        case IRON_VAL_TYPEDREF:
-            address = argument->value.typedref.ptr;
-            break;
-        default:
-            break;
-    }
-
-    return iron_gc_find_containing_object(&ctx->gc, address);
-}
-
-static void release_call_argument_roots(iron_exec_context_t *ctx, iron_call_argument_roots_t *roots)
-{
-    iron_u32 index;
-
-    if (!ctx || !roots) {
-        return;
-    }
-
-    for (index = 0; index < roots->count; index++) {
-        if (roots->handles[index]) {
-            iron_gc_handle_free(&ctx->gc, roots->handles[index]);
-        }
-    }
-
-    if (roots->handles) {
-        iron_free(ctx->allocator, roots->handles, (iron_size)roots->count * sizeof(*roots->handles));
-    }
-    memset(roots, 0, sizeof(*roots));
-}
-
-static iron_result_t root_call_arguments(iron_exec_context_t *ctx,
-                                         const iron_stack_value_t *arguments,
-                                         iron_u32 argument_count,
-                                         iron_call_argument_roots_t *roots)
-{
-    iron_u32 index;
-
-    if (!ctx || !roots || (argument_count != 0 && !arguments)) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid call argument root state");
-    }
-
-    memset(roots, 0, sizeof(*roots));
-    if (argument_count == 0) {
-        return IRON_SUCCESS;
-    }
-    if ((iron_size)argument_count > ((iron_size)-1) / sizeof(*roots->handles)) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Call argument root table is too large");
-    }
-
-    roots->handles = (iron_gc_handle_t **)iron_alloc(ctx->allocator, (iron_size)argument_count * sizeof(*roots->handles));
-    if (!roots->handles) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate call argument roots");
-    }
-    roots->count = argument_count;
-    memset(roots->handles, 0, (iron_size)argument_count * sizeof(*roots->handles));
-
-    for (index = 0; index < argument_count; index++) {
-        void *object;
-
-        object = get_call_argument_managed_owner(ctx, &arguments[index]);
-        if (!object) {
-            continue;
-        }
-
-        roots->handles[index] = iron_gc_handle_alloc(&ctx->gc, object, IRON_GC_HANDLE_NORMAL);
-        if (!roots->handles[index]) {
-            release_call_argument_roots(ctx, roots);
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to root a managed call argument");
-        }
-    }
-
-    return IRON_SUCCESS;
-}
-
-static iron_result_t update_call_argument_root(iron_exec_context_t *ctx,
-                                               iron_call_argument_roots_t *roots,
-                                               iron_u32 argument_index,
-                                               const iron_stack_value_t *argument)
-{
-    void *object;
-
-    if (!ctx || !roots || !argument || argument_index >= roots->count) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid call argument root update");
-    }
-
-    object = get_call_argument_managed_owner(ctx, argument);
-    if (roots->handles[argument_index]) {
-        iron_gc_handle_set_target(roots->handles[argument_index], object);
-        return IRON_SUCCESS;
-    }
-    if (!object) {
-        return IRON_SUCCESS;
-    }
-
-    roots->handles[argument_index] = iron_gc_handle_alloc(&ctx->gc, object, IRON_GC_HANDLE_NORMAL);
-    if (!roots->handles[argument_index]) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to update a managed call argument root");
-    }
-
-    return IRON_SUCCESS;
-}
-
 /* Call a method - handles internal calls and IL methods */
 static iron_result_t call_method(iron_thread_context_t *thread,
                                  iron_runtime_method_t *method,
@@ -7247,14 +8134,14 @@ static iron_result_t call_method(iron_thread_context_t *thread,
     iron_exec_context_t *ctx;
     iron_eval_stack_t *stack;
     iron_u32 param_count;
-    iron_u32 allocated_arg_count;
+    iron_u32 argument_base;
     iron_stack_value_t *args = NULL;
     iron_stack_value_t result;
     iron_result_t res;
     void *new_obj = NULL;
     iron_bool string_constructor;
+    iron_u8 call_flags;
     iron_u32 required_stack_values;
-    iron_call_argument_roots_t argument_roots;
     
     if (!thread || !method) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
@@ -7263,9 +8150,8 @@ static iron_result_t call_method(iron_thread_context_t *thread,
     ctx = thread->exec_ctx;
     stack = &thread->eval_stack;
     param_count = method->param_count;
-    allocated_arg_count = 0;
-    memset(&argument_roots, 0, sizeof(argument_roots));
-    string_constructor = is_newobj && method->declaring_type && method->declaring_type->full_name && strcmp(method->declaring_type->full_name, "System.String") == 0;
+    call_flags = method_call_flags(method);
+    string_constructor = is_newobj && (call_flags & IRON_CALL_FLAG_STRING_CTOR) != 0;
     required_stack_values = method->param_count;
     if (!is_newobj && (method->attrs & IRON_METHOD_STATIC) == 0) {
         if (required_stack_values == UINT32_MAX) {
@@ -7304,96 +8190,44 @@ static iron_result_t call_method(iron_thread_context_t *thread,
         memset(new_obj, 0, alloc_size);
     }
     
-    /* For instance methods (not static, not newobj), we need to include 'this' */
-    /* The 'this' pointer is on the stack before the arguments */
+    /* The arguments stay on the evaluation stack during the call, where the GC sees them; the callee's frame starts
+     * above them, and they are dropped when the call returns. A constructor's new object goes in below them. */
     {
-        iron_bool is_instance = !is_newobj && !(method->attrs & 0x10); /* 0x10 = static */
+        iron_bool is_instance = !is_newobj && (method->attrs & IRON_METHOD_STATIC) == 0;
         iron_u32 total_args = param_count + (is_instance ? 1 : 0);
-        
-        /* Copy the arguments before consuming them so a root-allocation failure leaves the managed references visible to the GC. */
-        if (total_args > 0) {
-            if ((iron_size)total_args > ((iron_size)-1) / sizeof(iron_stack_value_t)) {
-                return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Method argument table is too large");
-            }
 
-            args = (iron_stack_value_t *)iron_alloc(ctx->allocator, (iron_size)total_args * sizeof(iron_stack_value_t));
-            if (!args) {
-                return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate args");
+        argument_base = stack->size - total_args;
+        if (is_newobj) {
+            if (stack->size >= stack->capacity) {
+                iron_fail_fast("Stack overflow.");
             }
-            allocated_arg_count = total_args;
-
-            memcpy(args, &stack->data[stack->size - total_args], (iron_size)total_args * sizeof(iron_stack_value_t));
-            param_count = total_args;
+            memmove(&stack->data[argument_base + 1], &stack->data[argument_base], (iron_size)total_args * sizeof(iron_stack_value_t));
+            memset(&stack->data[argument_base], 0, sizeof(iron_stack_value_t));
+            stack->data[argument_base].type = IRON_VAL_OBJ;
+            stack->data[argument_base].value.obj = new_obj;
+            stack->size++;
+            total_args++;
         }
+        args = total_args != 0 ? &stack->data[argument_base] : NULL;
+        param_count = total_args;
     }
-    
-    /* For newobj, 'this' is the newly allocated object */
-    if (is_newobj) {
-        /* Insert 'this' as first argument */
-        iron_stack_value_t *new_args;
-
-        if (param_count == UINT32_MAX || (iron_size)(param_count + 1U) > ((iron_size)-1) / sizeof(iron_stack_value_t)) {
-            if (args) {
-                iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-            }
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Constructor argument table is too large");
-        }
-
-        new_args = (iron_stack_value_t *)iron_alloc(ctx->allocator, (iron_size)(param_count + 1U) * sizeof(iron_stack_value_t));
-        if (!new_args) {
-            if (args) {
-                iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-            }
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate constructor arguments");
-        }
-
-        memset(&new_args[0], 0, sizeof(new_args[0]));
-        new_args[0].type = IRON_VAL_OBJ;
-        new_args[0].value.obj = new_obj;
-        if (args && param_count > 0) {
-            memcpy(&new_args[1], args, (iron_size)param_count * sizeof(iron_stack_value_t));
-            iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-        }
-        args = new_args;
-        param_count++;
-        allocated_arg_count = param_count;
-    }
-
-    res = root_call_arguments(ctx, args, param_count, &argument_roots);
-    if (!IRON_RESULT_OK(res)) {
-        if (args) {
-            iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-        }
-        return convert_managed_call_error(thread, res);
-    }
-
-    stack->size -= required_stack_values;
 
     if (!is_newobj && method->is_internal_call && param_count != 0 && args[0].type == IRON_VAL_BYREF && method->declaring_type &&
         (method->declaring_type->kind == IRON_KIND_VALUETYPE || method->declaring_type->kind == IRON_KIND_ENUM)) {
         if (!push_storage_value(ctx, stack, stack_value_address(&args[0]), method->declaring_type)) {
-            res = convert_managed_call_error(thread, IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to materialize a value-type receiver"));
-            release_call_argument_roots(ctx, &argument_roots);
-            iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-            return res;
+            stack->size = argument_base;
+            return convert_managed_call_error(thread, IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to materialize a value-type receiver"));
         }
         args[0] = iron_stack_pop(stack);
-        res = update_call_argument_root(ctx, &argument_roots, 0, &args[0]);
-        if (!IRON_RESULT_OK(res)) {
-            res = convert_managed_call_error(thread, res);
-            release_call_argument_roots(ctx, &argument_roots);
-            iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-            return res;
-        }
     }
     
     /* Check if this is an internal call */
-    if (type_is_delegate(method->declaring_type) && method->name && strcmp(method->name, ".ctor") == 0) {
+    if (call_flags & IRON_CALL_FLAG_DELEGATE_CTOR) {
         res = initialize_delegate(method->declaring_type, args, param_count);
-    } else if (type_is_delegate(method->declaring_type) && method->name && strcmp(method->name, "Invoke") == 0) {
+    } else if (call_flags & IRON_CALL_FLAG_DELEGATE_INVOKE) {
         res = invoke_delegate(ctx, method->declaring_type, args, param_count, &result);
     } else if (method->is_internal_call && method->internal_call) {
-        iron_internal_call_fn icall = (iron_internal_call_fn)(void*)method->internal_call;
+        iron_internal_call_fn icall = method->internal_call;
         res = icall(ctx, args, param_count, &result);
     } else if (method->is_internal_call) {
         /* Try to find internal call by name */
@@ -7409,21 +8243,11 @@ static iron_result_t call_method(iron_thread_context_t *thread,
     }
     
     if (!IRON_RESULT_OK(res)) {
-        IRON_DEBUG_EXEC("Call %s::%s failed with %s: %s",
-                        method->declaring_type && method->declaring_type->full_name ? method->declaring_type->full_name : "<unknown type>",
-                        method->name ? method->name : "<unknown method>",
-                        iron_error_str(res.error),
-                        res.message ? res.message : "no diagnostic message");
+        log_call_failure("Call failed", method, NULL, res);
         res = convert_managed_call_error(thread, res);
     }
 
-    release_call_argument_roots(ctx, &argument_roots);
-
-    /* Clean up args */
-    if (args) {
-        iron_free(ctx->allocator, args, (iron_size)allocated_arg_count * sizeof(iron_stack_value_t));
-    }
-    
+    stack->size = argument_base;
     if (!IRON_RESULT_OK(res)) {
         return res;
     }
@@ -7517,13 +8341,11 @@ void *iron_gc_alloc_string(iron_exec_context_t *ctx,
     
     if (!ctx) return NULL;
 
-    if ((iron_size)length > (((iron_size)-1) - sizeof(iron_u32)) / sizeof(iron_u16)) {
+    /* String layout: 4-byte length + UTF-16 chars */
+    if (!iron_size_mul_add(length, sizeof(iron_u16), sizeof(iron_u32), &size)) {
         return NULL;
     }
-
-    /* String layout: 4-byte length + UTF-16 chars */
-    size = sizeof(iron_u32) + (length * sizeof(iron_u16));
-    string_type = ctx->domain ? iron_domain_find_type(ctx->domain, "System.String") : NULL;
+    string_type = ctx->domain ? iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_STRING) : NULL;
     if (!string_type) {
         return NULL;
     }
@@ -7563,4 +8385,31 @@ void *iron_gc_unbox(void *obj, iron_runtime_type_t *type)
     (void)type;
     /* For boxed value types, the object data IS the value */
     return obj;
+}
+
+iron_runtime_type_t *iron_exec_resolve_type_token(iron_thread_context_t *thread, iron_token_t token)
+{
+    return resolve_runtime_type_token(thread, token);
+}
+
+iron_runtime_field_t *iron_exec_resolve_field_token(iron_thread_context_t *thread, iron_token_t token)
+{
+    iron_assembly_t *assembly = thread ? get_frame_assembly(thread->current_frame) : NULL;
+
+    return assembly ? resolve_runtime_field(thread, assembly, token) : NULL;
+}
+
+iron_runtime_method_t *iron_exec_resolve_method_token(iron_thread_context_t *thread, iron_token_t token)
+{
+    iron_runtime_method_t *method = NULL;
+    iron_assembly_t *assembly = NULL;
+
+    return IRON_RESULT_OK(resolve_method_token(thread, token, &method, &assembly)) ? method : NULL;
+}
+
+iron_runtime_type_t *iron_exec_resolve_signature_type(iron_thread_context_t *thread, iron_sig_reader_t *reader)
+{
+    iron_assembly_t *assembly = thread ? get_frame_assembly(thread->current_frame) : NULL;
+
+    return assembly ? resolve_type_signature(thread, assembly, reader) : NULL;
 }

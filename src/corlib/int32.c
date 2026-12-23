@@ -1,91 +1,60 @@
 /*
  * IronNet CLR Interpreter
- * corlib/int32.c - System.Int32 internal calls
+ * corlib/int32.c - decimal digits of integers for System.Number
+ *
+ * The default ToString of every integer type ends here: the digit loop runs natively, the managed Number class
+ * handles format strings and cultures whose negative sign is not "-".
  */
 
 #include "iron/corlib.h"
-#include <stdlib.h>
 #include <string.h>
 
-/* ============================================================================
- * System.Int32 Internal Calls
- * ============================================================================ */
-
-iron_result_t icall_Int32_ToString(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+static iron_result_t decimal_string(iron_exec_context_t *ctx, iron_u64 magnitude, iron_bool negative, iron_stack_value_t *result)
 {
-    char buffer[12];
+    char buffer[24];
     char *cursor;
-    const void *value_data;
-    void *str_obj;
-    iron_i32 value;
-    iron_u32 magnitude;
-    
-    if (arg_count < 1 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Int32.ToString requires 'this'");
-    }
-    
-    value_data = iron_corlib_value_argument_data(&args[0]);
-    if (!value_data) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Int32.ToString received an invalid 'this' value");
+    void *string;
+
+    if (!ctx || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Number decimal formatting requires a context and a result slot");
     }
 
-    memcpy(&value, value_data, sizeof(value));
-    
     cursor = buffer + sizeof(buffer);
     *--cursor = '\0';
-    magnitude = value < 0 ? (iron_u32)0 - (iron_u32)value : (iron_u32)value;
-
     do {
         *--cursor = (char)('0' + magnitude % 10);
         magnitude /= 10;
     } while (magnitude != 0);
-
-    if (value < 0) {
+    if (negative) {
         *--cursor = '-';
     }
-    
-    str_obj = iron_string_new_utf8(ctx, cursor);
-    if (!str_obj) {
+
+    string = iron_string_new_utf8(ctx, cursor);
+    if (!string) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate string");
     }
-    
     result->type = IRON_VAL_OBJ;
-    result->value.obj = str_obj;
-    
+    result->value.obj = string;
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_Int32_Parse(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+/* Number.Int64ToDecStrInvariant(long value): the decimal digits, with '-' before a negative value. */
+iron_result_t icall_Number_Int64ToDecStrInvariant(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
-    void *str_obj;
-    char *utf8;
-    iron_i32 value = 0;
-    
-    if (arg_count < 1 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Int32.Parse requires string");
+    iron_i64 value;
+
+    if (!args || arg_count < 1) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Number.Int64ToDecStrInvariant requires a value");
     }
-    
-    str_obj = (args[0].type == IRON_VAL_PTR) ? args[0].value.ptr : args[0].value.obj;
-    if (!str_obj) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ArgumentNullException");
+    value = args[0].value.i64;
+    return decimal_string(ctx, value < 0 ? (iron_u64)0 - (iron_u64)value : (iron_u64)value, value < 0, result);
+}
+
+/* Number.UInt64ToDecStr(ulong value) */
+iron_result_t icall_Number_UInt64ToDecStr(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    if (!args || arg_count < 1) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Number.UInt64ToDecStr requires a value");
     }
-    
-    utf8 = iron_string_to_utf8(ctx, str_obj);
-    if (utf8) {
-        value = atoi(utf8);
-        iron_free(ctx->allocator, utf8, strlen(utf8) + 1);
-    }
-    
-    result->type = IRON_VAL_I32;
-    result->value.i32 = value;
-    
-    return IRON_SUCCESS;
+    return decimal_string(ctx, (iron_u64)args[0].value.i64, IRON_FALSE, result);
 }

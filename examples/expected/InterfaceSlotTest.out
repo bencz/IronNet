@@ -1,0 +1,9 @@
+new virtual below the implementer: 1
+override of the new slot: 1
+override of the mapped slot: 3
+sealed implementation, new virtual below: 5
+re-implementation picks the new slot: 2
+IA on C1: 1, IB on C1: 2
+IA on C2: 1, IB on C2: 2
+abstract mapping filled below: 7
+class call through B: 1, through D: 4

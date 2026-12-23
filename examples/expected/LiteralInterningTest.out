@@ -1,0 +1,6 @@
+same literal in two methods: True
+same literal twice: True
+built string equal: True
+built string same object: False
+loop literal always the same object: True
+empty literal is String.Empty: True

@@ -161,68 +161,102 @@ static iron_size align_up(iron_size size, iron_size align)
     return (size + align - 1) & ~(align - 1);
 }
 
+/* Block data starts ARENA_HEADER_SIZE bytes into the block, so a fresh block keeps the backing allocator's alignment. */
+#define ARENA_HEADER_SIZE align_up(sizeof(iron_arena_block_t), ARENA_ALIGNMENT)
+
 static iron_arena_block_t *arena_new_block(iron_arena_t *arena, iron_size min_size)
 {
-    iron_size block_size;
+    iron_size data_size;
     iron_arena_block_t *block;
-    
-    block_size = arena->block_size;
-    if (min_size > block_size - sizeof(iron_arena_block_t)) {
-        block_size = min_size + sizeof(iron_arena_block_t);
+
+    if (min_size > SIZE_MAX - ARENA_HEADER_SIZE) {
+        return NULL;
     }
-    
-    block = (iron_arena_block_t *)iron_alloc(arena->backing, block_size);
+    data_size = arena->block_size > ARENA_HEADER_SIZE ? arena->block_size - ARENA_HEADER_SIZE : 0;
+    if (data_size < min_size) {
+        data_size = min_size;
+    }
+
+    block = (iron_arena_block_t *)iron_alloc(arena->backing, data_size + ARENA_HEADER_SIZE);
     if (!block) return NULL;
-    
+
     block->next = NULL;
-    block->size = block_size - sizeof(iron_arena_block_t);
+    block->size = data_size;
     block->used = 0;
-    
-    arena->total_allocated += block_size;
-    
+    arena->total_allocated += data_size + ARENA_HEADER_SIZE;
     return block;
+}
+
+static void arena_free_block(iron_arena_t *arena, iron_arena_block_t *block)
+{
+    arena->total_allocated -= block->size + ARENA_HEADER_SIZE;
+    iron_free(arena->backing, block, block->size + ARENA_HEADER_SIZE);
+}
+
+/* size bytes aligned to align (a power of two) from the free end of block, or NULL when they do not fit. */
+static void *arena_block_take(iron_arena_block_t *block, iron_size size, iron_size align)
+{
+    uintptr_t base;
+    uintptr_t start;
+    iron_size offset;
+
+    base = (uintptr_t)block + ARENA_HEADER_SIZE;
+    start = base + block->used;
+    offset = (iron_size)(((start + (align - 1)) & ~(uintptr_t)(align - 1)) - base);
+    if (offset > block->size || size > block->size - offset) {
+        return NULL;
+    }
+    block->used = offset + size;
+    return (void *)(base + offset);
 }
 
 static void *arena_alloc(iron_allocator_t *self, iron_size size, iron_size align)
 {
     iron_arena_t *arena = (iron_arena_t *)self;
     iron_arena_block_t *block;
-    iron_size aligned_offset;
+    iron_arena_block_t *next;
+    iron_size needed;
     void *ptr;
-    
-    if (size == 0) return NULL;
-    
-    /* Ensure minimum alignment */
+
+    if (size == 0 || (align & (align - 1)) != 0) return NULL;
     if (align < ARENA_ALIGNMENT) align = ARENA_ALIGNMENT;
-    
+    if (size > SIZE_MAX - align) return NULL;
+
     block = arena->current;
     if (block) {
-        aligned_offset = align_up(block->used, align);
-        if (aligned_offset + size <= block->size) {
-            ptr = (char *)block + sizeof(iron_arena_block_t) + aligned_offset;
-            block->used = aligned_offset + size;
-            arena->total_used += size;
+        ptr = arena_block_take(block, size, align);
+        if (ptr) {
             return ptr;
         }
     }
-    
-    /* Need new block */
-    block = arena_new_block(arena, size);
-    if (!block) return NULL;
-    
-    if (arena->current) {
-        arena->current->next = block;
+
+    /* Blocks after the current one hold nothing (iron_arena_restore moved back before them): reuse the next one when
+     * it is large enough, otherwise free it and put a block of the needed size in its place, so a run of growing
+     * requests does not pile up blocks that are never used again. */
+    /* The backing allocator may align blocks less than align (8 bytes on some 32-bit C libraries): leave room to
+     * align the start. */
+    needed = size + (align - 1);
+    next = block ? block->next : arena->head;
+    if (next && next->size >= needed) {
+        next->used = 0;
+        block = next;
+    } else {
+        iron_arena_block_t *new_block = arena_new_block(arena, needed);
+
+        if (!new_block) return NULL;
+        if (next) {
+            new_block->next = next->next;
+            arena_free_block(arena, next);
+        }
+        if (block) {
+            block->next = new_block;
+        } else {
+            arena->head = new_block;
+        }
+        block = new_block;
     }
     arena->current = block;
-    if (!arena->head) {
-        arena->head = block;
-    }
-    
-    ptr = (char *)block + sizeof(iron_arena_block_t);
-    block->used = size;
-    arena->total_used += size;
-    
-    return ptr;
+    return arena_block_take(block, size, align);
 }
 
 static void *arena_realloc(iron_allocator_t *self, void *ptr, iron_size old_size,
@@ -252,13 +286,11 @@ static void arena_free(iron_allocator_t *self, void *ptr, iron_size size)
 static void arena_reset(iron_allocator_t *self)
 {
     iron_arena_t *arena = (iron_arena_t *)self;
-    iron_arena_block_t *block;
     
-    for (block = arena->head; block; block = block->next) {
-        block->used = 0;
+    if (arena->head) {
+        arena->head->used = 0;
     }
     arena->current = arena->head;
-    arena->total_used = 0;
 }
 
 static void arena_destroy(iron_allocator_t *self)
@@ -268,13 +300,12 @@ static void arena_destroy(iron_allocator_t *self)
     
     for (block = arena->head; block; block = next) {
         next = block->next;
-        iron_free(arena->backing, block, block->size + sizeof(iron_arena_block_t));
+        iron_free(arena->backing, block, block->size + ARENA_HEADER_SIZE);
     }
     
     arena->head = NULL;
     arena->current = NULL;
     arena->total_allocated = 0;
-    arena->total_used = 0;
 }
 
 static const iron_allocator_vtable_t g_arena_vt = {
@@ -294,7 +325,6 @@ void iron_arena_init(iron_arena_t *arena, iron_allocator_t *backing,
     arena->backing = backing ? backing : iron_system_allocator();
     arena->block_size = block_size > 0 ? block_size : ARENA_DEFAULT_BLOCK_SIZE;
     arena->total_allocated = 0;
-    arena->total_used = 0;
 }
 
 iron_arena_t *iron_arena_create(iron_allocator_t *backing, iron_size block_size)
@@ -317,23 +347,18 @@ iron_arena_mark_t iron_arena_save(iron_arena_t *arena)
     return mark;
 }
 
+/* O(1): the blocks after the mark are not touched; arena_alloc empties a block when it moves into it. */
 void iron_arena_restore(iron_arena_t *arena, iron_arena_mark_t mark)
 {
-    iron_arena_block_t *block;
-    
-    /* Reset all blocks after the marked one */
     if (mark.block) {
-        for (block = mark.block->next; block; block = block->next) {
-            block->used = 0;
-        }
         mark.block->used = mark.used;
+        arena->current = mark.block;
     } else {
-        for (block = arena->head; block; block = block->next) {
-            block->used = 0;
+        if (arena->head) {
+            arena->head->used = 0;
         }
+        arena->current = arena->head;
     }
-    
-    arena->current = mark.block ? mark.block : arena->head;
 }
 
 /* ============================================================================
@@ -587,8 +612,26 @@ void iron_sb_init(iron_string_builder_t *sb, iron_allocator_t *alloc,
 {
     sb->allocator = alloc ? alloc : iron_system_allocator();
     sb->length = 0;
+    sb->failed = IRON_FALSE;
+    sb->owns_data = IRON_TRUE;
     sb->capacity = initial_capacity > 0 ? initial_capacity : 64;
     sb->data = (char *)iron_alloc(sb->allocator, sb->capacity);
+    if (sb->data) {
+        sb->data[0] = '\0';
+    } else {
+        sb->capacity = 0;
+        sb->failed = IRON_TRUE;
+    }
+}
+
+void iron_sb_init_buffer(iron_string_builder_t *sb, iron_allocator_t *alloc, char *buffer, iron_size size)
+{
+    sb->allocator = alloc ? alloc : iron_system_allocator();
+    sb->length = 0;
+    sb->failed = size == 0;
+    sb->owns_data = IRON_FALSE;
+    sb->data = size != 0 ? buffer : NULL;
+    sb->capacity = size;
     if (sb->data) {
         sb->data[0] = '\0';
     }
@@ -596,7 +639,7 @@ void iron_sb_init(iron_string_builder_t *sb, iron_allocator_t *alloc,
 
 void iron_sb_destroy(iron_string_builder_t *sb)
 {
-    if (sb->data) {
+    if (sb->data && sb->owns_data) {
         iron_free(sb->allocator, sb->data, sb->capacity);
         sb->data = NULL;
     }
@@ -618,26 +661,49 @@ void iron_sb_reserve(iron_string_builder_t *sb, iron_size capacity)
     
     if (capacity <= sb->capacity) return;
     
-    new_data = (char *)iron_realloc(sb->allocator, sb->data, 
-                                     sb->capacity, capacity);
+    if (!sb->owns_data) {
+        new_data = (char *)iron_alloc(sb->allocator, capacity);
+        if (new_data && sb->data) {
+            iron_memcpy(new_data, sb->data, sb->length + 1);
+        }
+        if (new_data) {
+            sb->owns_data = IRON_TRUE;
+        }
+    } else {
+        new_data = (char *)iron_realloc(sb->allocator, sb->data, sb->capacity, capacity);
+    }
     if (new_data) {
         sb->data = new_data;
         sb->capacity = capacity;
+    } else {
+        sb->failed = IRON_TRUE;
     }
+}
+
+/* Makes room for len more characters and the terminator; IRON_FALSE, with failed set, when that is impossible. */
+static iron_bool sb_make_room(iron_string_builder_t *sb, iron_size len)
+{
+    iron_size needed;
+    iron_size new_capacity;
+
+    if (sb->failed || !iron_size_mul_add(1, sb->length, len, &needed) || !iron_size_mul_add(1, needed, 1, &needed)) {
+        sb->failed = IRON_TRUE;
+        return IRON_FALSE;
+    }
+    if (needed <= sb->capacity) {
+        return IRON_TRUE;
+    }
+    new_capacity = sb->capacity <= SIZE_MAX / 2 ? sb->capacity * 2 : SIZE_MAX;
+    if (new_capacity < needed) {
+        new_capacity = needed;
+    }
+    iron_sb_reserve(sb, new_capacity);
+    return !sb->failed;
 }
 
 void iron_sb_append(iron_string_builder_t *sb, const char *str, iron_size len)
 {
-    iron_size new_len;
-    
-    if (!str || len == 0) return;
-    
-    new_len = sb->length + len + 1;
-    if (new_len > sb->capacity) {
-        iron_size new_cap = sb->capacity * 2;
-        if (new_cap < new_len) new_cap = new_len;
-        iron_sb_reserve(sb, new_cap);
-    }
+    if (!str || len == 0 || !sb_make_room(sb, len)) return;
     
     iron_memcpy(sb->data + sb->length, str, len);
     sb->length += len;
@@ -659,25 +725,20 @@ void iron_sb_append_char(iron_string_builder_t *sb, char c)
 void iron_sb_printf(iron_string_builder_t *sb, const char *fmt, ...)
 {
     va_list args;
+    va_list measure;
     int len;
-    char temp[1024];
 
     va_start(args, fmt);
-    len = vsnprintf(temp, sizeof(temp), fmt, args);
-    va_end(args);
-
+    va_copy(measure, args);
+    len = vsnprintf(NULL, 0, fmt, measure);
+    va_end(measure);
     if (len < 0) {
-        return;
+        sb->failed = IRON_TRUE;
+    } else if (len > 0 && sb_make_room(sb, (iron_size)len)) {
+        (void)vsnprintf(sb->data + sb->length, sb->capacity - sb->length, fmt, args);
+        sb->length += (iron_size)len;
     }
-
-    /* Clamp to buffer size if output was truncated */
-    if ((iron_size)len >= sizeof(temp)) {
-        len = (int)(sizeof(temp) - 1);
-    }
-
-    if (len > 0) {
-        iron_sb_append(sb, temp, (iron_size)len);
-    }
+    va_end(args);
 }
 
 iron_string_view_t iron_sb_view(const iron_string_builder_t *sb)
@@ -688,10 +749,18 @@ iron_string_view_t iron_sb_view(const iron_string_builder_t *sb)
     return sv;
 }
 
+iron_bool iron_sb_failed(const iron_string_builder_t *sb)
+{
+    return sb->failed;
+}
+
 char *iron_sb_to_cstr(iron_string_builder_t *sb, iron_allocator_t *alloc)
 {
     char *str;
     
+    if (sb->failed || !sb->data) {
+        return NULL;
+    }
     if (!alloc) alloc = sb->allocator;
     
     str = (char *)iron_alloc(alloc, sb->length + 1);
@@ -705,21 +774,20 @@ char *iron_sb_to_cstr(iron_string_builder_t *sb, iron_allocator_t *alloc)
  * Hash Map
  * ============================================================================ */
 
-#define HASHMAP_INITIAL_CAPACITY 16
-#define HASHMAP_LOAD_FACTOR 0.75
+#define HASHMAP_INITIAL_CAPACITY 16u
 
-/* FNV-1a hash */
-static iron_u32 fnv1a_hash(const void *data, iron_size size)
+/* FNV-1a over size bytes. Not keyed: maps whose keys an attacker chooses need a seeded hash. */
+iron_u32 iron_hash_bytes(const void *data, iron_size size)
 {
     const iron_u8 *bytes = (const iron_u8 *)data;
     iron_u32 hash = 2166136261u;
     iron_size i;
-    
+
     for (i = 0; i < size; i++) {
         hash ^= bytes[i];
         hash *= 16777619u;
     }
-    
+
     return hash;
 }
 
@@ -727,19 +795,28 @@ iron_u32 iron_hash_string(const void *key, iron_size key_size)
 {
     const char *str = *(const char **)key;
     (void)key_size;
-    return fnv1a_hash(str, iron_strlen(str));
+    return iron_hash_bytes(str, iron_strlen(str));
 }
 
+/* Pointers are aligned, so their low bits carry no information; a multiplicative mix spreads the rest. */
 iron_u32 iron_hash_ptr(const void *key, iron_size key_size)
 {
+    uintptr_t value;
+    iron_u64 mixed;
+
     (void)key_size;
-    return fnv1a_hash(key, sizeof(void*));
+    memcpy(&value, key, sizeof(value));
+    mixed = ((iron_u64)value >> 3) * 0x9E3779B97F4A7C15ull;
+    return (iron_u32)(mixed >> 32) ^ (iron_u32)mixed;
 }
 
 iron_u32 iron_hash_u32(const void *key, iron_size key_size)
 {
+    iron_u32 value;
+
     (void)key_size;
-    return *(const iron_u32 *)key;
+    memcpy(&value, key, sizeof(value));
+    return value * 2654435761u;
 }
 
 iron_bool iron_string_eq(const void *a, const void *b, iron_size key_size)
@@ -760,242 +837,220 @@ void iron_hashmap_init(iron_hashmap_t *map, iron_allocator_t *alloc,
                        iron_size key_size, iron_size value_size,
                        iron_hash_fn hash_fn, iron_key_eq_fn key_eq_fn)
 {
+    memset(map, 0, sizeof(*map));
     map->allocator = alloc ? alloc : iron_system_allocator();
-    map->entries = NULL;
-    map->capacity = 0;
-    map->count = 0;
     map->key_size = key_size;
     map->value_size = value_size;
-    map->hash_fn = hash_fn ? hash_fn : fnv1a_hash;
+    map->hash_fn = hash_fn ? hash_fn : iron_hash_bytes;
     map->key_eq_fn = key_eq_fn;
+}
+
+/* The strictest alignment of the scalar types a key or value can hold. */
+typedef union hashmap_widest {
+    long double floating;
+    long long integer;
+    void *pointer;
+    void (*function)(void);
+} hashmap_widest_t;
+
+/* Offsets of the keys and the values in the storage of a map with capacity slots, each part aligned for any scalar. */
+static iron_bool hashmap_layout(const iron_hashmap_t *map, iron_size capacity, iron_size *keys_offset, iron_size *values_offset, iron_size *total)
+{
+    const iron_size align = _Alignof(hashmap_widest_t);
+    iron_size hashes_bytes;
+    iron_size keys_bytes;
+    iron_size values_bytes;
+
+    if (!iron_size_mul_add(capacity, sizeof(iron_u32), align - 1, &hashes_bytes) ||
+        !iron_size_mul_add(capacity, map->key_size, align - 1, &keys_bytes) ||
+        !iron_size_mul_add(capacity, map->value_size, 0, &values_bytes)) {
+        return IRON_FALSE;
+    }
+    *keys_offset = hashes_bytes / align * align;
+    *values_offset = *keys_offset + keys_bytes / align * align;
+    if (*values_offset < *keys_offset || values_bytes > SIZE_MAX - *values_offset) {
+        return IRON_FALSE;
+    }
+    *total = *values_offset + values_bytes;
+    return IRON_TRUE;
+}
+
+static iron_bool hashmap_storage_size(const iron_hashmap_t *map, iron_size *total)
+{
+    iron_size keys_offset;
+    iron_size values_offset;
+
+    return hashmap_layout(map, map->capacity, &keys_offset, &values_offset, total);
 }
 
 void iron_hashmap_destroy(iron_hashmap_t *map)
 {
-    iron_size i;
-    
-    if (map->entries) {
-        for (i = 0; i < map->capacity; i++) {
-            if (map->entries[i].key) {
-                iron_free(map->allocator, map->entries[i].key, map->key_size);
-                iron_free(map->allocator, map->entries[i].value, map->value_size);
-            }
-        }
-        iron_free(map->allocator, map->entries, 
-                  map->capacity * sizeof(iron_hashmap_entry_t));
+    iron_size total;
+
+    if (map->storage && hashmap_storage_size(map, &total)) {
+        iron_free(map->allocator, map->storage, total);
     }
-    
-    map->entries = NULL;
+    map->storage = NULL;
+    map->hashes = NULL;
+    map->keys = NULL;
+    map->values = NULL;
     map->capacity = 0;
     map->count = 0;
 }
 
+static iron_u32 hashmap_hash(const iron_hashmap_t *map, const void *key)
+{
+    iron_u32 hash = map->hash_fn(key, map->key_size);
+
+    return hash != 0 ? hash : 1u;
+}
+
+static iron_bool hashmap_keys_equal(const iron_hashmap_t *map, iron_size slot, const void *key)
+{
+    const void *stored = map->keys + slot * map->key_size;
+
+    return map->key_eq_fn ? map->key_eq_fn(stored, key, map->key_size) : iron_memcmp(stored, key, map->key_size) == 0;
+}
+
+/* The slot holding key, or the empty slot where it would go. */
+static iron_size hashmap_probe(const iron_hashmap_t *map, const void *key, iron_u32 hash)
+{
+    iron_size mask = map->capacity - 1;
+    iron_size slot = hash & mask;
+
+    while (map->hashes[slot] != 0) {
+        if (map->hashes[slot] == hash && hashmap_keys_equal(map, slot, key)) {
+            break;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return slot;
+}
+
 static iron_bool hashmap_resize(iron_hashmap_t *map, iron_size new_capacity)
 {
-    iron_hashmap_entry_t *old_entries = map->entries;
-    iron_size old_capacity = map->capacity;
-    iron_size i, index;
-    
-    map->entries = (iron_hashmap_entry_t *)iron_alloc(map->allocator,
-        new_capacity * sizeof(iron_hashmap_entry_t));
-    if (!map->entries) {
-        map->entries = old_entries;
+    iron_hashmap_t grown;
+    iron_size keys_offset;
+    iron_size values_offset;
+    iron_size total;
+    iron_size slot;
+
+    grown = *map;
+    if (!hashmap_layout(map, new_capacity, &keys_offset, &values_offset, &total)) {
         return IRON_FALSE;
     }
+    grown.storage = (iron_u8 *)iron_alloc(map->allocator, total);
+    if (!grown.storage) {
+        return IRON_FALSE;
+    }
+    iron_memset(grown.storage, 0, total);
+    grown.hashes = (iron_u32 *)grown.storage;
+    grown.keys = grown.storage + keys_offset;
+    grown.values = grown.storage + values_offset;
+    grown.capacity = new_capacity;
+    grown.count = 0;
 
-    iron_memset(map->entries, 0, new_capacity * sizeof(iron_hashmap_entry_t));
-    map->capacity = new_capacity;
-    map->count = 0;
-    
-    /* Rehash all entries */
-    for (i = 0; i < old_capacity; i++) {
-        if (old_entries[i].key) {
-            index = old_entries[i].hash % new_capacity;
-            while (map->entries[index].key) {
-                index = (index + 1) % new_capacity;
-            }
-            map->entries[index] = old_entries[i];
-            map->count++;
+    for (slot = 0; slot < map->capacity; slot++) {
+        if (map->hashes[slot] != 0) {
+            iron_size target = hashmap_probe(&grown, map->keys + slot * map->key_size, map->hashes[slot]);
+
+            grown.hashes[target] = map->hashes[slot];
+            iron_memcpy(grown.keys + target * map->key_size, map->keys + slot * map->key_size, map->key_size);
+            iron_memcpy(grown.values + target * map->value_size, map->values + slot * map->value_size, map->value_size);
+            grown.count++;
         }
     }
-    
-    if (old_entries) {
-        iron_free(map->allocator, old_entries, 
-                  old_capacity * sizeof(iron_hashmap_entry_t));
-    }
 
+    iron_hashmap_destroy(map);
+    *map = grown;
     return IRON_TRUE;
 }
 
 iron_bool iron_hashmap_get(const iron_hashmap_t *map, const void *key, void *value_out)
 {
     iron_u32 hash;
-    iron_size index;
-    
-    if (map->capacity == 0) return IRON_FALSE;
-    
-    hash = map->hash_fn(key, map->key_size);
-    index = hash % map->capacity;
-    
-    while (map->entries[index].key) {
-        if (map->entries[index].hash == hash) {
-            if (map->key_eq_fn) {
-                if (map->key_eq_fn(map->entries[index].key, key, map->key_size)) {
-                    if (value_out) {
-                        iron_memcpy(value_out, map->entries[index].value, 
-                                    map->value_size);
-                    }
-                    return IRON_TRUE;
-                }
-            } else if (iron_memcmp(map->entries[index].key, key, 
-                                   map->key_size) == 0) {
-                if (value_out) {
-                    iron_memcpy(value_out, map->entries[index].value, 
-                                map->value_size);
-                }
-                return IRON_TRUE;
-            }
-        }
-        index = (index + 1) % map->capacity;
+    iron_size slot;
+
+    if (map->capacity == 0) {
+        return IRON_FALSE;
     }
-    
-    return IRON_FALSE;
+    hash = hashmap_hash(map, key);
+    slot = hashmap_probe(map, key, hash);
+    if (map->hashes[slot] == 0) {
+        return IRON_FALSE;
+    }
+    if (value_out) {
+        iron_memcpy(value_out, map->values + slot * map->value_size, map->value_size);
+    }
+    return IRON_TRUE;
 }
 
 iron_bool iron_hashmap_set(iron_hashmap_t *map, const void *key, const void *value)
 {
     iron_u32 hash;
-    iron_size index;
-    void *stored_key;
-    void *stored_value;
+    iron_size slot;
 
     if (!map || !key || !value || !map->allocator || map->key_size == 0 || map->value_size == 0) {
         return IRON_FALSE;
     }
-    
-    /* Resize if needed */
+
     if (map->capacity == 0) {
         if (!hashmap_resize(map, HASHMAP_INITIAL_CAPACITY)) {
             return IRON_FALSE;
         }
-    } else if ((double)map->count / map->capacity >= HASHMAP_LOAD_FACTOR) {
-        if (map->capacity > (iron_size)-1 / 2 || !hashmap_resize(map, map->capacity * 2)) {
+    } else if ((map->count + 1) * 4 > map->capacity * 3) {
+        if (map->capacity > SIZE_MAX / 2 || !hashmap_resize(map, map->capacity * 2)) {
             return IRON_FALSE;
         }
     }
-    
-    hash = map->hash_fn(key, map->key_size);
-    index = hash % map->capacity;
-    
-    while (map->entries[index].key) {
-        if (map->entries[index].hash == hash) {
-            iron_bool match = IRON_FALSE;
-            if (map->key_eq_fn) {
-                match = map->key_eq_fn(map->entries[index].key, key, map->key_size);
-            } else {
-                match = iron_memcmp(map->entries[index].key, key, 
-                                    map->key_size) == 0;
-            }
-            if (match) {
-                /* Update existing */
-                iron_memcpy(map->entries[index].value, value, map->value_size);
-                return IRON_TRUE;
-            }
-        }
-        index = (index + 1) % map->capacity;
-    }
-    
-    /* Insert new */
-    stored_key = iron_alloc(map->allocator, map->key_size);
-    if (!stored_key) {
-        return IRON_FALSE;
-    }
 
-    stored_value = iron_alloc(map->allocator, map->value_size);
-    if (!stored_value) {
-        iron_free(map->allocator, stored_key, map->key_size);
-        return IRON_FALSE;
+    hash = hashmap_hash(map, key);
+    slot = hashmap_probe(map, key, hash);
+    if (map->hashes[slot] == 0) {
+        map->hashes[slot] = hash;
+        iron_memcpy(map->keys + slot * map->key_size, key, map->key_size);
+        map->count++;
     }
-
-    iron_memcpy(stored_key, key, map->key_size);
-    iron_memcpy(stored_value, value, map->value_size);
-    map->entries[index].hash = hash;
-    map->entries[index].key = stored_key;
-    map->entries[index].value = stored_value;
-    map->count++;
+    iron_memcpy(map->values + slot * map->value_size, value, map->value_size);
     return IRON_TRUE;
 }
 
 iron_bool iron_hashmap_remove(iron_hashmap_t *map, const void *key)
 {
-    iron_u32 hash;
-    iron_size index;
+    iron_size mask;
+    iron_size slot;
+    iron_size next;
 
-    if (map->capacity == 0) return IRON_FALSE;
-
-    hash = map->hash_fn(key, map->key_size);
-    index = hash % map->capacity;
-
-    while (map->entries[index].key) {
-        if (map->entries[index].hash == hash) {
-            iron_bool match = IRON_FALSE;
-            if (map->key_eq_fn) {
-                match = map->key_eq_fn(map->entries[index].key, key, map->key_size);
-            } else {
-                match = iron_memcmp(map->entries[index].key, key,
-                                    map->key_size) == 0;
-            }
-            if (match) {
-                iron_size empty;
-
-                iron_free(map->allocator, map->entries[index].key, map->key_size);
-                iron_free(map->allocator, map->entries[index].value, map->value_size);
-                map->entries[index].key = NULL;
-                map->entries[index].value = NULL;
-                map->entries[index].hash = 0;
-                map->count--;
-
-                /* Backward-shift deletion: move displaced entries back
-                 * to maintain open-addressing probe chains */
-                empty = index;
-                index = (index + 1) % map->capacity;
-                while (map->entries[index].key) {
-                    iron_size natural = map->entries[index].hash % map->capacity;
-                    /* Check if this entry's natural position is at or before
-                     * the empty slot (accounting for wraparound) */
-                    if ((empty <= index) ?
-                        (natural <= empty || natural > index) :
-                        (natural <= empty && natural > index)) {
-                        map->entries[empty] = map->entries[index];
-                        map->entries[index].key = NULL;
-                        map->entries[index].value = NULL;
-                        map->entries[index].hash = 0;
-                        empty = index;
-                    }
-                    index = (index + 1) % map->capacity;
-                }
-
-                return IRON_TRUE;
-            }
-        }
-        index = (index + 1) % map->capacity;
+    if (map->capacity == 0) {
+        return IRON_FALSE;
+    }
+    slot = hashmap_probe(map, key, hashmap_hash(map, key));
+    if (map->hashes[slot] == 0) {
+        return IRON_FALSE;
     }
 
-    return IRON_FALSE;
+    /* Backward-shift deletion: each later entry of the probe run moves into the hole if its home slot allows it. */
+    mask = map->capacity - 1;
+    map->hashes[slot] = 0;
+    map->count--;
+    for (next = (slot + 1) & mask; map->hashes[next] != 0; next = (next + 1) & mask) {
+        iron_size home = map->hashes[next] & mask;
+
+        if (((next - home) & mask) >= ((next - slot) & mask)) {
+            map->hashes[slot] = map->hashes[next];
+            iron_memcpy(map->keys + slot * map->key_size, map->keys + next * map->key_size, map->key_size);
+            iron_memcpy(map->values + slot * map->value_size, map->values + next * map->value_size, map->value_size);
+            map->hashes[next] = 0;
+            slot = next;
+        }
+    }
+    return IRON_TRUE;
 }
 
 void iron_hashmap_clear(iron_hashmap_t *map)
 {
-    iron_size i;
-    
-    for (i = 0; i < map->capacity; i++) {
-        if (map->entries[i].key) {
-            iron_free(map->allocator, map->entries[i].key, map->key_size);
-            iron_free(map->allocator, map->entries[i].value, map->value_size);
-            map->entries[i].key = NULL;
-            map->entries[i].value = NULL;
-            map->entries[i].hash = 0;
-        }
+    if (map->hashes) {
+        iron_memset(map->hashes, 0, map->capacity * sizeof(iron_u32));
     }
     map->count = 0;
 }

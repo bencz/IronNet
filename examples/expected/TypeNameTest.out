@@ -1,0 +1,24 @@
+System.Int32 | Int32 | System.Int32 | System
+System.Collections.Generic.List`1[System.Int32] | List`1 | System.Collections.Generic.List`1[[...]] | System.Collections.Generic
+System.Collections.Generic.List`1[T] | List`1 | System.Collections.Generic.List`1 | System.Collections.Generic
+System.Collections.Generic.List`1+Enumerator[System.Int32] | Enumerator | System.Collections.Generic.List`1+Enumerator[[...]] | System.Collections.Generic
+System.Collections.Generic.Dictionary`2+KeyCollection[System.Int32,System.String] | KeyCollection | System.Collections.Generic.Dictionary`2+KeyCollection[[...]] | System.Collections.Generic
+System.Int32[] | Int32[] | System.Int32[] | System
+System.Int32[,] | Int32[,] | System.Int32[,] | System
+System.String[][] | String[][] | System.String[][] | System
+System.Int32* | Int32* | System.Int32* | System
+System.Int32& | Int32& | System.Int32& | System
+System.Collections.Generic.List`1[System.Int32][] | List`1[] | System.Collections.Generic.List`1[[...]]... | System.Collections.Generic
+Outer`1+Inner[System.Int32] | Inner | Outer`1+Inner[[...]] | null
+Outer`1+Inner[T] | Inner | Outer`1+Inner | null
+Outer`1+InnerG`1[System.String,System.Int32] | InnerG`1 | Outer`1+InnerG`1[[...]] | null
+TypeNameTest | TypeNameTest | TypeNameTest | null
+T | T | null | System.Collections.Generic
+System.Collections.Generic.KeyValuePair`2[System.String,System.Collections.Generic.List`1[System.Int32]] | KeyValuePair`2 | System.Collections.Generic.KeyValuePair`2[[...]] | System.Collections.Generic
+System.Nullable`1[System.Int32] | Nullable`1 | System.Nullable`1[[...]] | System
+System.Action`1[System.Int32[]] | Action`1 | System.Action`1[[...]] | System
+True
+True
+True
+True
+Value cannot be null. (Parameter 'type')

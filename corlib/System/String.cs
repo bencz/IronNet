@@ -1,43 +1,21 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/String.cs
+// (adapted for IronNet: the runtime allocates strings and implements the constructors; bulk copies go through
+// SpanHelpers).
+
+using System.Collections;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
 namespace System
 {
-    /// <summary>
-    /// Represents text as a sequence of UTF-16 code units
-    /// </summary>
-    public sealed partial class String
+    // A string is its UInt32 length followed by its UTF-16 code units (src/corlib/string.c, iron_string_get_chars); the
+    // corlib reaches the characters through fixed pointers (RuntimeHelpers.OffsetToStringData).
+    public sealed partial class String : IComparable, IConvertible, IEnumerable, IEnumerable<char>, IComparable<string>, IEquatable<string>, ICloneable
     {
-        /// <summary>
-        /// Represents the empty string
-        /// </summary>
         public static readonly string Empty = "";
 
-        public bool Contains(string value)
-        {
-            if (value == null)
-            {
-                throw new ArgumentNullException("value");
-            }
-
-            int lastStart = Length - value.Length;
-            for (int start = 0; start <= lastStart; start++)
-            {
-                int index = 0;
-                while (index < value.Length && this[start + index] == value[index])
-                {
-                    index++;
-                }
-
-                if (index == value.Length)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        // Required constructors for compiler
         [MethodImpl(MethodImplOptions.InternalCall)]
         public extern String(char c, int count);
 
@@ -53,282 +31,247 @@ namespace System
         [MethodImpl(MethodImplOptions.InternalCall)]
         public unsafe extern String(char* value, int startIndex, int length);
 
-        public char[] ToCharArray()
-        {
-            char[] chars = new char[Length];
-            for (int i = 0; i < Length; i++)
-                chars[i] = this[i];
-            return chars;
-        }
-
-        public char[] ToCharArray(int startIndex, int length)
-        {
-            char[] chars = new char[length];
-            for (int i = 0; i < length; i++)
-                chars[i] = this[startIndex + i];
-            return chars;
-        }
-
-        public string PadLeft(int totalWidth)
-        {
-            return PadLeft(totalWidth, ' ');
-        }
-
-        public string PadLeft(int totalWidth, char paddingChar)
-        {
-            if (totalWidth <= Length)
-                return this;
-            int padCount = totalWidth - Length;
-            char[] result = new char[totalWidth];
-            for (int i = 0; i < padCount; i++)
-                result[i] = paddingChar;
-            for (int i = 0; i < Length; i++)
-                result[padCount + i] = this[i];
-            return new string(result);
-        }
-
-        public string PadRight(int totalWidth)
-        {
-            return PadRight(totalWidth, ' ');
-        }
-
-        public string PadRight(int totalWidth, char paddingChar)
-        {
-            if (totalWidth <= Length)
-                return this;
-            char[] result = new char[totalWidth];
-            for (int i = 0; i < Length; i++)
-                result[i] = this[i];
-            for (int i = Length; i < totalWidth; i++)
-                result[i] = paddingChar;
-            return new string(result);
-        }
-
-        /// <summary>
-        /// Gets the number of characters in the current String object
-        /// </summary>
         public extern int Length
         {
             [MethodImpl(MethodImplOptions.InternalCall)]
             get;
         }
 
-        /// <summary>
-        /// Gets the Char object at a specified position in the current String object
-        /// </summary>
+        [IndexerName("Chars")]
         public extern char this[int index]
         {
             [MethodImpl(MethodImplOptions.InternalCall)]
             get;
         }
 
-        /// <summary>
-        /// Concatenates two specified instances of String
-        /// </summary>
+        // A new string of length code units, all zero.
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public static extern string Concat(string str0, string str1);
+        internal static extern string FastAllocateString(int length);
 
-        /// <summary>
-        /// Concatenates three specified instances of String
-        /// </summary>
-        public static string Concat(string str0, string str1, string str2)
+        // The runtime's intern table, shared with string literals.
+        public static string Intern(string str)
         {
-            return Concat(Concat(str0, str1), str2);
+            ArgumentNullException.ThrowIfNull(str);
+            return InternCore(str);
         }
 
-        /// <summary>
-        /// Concatenates four specified instances of String
-        /// </summary>
-        public static string Concat(string str0, string str1, string str2, string str3)
+        public static string IsInterned(string str)
         {
-            return Concat(Concat(str0, str1), Concat(str2, str3));
+            ArgumentNullException.ThrowIfNull(str);
+            return IsInternedCore(str);
         }
 
-        /// <summary>
-        /// Concatenates two objects
-        /// </summary>
-        public static string Concat(object arg0, object arg1)
-        {
-            return Concat(arg0?.ToString() ?? "", arg1?.ToString() ?? "");
-        }
-
-        /// <summary>
-        /// Concatenates three objects
-        /// </summary>
-        public static string Concat(object arg0, object arg1, object arg2)
-        {
-            return Concat(Concat(arg0, arg1), arg2?.ToString() ?? "");
-        }
-
-        /// <summary>
-        /// Concatenates an array of strings
-        /// </summary>
-        public static string Concat(params string[] values)
-        {
-            if (values == null || values.Length == 0)
-                return Empty;
-            string result = values[0] ?? "";
-            for (int i = 1; i < values.Length; i++)
-                result = Concat(result, values[i] ?? "");
-            return result;
-        }
-
-        /// <summary>
-        /// Concatenates an array of objects
-        /// </summary>
-        public static string Concat(params object[] args)
-        {
-            if (args == null || args.Length == 0)
-                return Empty;
-            string result = args[0]?.ToString() ?? "";
-            for (int i = 1; i < args.Length; i++)
-                result = Concat(result, args[i]?.ToString() ?? "");
-            return result;
-        }
-
-        /// <summary>
-        /// Determines whether two specified String objects have the same value
-        /// </summary>
         [MethodImpl(MethodImplOptions.InternalCall)]
-        public static extern bool Equals(string a, string b);
-        
-        /// <summary>
-        /// Determines whether two specified strings have the same value
-        /// </summary>
-        public static bool operator ==(string a, string b)
-        {
-            if ((object)a == null)
-                return (object)b == null;
-            if ((object)b == null)
-                return false;
-            return Equals(a, b);
-        }
-        
-        /// <summary>
-        /// Determines whether two specified strings have different values
-        /// </summary>
-        public static bool operator !=(string a, string b)
-        {
-            return !(a == b);
-        }
+        private static extern string InternCore(string str);
 
-        /// <summary>
-        /// Determines whether this instance and a specified object have the same value
-        /// </summary>
-        public override bool Equals(object obj)
-        {
-            if (obj is string str)
-                return Equals(this, str);
-            return false;
-        }
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        private static extern string IsInternedCore(string str);
 
-        /// <summary>
-        /// Returns the hash code for this string
-        /// </summary>
-        public override int GetHashCode()
-        {
-            int hash = 0;
-            for (int i = 0; i < Length; i++)
-            {
-                hash = hash * 31 + this[i];
-            }
-            return hash;
-        }
-
-        /// <summary>
-        /// Returns this instance of String; no actual conversion is performed
-        /// </summary>
-        public override string ToString()
+        public object Clone()
         {
             return this;
         }
 
-        /// <summary>
-        /// Indicates whether the specified string is null or empty
-        /// </summary>
+        public static unsafe string Copy(string str)
+        {
+            ArgumentNullException.ThrowIfNull(str);
+
+            string result = FastAllocateString(str.Length);
+            fixed (char* destination = result)
+            fixed (char* source = str)
+            {
+                SpanHelpers.CopyChars(destination, source, str.Length);
+            }
+            return result;
+        }
+
+        public unsafe void CopyTo(int sourceIndex, char[] destination, int destinationIndex, int count)
+        {
+            ArgumentNullException.ThrowIfNull(destination);
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            ArgumentOutOfRangeException.ThrowIfNegative(sourceIndex);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(count, Length - sourceIndex, nameof(sourceIndex));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(destinationIndex, destination.Length - count);
+            ArgumentOutOfRangeException.ThrowIfNegative(destinationIndex);
+
+            if (count == 0)
+            {
+                return;
+            }
+            fixed (char* source = this)
+            fixed (char* target = &destination[destinationIndex])
+            {
+                SpanHelpers.CopyChars(target, source + sourceIndex, count);
+            }
+        }
+
+        public unsafe char[] ToCharArray()
+        {
+            if (Length == 0)
+            {
+                return Array.Empty<char>();
+            }
+
+            char[] chars = new char[Length];
+            fixed (char* source = this)
+            fixed (char* destination = &chars[0])
+            {
+                SpanHelpers.CopyChars(destination, source, Length);
+            }
+            return chars;
+        }
+
+        public unsafe char[] ToCharArray(int startIndex, int length)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)startIndex, (uint)Length, nameof(startIndex));
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(startIndex, Length - length);
+
+            if (length <= 0)
+            {
+                ArgumentOutOfRangeException.ThrowIfNegative(length);
+                return Array.Empty<char>();
+            }
+
+            char[] chars = new char[length];
+            fixed (char* source = this)
+            fixed (char* destination = &chars[0])
+            {
+                SpanHelpers.CopyChars(destination, source + startIndex, length);
+            }
+            return chars;
+        }
+
         public static bool IsNullOrEmpty(string value)
         {
             return value == null || value.Length == 0;
         }
 
-        /// <summary>
-        /// Indicates whether a specified string is null, empty, or consists only of white-space characters
-        /// </summary>
         public static bool IsNullOrWhiteSpace(string value)
         {
-            if (value == null) return true;
+            if (value == null)
+            {
+                return true;
+            }
+
             for (int i = 0; i < value.Length; i++)
             {
                 if (!char.IsWhiteSpace(value[i]))
+                {
                     return false;
+                }
             }
+
             return true;
         }
 
-        /// <summary>
-        /// Allocates a new string with the specified length (internal use)
-        /// </summary>
-        [MethodImpl(MethodImplOptions.InternalCall)]
-        internal static extern string InternalAllocateStr(int length);
-
-        /// <summary>
-        /// Compares two strings
-        /// </summary>
-        public static int Compare(string strA, string strB)
+        public override string ToString()
         {
-            if (strA == null)
-                return strB == null ? 0 : -1;
-            if (strB == null)
-                return 1;
-
-            int len = strA.Length < strB.Length ? strA.Length : strB.Length;
-            for (int i = 0; i < len; i++)
-            {
-                if (strA[i] != strB[i])
-                    return strA[i] - strB[i];
-            }
-            return strA.Length - strB.Length;
+            return this;
         }
 
-        /// <summary>
-        /// Reports the zero-based index of the first occurrence of a character
-        /// </summary>
-        public int IndexOf(char value)
+        public string ToString(IFormatProvider provider)
         {
-            for (int i = 0; i < Length; i++)
-            {
-                if (this[i] == value)
-                    return i;
-            }
-            return -1;
+            return this;
         }
 
-        /// <summary>
-        /// Retrieves a substring from this instance
-        /// </summary>
-        public string Substring(int startIndex)
+        public CharEnumerator GetEnumerator()
         {
-            return Substring(startIndex, Length - startIndex);
+            return new CharEnumerator(this);
         }
 
-        /// <summary>
-        /// Retrieves a substring from this instance
-        /// </summary>
-        public string Substring(int startIndex, int length)
+        IEnumerator<char> IEnumerable<char>.GetEnumerator()
         {
-            if (startIndex < 0 || startIndex > Length)
-                throw new ArgumentOutOfRangeException("startIndex");
-            if (length < 0 || startIndex + length > Length)
-                throw new ArgumentOutOfRangeException("length");
-            if (length == 0)
-                return Empty;
-            if (startIndex == 0 && length == Length)
-                return this;
+            return new CharEnumerator(this);
+        }
 
-            char[] chars = new char[length];
-            for (int i = 0; i < length; i++)
-                chars[i] = this[startIndex + i];
-            return new string(chars);
+        IEnumerator IEnumerable.GetEnumerator()
+        {
+            return new CharEnumerator(this);
+        }
+
+        //
+        // IConvertible implementation
+        //
+
+        public TypeCode GetTypeCode()
+        {
+            return TypeCode.String;
+        }
+
+        bool IConvertible.ToBoolean(IFormatProvider provider)
+        {
+            return Convert.ToBoolean(this, provider);
+        }
+
+        char IConvertible.ToChar(IFormatProvider provider)
+        {
+            return Convert.ToChar(this, provider);
+        }
+
+        sbyte IConvertible.ToSByte(IFormatProvider provider)
+        {
+            return Convert.ToSByte(this, provider);
+        }
+
+        byte IConvertible.ToByte(IFormatProvider provider)
+        {
+            return Convert.ToByte(this, provider);
+        }
+
+        short IConvertible.ToInt16(IFormatProvider provider)
+        {
+            return Convert.ToInt16(this, provider);
+        }
+
+        ushort IConvertible.ToUInt16(IFormatProvider provider)
+        {
+            return Convert.ToUInt16(this, provider);
+        }
+
+        int IConvertible.ToInt32(IFormatProvider provider)
+        {
+            return Convert.ToInt32(this, provider);
+        }
+
+        uint IConvertible.ToUInt32(IFormatProvider provider)
+        {
+            return Convert.ToUInt32(this, provider);
+        }
+
+        long IConvertible.ToInt64(IFormatProvider provider)
+        {
+            return Convert.ToInt64(this, provider);
+        }
+
+        ulong IConvertible.ToUInt64(IFormatProvider provider)
+        {
+            return Convert.ToUInt64(this, provider);
+        }
+
+        float IConvertible.ToSingle(IFormatProvider provider)
+        {
+            return Convert.ToSingle(this, provider);
+        }
+
+        double IConvertible.ToDouble(IFormatProvider provider)
+        {
+            return Convert.ToDouble(this, provider);
+        }
+
+        decimal IConvertible.ToDecimal(IFormatProvider provider)
+        {
+            return Convert.ToDecimal(this, provider);
+        }
+
+        // .NET parses the string with DateTime.Parse, which this corlib does not have yet.
+        DateTime IConvertible.ToDateTime(IFormatProvider provider)
+        {
+            throw new PlatformNotSupportedException(SR.PlatformNotSupported_DateTimeParsing);
+        }
+
+        object IConvertible.ToType(Type type, IFormatProvider provider)
+        {
+            return Convert.DefaultToType((IConvertible)this, type, provider);
         }
     }
 }

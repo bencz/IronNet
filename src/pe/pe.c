@@ -14,7 +14,7 @@
 static iron_result_t read_dos_header(const iron_u8 *data, iron_size size,
                                       iron_dos_header_t *dos)
 {
-    if (size < sizeof(iron_dos_header_t)) {
+    if (size < IRON_DOS_HEADER_SIZE) {
         return IRON_ERROR(IRON_ERR_INVALID_DOS_HEADER, "File too small for DOS header");
     }
     
@@ -44,11 +44,11 @@ static iron_result_t read_dos_header(const iron_u8 *data, iron_size size,
 }
 
 static iron_result_t read_coff_header(const iron_u8 *data, iron_size size,
-                                       iron_u32 offset, iron_coff_header_t *coff)
+                                       iron_size offset, iron_coff_header_t *coff)
 {
     iron_u32 sig;
     
-    if (offset + 4 + 20 > size) {
+    if (!iron_range_fits(size, offset, IRON_PE_SIGNATURE_SIZE + IRON_COFF_HEADER_SIZE)) {
         return IRON_ERROR(IRON_ERR_INVALID_PE_SIGNATURE, "File too small for PE header");
     }
     
@@ -56,9 +56,8 @@ static iron_result_t read_coff_header(const iron_u8 *data, iron_size size,
     if (sig != IRON_PE_SIGNATURE) {
         return IRON_ERROR(IRON_ERR_INVALID_PE_SIGNATURE, "Invalid PE signature");
     }
-    
-    offset += 4;
-    
+
+    offset += IRON_PE_SIGNATURE_SIZE;
     coff->machine = iron_read_u16_le(data + offset);
     coff->number_of_sections = iron_read_u16_le(data + offset + 2);
     coff->time_date_stamp = iron_read_u32_le(data + offset + 4);
@@ -71,12 +70,12 @@ static iron_result_t read_coff_header(const iron_u8 *data, iron_size size,
 }
 
 static iron_result_t read_optional_header32(const iron_u8 *data, iron_size size,
-                                             iron_u32 offset,
+                                             iron_size offset,
                                              iron_optional_header32_t *opt)
 {
     iron_u32 i;
     
-    if (offset + 96 > size) {
+    if (!iron_range_fits(size, offset, IRON_OPTIONAL_HEADER32_SIZE)) {
         return IRON_ERROR(IRON_ERR_INVALID_OPTIONAL_HEADER, "File too small for optional header");
     }
     
@@ -111,26 +110,26 @@ static iron_result_t read_optional_header32(const iron_u8 *data, iron_size size,
     opt->loader_flags = iron_read_u32_le(data + offset + 88);
     opt->number_of_rva_and_sizes = iron_read_u32_le(data + offset + 92);
     
-    offset += 96;
+    offset += IRON_OPTIONAL_HEADER32_SIZE;
     
     /* Read data directories */
     for (i = 0; i < IRON_DIR_COUNT && i < opt->number_of_rva_and_sizes; i++) {
-        if (offset + 8 > size) break;
+        if (!iron_range_fits(size, offset, IRON_DATA_DIRECTORY_SIZE)) break;
         opt->data_directories[i].virtual_address = iron_read_u32_le(data + offset);
         opt->data_directories[i].size = iron_read_u32_le(data + offset + 4);
-        offset += 8;
+        offset += IRON_DATA_DIRECTORY_SIZE;
     }
     
     return IRON_SUCCESS;
 }
 
 static iron_result_t read_optional_header64(const iron_u8 *data, iron_size size,
-                                             iron_u32 offset,
+                                             iron_size offset,
                                              iron_optional_header64_t *opt)
 {
     iron_u32 i;
     
-    if (offset + 112 > size) {
+    if (!iron_range_fits(size, offset, IRON_OPTIONAL_HEADER64_SIZE)) {
         return IRON_ERROR(IRON_ERR_INVALID_OPTIONAL_HEADER, "File too small for optional header");
     }
     
@@ -164,24 +163,24 @@ static iron_result_t read_optional_header64(const iron_u8 *data, iron_size size,
     opt->loader_flags = iron_read_u32_le(data + offset + 104);
     opt->number_of_rva_and_sizes = iron_read_u32_le(data + offset + 108);
     
-    offset += 112;
+    offset += IRON_OPTIONAL_HEADER64_SIZE;
     
     /* Read data directories */
     for (i = 0; i < IRON_DIR_COUNT && i < opt->number_of_rva_and_sizes; i++) {
-        if (offset + 8 > size) break;
+        if (!iron_range_fits(size, offset, IRON_DATA_DIRECTORY_SIZE)) break;
         opt->data_directories[i].virtual_address = iron_read_u32_le(data + offset);
         opt->data_directories[i].size = iron_read_u32_le(data + offset + 4);
-        offset += 8;
+        offset += IRON_DATA_DIRECTORY_SIZE;
     }
     
     return IRON_SUCCESS;
 }
 
 static iron_result_t read_section_header(const iron_u8 *data, iron_size size,
-                                          iron_u32 offset,
+                                          iron_size offset,
                                           iron_section_header_t *section)
 {
-    if (offset + 40 > size) {
+    if (!iron_range_fits(size, offset, IRON_SECTION_HEADER_SIZE)) {
         return IRON_ERROR(IRON_ERR_INVALID_SECTION, "File too small for section header");
     }
     
@@ -200,9 +199,9 @@ static iron_result_t read_section_header(const iron_u8 *data, iron_size size,
 }
 
 static iron_result_t read_cli_header(const iron_u8 *data, iron_size size,
-                                      iron_u32 offset, iron_cli_header_t *cli)
+                                      iron_size offset, iron_cli_header_t *cli)
 {
-    if (offset + IRON_CLI_HEADER_SIZE > size) {
+    if (!iron_range_fits(size, offset, IRON_CLI_HEADER_SIZE)) {
         return IRON_ERROR(IRON_ERR_NOT_CLI_IMAGE, "File too small for CLI header");
     }
     
@@ -238,12 +237,13 @@ iron_result_t iron_pe_load(iron_pe_image_t *image, const iron_u8 *data,
                            iron_allocator_t *alloc)
 {
     iron_result_t result;
-    iron_u32 offset;
+    iron_size offset;
     iron_u16 magic;
     iron_u16 i;
     iron_section_header_t section_hdr = {0};
     const iron_data_directory_t *cli_dir;
-    iron_u32 cli_offset;
+    const iron_u8 *cli_data;
+    iron_size cli_available;
     
     if (!image || !data || size == 0) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Invalid parameters");
@@ -282,10 +282,10 @@ iron_result_t iron_pe_load(iron_pe_image_t *image, const iron_u8 *data,
         return result;
     }
     
-    /* Read optional header */
-    offset = image->dos_header.e_lfanew + 4 + 20;
+    /* read_coff_header checked that the signature and the COFF header lie in the file, so this sum cannot wrap. */
+    offset = (iron_size)image->dos_header.e_lfanew + IRON_PE_SIGNATURE_SIZE + IRON_COFF_HEADER_SIZE;
     
-    if (offset + 2 > size) {
+    if (!iron_range_fits(size, offset, 2)) {
         iron_pe_free(image);
         return IRON_ERROR(IRON_ERR_INVALID_OPTIONAL_HEADER, "File too small");
     }
@@ -314,9 +314,11 @@ iron_result_t iron_pe_load(iron_pe_image_t *image, const iron_u8 *data,
         return result;
     }
     
-    /* Read section headers */
-    offset = image->dos_header.e_lfanew + 4 + 20 + 
-             image->coff_header.size_of_optional_header;
+    if (!iron_range_fits(size, offset, image->coff_header.size_of_optional_header)) {
+        iron_pe_free(image);
+        return IRON_ERROR(IRON_ERR_INVALID_OPTIONAL_HEADER, "Optional header extends past the end of the file");
+    }
+    offset += image->coff_header.size_of_optional_header;
     
     image->section_count = image->coff_header.number_of_sections;
     image->sections = (iron_pe_section_t *)iron_alloc(image->allocator,
@@ -341,25 +343,16 @@ iron_result_t iron_pe_load(iron_pe_image_t *image, const iron_u8 *data,
         image->sections[i].file_offset = section_hdr.pointer_to_raw_data;
         image->sections[i].file_size = section_hdr.size_of_raw_data;
         image->sections[i].characteristics = section_hdr.characteristics;
-        
-        if (section_hdr.pointer_to_raw_data + section_hdr.size_of_raw_data <= size) {
-            image->sections[i].data = image->data + section_hdr.pointer_to_raw_data;
-        } else {
-            image->sections[i].data = NULL;
-        }
-        
-        offset += 40;
+        offset += IRON_SECTION_HEADER_SIZE;
     }
     
     /* Check for CLI header */
     cli_dir = iron_pe_get_directory(image, IRON_DIR_CLI_HEADER);
-    if (cli_dir && cli_dir->virtual_address != 0 && cli_dir->size >= IRON_CLI_HEADER_SIZE) {
-        cli_offset = iron_pe_rva_to_offset(image, cli_dir->virtual_address);
-        if (cli_offset != 0) {
-            result = read_cli_header(image->data, size, cli_offset, &image->cli_header);
-            if (IRON_RESULT_OK(result)) {
-                image->has_cli_header = IRON_TRUE;
-            }
+    if (cli_dir && cli_dir->virtual_address != 0 && cli_dir->size >= IRON_CLI_HEADER_SIZE &&
+        iron_pe_rva_to_span(image, cli_dir->virtual_address, &cli_data, &cli_available)) {
+        result = read_cli_header(cli_data, cli_available, 0, &image->cli_header);
+        if (IRON_RESULT_OK(result)) {
+            image->has_cli_header = IRON_TRUE;
         }
     }
     
@@ -444,34 +437,44 @@ iron_bool iron_pe_is_cli(const iron_pe_image_t *image)
     return image && image->has_cli_header;
 }
 
-iron_u32 iron_pe_rva_to_offset(const iron_pe_image_t *image, iron_u32 rva)
+iron_bool iron_pe_rva_to_span(const iron_pe_image_t *image, iron_u32 rva, const iron_u8 **data, iron_size *available)
 {
     iron_u16 i;
-    
-    if (!image) return 0;
-    
-    for (i = 0; i < image->section_count; i++) {
-        iron_u32 section_start = image->sections[i].virtual_address;
-        iron_u32 section_end = section_start + image->sections[i].virtual_size;
-        
-        if (rva >= section_start && rva < section_end) {
-            return image->sections[i].file_offset + (rva - section_start);
-        }
-    }
-    
-    return 0;
-}
 
-const iron_u8 *iron_pe_rva_to_ptr(const iron_pe_image_t *image, iron_u32 rva)
-{
-    iron_u32 offset;
-    
-    if (!image || !image->data) return NULL;
-    
-    offset = iron_pe_rva_to_offset(image, rva);
-    if (offset == 0 || offset >= image->data_size) return NULL;
-    
-    return image->data + offset;
+    if (!image || !image->data || !data || !available) {
+        return IRON_FALSE;
+    }
+
+    for (i = 0; i < image->section_count; i++) {
+        const iron_pe_section_t *section = &image->sections[i];
+        iron_u32 delta;
+        iron_u64 start;
+        iron_u64 end;
+
+        if (rva < section->virtual_address) {
+            continue;
+        }
+        delta = rva - section->virtual_address;
+        if (delta >= section->virtual_size) {
+            continue;
+        }
+        if (delta >= section->file_size) {
+            return IRON_FALSE;
+        }
+        start = (iron_u64)section->file_offset + delta;
+        end = (iron_u64)section->file_offset + section->file_size;
+        if (end > image->data_size) {
+            end = image->data_size;
+        }
+        if (start >= end) {
+            return IRON_FALSE;
+        }
+        *data = image->data + (iron_size)start;
+        *available = (iron_size)(end - start);
+        return IRON_TRUE;
+    }
+
+    return IRON_FALSE;
 }
 
 const iron_pe_section_t *iron_pe_find_section(const iron_pe_image_t *image,
@@ -483,25 +486,6 @@ const iron_pe_section_t *iron_pe_find_section(const iron_pe_image_t *image,
     
     for (i = 0; i < image->section_count; i++) {
         if (strncmp(image->sections[i].name, name, IRON_SECTION_NAME_SIZE) == 0) {
-            return &image->sections[i];
-        }
-    }
-    
-    return NULL;
-}
-
-const iron_pe_section_t *iron_pe_section_from_rva(const iron_pe_image_t *image,
-                                                   iron_u32 rva)
-{
-    iron_u16 i;
-    
-    if (!image) return NULL;
-    
-    for (i = 0; i < image->section_count; i++) {
-        iron_u32 section_start = image->sections[i].virtual_address;
-        iron_u32 section_end = section_start + image->sections[i].virtual_size;
-        
-        if (rva >= section_start && rva < section_end) {
             return &image->sections[i];
         }
     }

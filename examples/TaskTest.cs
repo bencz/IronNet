@@ -35,11 +35,7 @@ public static class TaskTest
 
     private static void TestTaskExecution()
     {
-        Task<int> task = Task.Run(() =>
-        {
-            Console.WriteLine("TaskTest: worker running");
-            return 21 * 2;
-        });
+        Task<int> task = Task.Run(() => 21 * 2);
         Console.WriteLine("TaskTest: worker started");
         Require(task.Result == 42, "Task<TResult>.Result returned the wrong value.");
         Console.WriteLine("TaskTest: worker completed");

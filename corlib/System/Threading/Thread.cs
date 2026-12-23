@@ -14,6 +14,13 @@ namespace System.Threading
         private bool _started;
         private static int _nextId = 2;
 
+        // The thread's current cultures (CultureInfo.CurrentCulture and CurrentUICulture); null selects the default.
+        internal Globalization.CultureInfo _currentCulture;
+        internal Globalization.CultureInfo _currentUICulture;
+
+        // Debug.IndentLevel, which .NET keeps per thread.
+        internal int _debugIndentLevel;
+
         internal SynchronizationContext SynchronizationContext { get; set; }
 
         public Thread(ThreadStart start)
@@ -46,7 +53,36 @@ namespace System.Threading
 
         public bool IsBackground { get; set; }
 
-        public ThreadPriority Priority { get; set; }
+        // The priority relative to Normal, so that the zeroed field of a Thread object the runtime creates without running
+        // a constructor (the main thread) reads as Normal.
+        private int _priorityFromNormal;
+
+        // Recorded only: the runtime does not pass priorities to the operating system's scheduler.
+        public ThreadPriority Priority
+        {
+            get
+            {
+                ThrowIfDead();
+                return (ThreadPriority)((int)ThreadPriority.Normal + _priorityFromNormal);
+            }
+            set
+            {
+                ThrowIfDead();
+                if (value < ThreadPriority.Lowest || value > ThreadPriority.Highest)
+                {
+                    throw new ArgumentOutOfRangeException(null, SR.Argument_InvalidFlag);
+                }
+                _priorityFromNormal = (int)value - (int)ThreadPriority.Normal;
+            }
+        }
+
+        private void ThrowIfDead()
+        {
+            if (_started && !IsAlive)
+            {
+                throw new ThreadStateException(SR.ThreadState_Dead_Priority);
+            }
+        }
 
         public void Start()
         {
@@ -67,12 +103,13 @@ namespace System.Threading
         {
             if (_started)
             {
-                throw new InvalidOperationException("A thread can only be started once.");
+                throw new ThreadStateException("Thread is running or terminated; it cannot restart.");
             }
 
             Delegate start = _start != null ? (Delegate)_start : _paramStart;
             bool hasParameter = _paramStart != null;
             _started = true;
+            FlowedCultures.Capture().ApplyTo(this);
             StartInternal(start, hasParameter && parameterSupplied ? parameter : null, hasParameter);
         }
 
@@ -80,17 +117,19 @@ namespace System.Threading
         {
             if (!_started)
             {
-                throw new InvalidOperationException("The thread has not been started.");
+                throw new ThreadStateException("Thread has not been started.");
             }
 
             JoinInternal(-1);
         }
 
+        public bool Join(TimeSpan timeout) => Join(Monitor.MillisecondsTimeoutFromTimeSpan(timeout));
+
         public bool Join(int millisecondsTimeout)
         {
             if (!_started)
             {
-                throw new InvalidOperationException("The thread has not been started.");
+                throw new ThreadStateException("Thread has not been started.");
             }
             if (millisecondsTimeout < -1)
             {
@@ -133,27 +172,4 @@ namespace System.Threading
             throw new NotSupportedException("Thread.Abort is not supported");
         }
     }
-
-    /// <summary>
-    /// Represents the method that executes on a Thread
-    /// </summary>
-    public delegate void ThreadStart();
-
-    /// <summary>
-    /// Represents the method that executes on a Thread with a parameter
-    /// </summary>
-    public delegate void ParameterizedThreadStart(object obj);
-
-    /// <summary>
-    /// Specifies the scheduling priority of a Thread
-    /// </summary>
-    public enum ThreadPriority
-    {
-        Lowest = 0,
-        BelowNormal = 1,
-        Normal = 2,
-        AboveNormal = 3,
-        Highest = 4
-    }
-
 }

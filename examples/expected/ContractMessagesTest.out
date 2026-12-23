@@ -1,0 +1,32 @@
+AaL????x?
+0 2
+ArgumentException: The output byte buffer is too small to contain the encoded data, encoding codepage '28591' and fallback 'System.Text.EncoderLatin1BestFitFallback'. (Parameter 'bytes') [bytes]
+ArgumentException: The output byte buffer is too small to contain the encoded data, encoding codepage '65001' and fallback 'System.Text.EncoderReplacementFallback'. (Parameter 'bytes') [bytes]
+ArgumentException: The output byte buffer is too small to contain the encoded data, encoding codepage '65001' and fallback 'System.Text.EncoderExceptionFallback'. (Parameter 'bytes') [bytes]
+ArgumentException: The output char buffer is too small to contain the decoded characters, encoding codepage '65001' and fallback 'System.Text.DecoderReplacementFallback'. (Parameter 'chars') [chars]
+DecoderFallbackException: Unable to translate bytes [E2][82] at index 1 from specified code page to Unicode. []
+DecoderFallbackException: Unable to translate bytes [E2][82] at index 1 from specified code page to Unicode. []
+DecoderFallbackException: Unable to translate bytes [00][D8] at index 4 from specified code page to Unicode. []
+1 E282
+1 E282
+-1 E282
+4 00D8
+2 00D8
+4 00D80000
+ArgumentNullException: Value cannot be null. (Parameter 's') [s]
+ArgumentNullException: Value cannot be null. (Parameter 's') [s]
+ArgumentNullException: Value cannot be null. (Parameter 's') [s]
+ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'capacity') [capacity]
+ArgumentOutOfRangeException: The length cannot be greater than the capacity. (Parameter 'valueCount') [valueCount]
+ArgumentOutOfRangeException: The length cannot be greater than the capacity. (Parameter 'repeatCount') [repeatCount]
+ArgumentOutOfRangeException: capacity was less than the current size. (Parameter 'requiredLength') [requiredLength]
+ArgumentException: CompareOption.Ordinal cannot be used with other options. (Parameter 'options') [options]
+ArgumentException: CompareOption.Ordinal cannot be used with other options. (Parameter 'options') [options]
+ArgumentException: CompareOption.Ordinal cannot be used with other options. (Parameter 'options') [options]
+ArgumentException: Value of flags is invalid. (Parameter 'options') [options]
+ArgumentException: CompareOption.Ordinal cannot be used with other options. (Parameter 'options') [options]
+ArgumentNullException: Value cannot be null. (Parameter 'type') [type]
+InvalidOperationException: Collection was modified; enumeration operation may not execute.
+InvalidOperationException: Collection was modified; enumeration operation may not execute.
+InvalidOperationException: Collection was modified after the enumerator was instantiated.
+InvalidOperationException: Collection was modified; enumeration operation may not execute.

@@ -1,0 +1,7 @@
+never locked: False
+inside lock: True
+after inner exit: True
+other thread: False
+after lock: False
+held by other: False False
+ArgumentNullException obj: Value cannot be null. (Parameter 'obj')

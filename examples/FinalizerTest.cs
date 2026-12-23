@@ -34,14 +34,17 @@ class FinalizerTest
     {
         AllocateFinalizable();
         GC.Collect();
+        GC.WaitForPendingFinalizers();
         Console.WriteLine(FinalizedResource.FinalizedCount);
 
         AllocateSuppressed();
         GC.Collect();
+        GC.WaitForPendingFinalizers();
         Console.WriteLine(FinalizedResource.FinalizedCount);
 
         AllocateReregistered();
         GC.Collect();
+        GC.WaitForPendingFinalizers();
         Console.WriteLine(FinalizedResource.FinalizedCount);
     }
 }

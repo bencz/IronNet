@@ -2,17 +2,13 @@
  * IronNet CLR Interpreter
  * types.h - Core type definitions and CLI metadata types
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_TYPES_H
 #define IRON_TYPES_H
 
 #include "platform.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * String Types
@@ -140,7 +136,7 @@ typedef struct iron_result {
 #define IRON_RESULT_OK(r) ((r).error == IRON_OK)
 
 /* Create a success result without relying on a shared mutable object. */
-IRON_INLINE iron_result_t iron_result_ok(void)
+static inline iron_result_t iron_result_ok(void)
 {
     iron_result_t r;
     r.error = IRON_OK;
@@ -483,8 +479,21 @@ typedef enum iron_call_conv {
     IRON_CALL_NATIVE_VARARG      = 0x0B,
     IRON_CALL_GENERIC            = 0x10,
     IRON_CALL_HAS_THIS           = 0x20,
-    IRON_CALL_EXPLICIT_THIS      = 0x40
+    IRON_CALL_EXPLICIT_THIS      = 0x40,
+
+    /* The kinds above (DEFAULT to NATIVE_VARARG) fit in the low four bits; GENERIC, HASTHIS and EXPLICITTHIS are flags. */
+    IRON_CALL_KIND_MASK          = 0x0F
 } iron_call_conv_t;
+
+/* Method semantics (ECMA-335 II.23.1.12), the Semantics column of MethodSemantics rows */
+typedef enum iron_method_semantics_attr {
+    IRON_SEMANTICS_SETTER        = 0x0001,
+    IRON_SEMANTICS_GETTER        = 0x0002,
+    IRON_SEMANTICS_OTHER         = 0x0004,
+    IRON_SEMANTICS_ADD_ON        = 0x0008,
+    IRON_SEMANTICS_REMOVE_ON     = 0x0010,
+    IRON_SEMANTICS_FIRE          = 0x0020
+} iron_method_semantics_attr_t;
 
 /* ============================================================================
  * Assembly Flags (ECMA-335 II.23.1.2)
@@ -512,6 +521,13 @@ typedef union iron_value {
         void *ptr;
         void *stack_slot;
     } byref;
+    /* IRON_VAL_PTR: an address and, when known, the managed object it points into (set by ldflda, ldelema and pointer
+     * arithmetic; NULL for unmanaged memory or when unknown). The interpreter sets owner only to a live object that
+     * contains the address (its end included), so the GC marks it and readers use it without a lookup. */
+    struct {
+        void *ptr;
+        void *owner;
+    } interior;
     struct {
         void *ptr;
         void *type;
@@ -533,14 +549,11 @@ typedef enum iron_value_type {
     IRON_VAL_VOID = 0xFF
 } iron_value_type_t;
 
-/* Tagged value for evaluation stack */
+/* Tagged value for evaluation stack. The value is 8-aligned on every target, so a 64-bit local or argument reached
+ * through a byref meets the alignment the 64-bit atomics need (Interlocked on a 32-bit CPU). */
 typedef struct iron_stack_value {
-    iron_value_t value;
+    _Alignas(8) iron_value_t value;
     iron_value_type_t type;
 } iron_stack_value_t;
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_TYPES_H */

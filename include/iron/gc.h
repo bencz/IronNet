@@ -7,7 +7,7 @@
  * - Weak references
  * - Finalization support
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_GC_H
@@ -17,11 +17,26 @@
 #include "types.h"
 #include "forward.h"
 #include "memory.h"
-#include "vtable.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+/* Flags of an object header */
+typedef enum iron_gc_flags {
+    IRON_GC_PINNED       = 0x02,
+    IRON_GC_FINALIZED    = 0x04,
+    IRON_GC_NO_FINALIZE  = 0x10
+} iron_gc_flags_t;
+
+/* Header in front of every managed object; IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. */
+typedef struct iron_gc_header {
+    iron_runtime_type_t *type;
+    iron_u32 flags;
+    iron_size size;                  /* payload size */
+    iron_u32 mark;                   /* collection generation that last marked it */
+    struct iron_gc_header *next;     /* allocation list */
+    void *sync_block;                /* object monitor, allocated on first use */
+} iron_gc_header_t;
+
+#define IRON_GC_HEADER(obj) (((iron_gc_header_t *)(obj)) - 1)
+#define IRON_GC_OBJECT(header) ((void *)((header) + 1))
 
 /* ============================================================================
  * GC Configuration
@@ -77,6 +92,12 @@ typedef struct iron_gc_handle {
  * GC State
  * ============================================================================ */
 
+/* A copy in progress: the object that contains source stays alive while the copy allocates. */
+typedef struct iron_gc_copy_source {
+    struct iron_gc_copy_source *previous;
+    const void *source;
+} iron_gc_copy_source_t;
+
 typedef struct iron_gc {
     iron_allocator_t *allocator;
     iron_exec_context_t *exec_ctx;
@@ -96,6 +117,10 @@ typedef struct iron_gc {
     /* State */
     iron_bool collection_in_progress;
     iron_u32 collection_generation;
+    iron_gc_copy_source_t *copy_sources;    /* copies in progress, under the execution lock */
+    iron_hashmap_t live_objects;            /* the address of every live object: validates references in O(1) */
+    iron_size next_collection_heap;         /* heap size that starts the next collection (adaptive trigger) */
+    iron_bool allocation_failed;            /* an allocation ran out of memory; cleared by whoever reports it */
     
     /* Root scanning callback */
     void (*scan_roots)(struct iron_gc *gc, void *user_data);
@@ -118,6 +143,11 @@ IRON_API void iron_gc_shutdown(iron_gc_t *gc);
 IRON_API void *iron_gc_alloc_object(iron_gc_t *gc, 
                                      iron_runtime_type_t *type,
                                      iron_size size);
+
+/* Allocate an object of type and copy size bytes into it from source (zeroed when source is NULL). source may point
+ * into storage whose owning object no longer has a root (a value popped from the evaluation stack): the object that
+ * contains source is kept alive by any collection the allocation starts. */
+IRON_API void *iron_gc_alloc_copy(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size, const void *source);
 
 /* Allocate array */
 IRON_API void *iron_gc_alloc_array_raw(iron_gc_t *gc,
@@ -187,8 +217,11 @@ IRON_API iron_runtime_type_t *iron_gc_get_type(void *obj);
 /* Get object size */
 IRON_API iron_size iron_gc_get_size(void *obj);
 
-/* Resolve an exact or interior managed address to its owning object. */
+/* Resolve an exact or interior managed address to its owning object (a walk of every object). */
 IRON_API void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *address);
+
+/* owner when it is a live object whose payload holds address (its end included), else NULL; O(1). */
+IRON_API void *iron_gc_object_containing(const iron_gc_t *gc, void *owner, const void *address);
 
 /* Pin object */
 IRON_API void iron_gc_pin(void *obj);
@@ -224,16 +257,9 @@ IRON_API void iron_gc_write_barrier_value(void *obj, void *field_addr,
 /* Mark object as reachable (called during collection) */
 IRON_API void iron_gc_mark(iron_gc_t *gc, void *obj);
 
-/* Mark range of potential references */
-IRON_API void iron_gc_mark_range(iron_gc_t *gc, void **start, void **end);
-
 /* Set root scanner callback */
 IRON_API void iron_gc_set_root_scanner(iron_gc_t *gc,
                                         void (*scanner)(iron_gc_t *gc, void *data),
                                         void *user_data);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_GC_H */

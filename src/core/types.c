@@ -88,10 +88,7 @@ static const char *g_error_messages[] = {
     "Internal error"
 };
 
-IRON_STATIC_ASSERT(
-    sizeof(g_error_messages) / sizeof(g_error_messages[0]) == IRON_ERR_COUNT,
-    error_message_count_mismatch
-);
+_Static_assert(sizeof(g_error_messages) / sizeof(g_error_messages[0]) == IRON_ERR_COUNT, "one message per error code");
 
 const char *iron_error_str(iron_error_t err)
 {
@@ -329,16 +326,16 @@ iron_size iron_element_type_size(iron_element_type_t type)
         case IRON_TYPE_I8:          return 8;
         case IRON_TYPE_U8:          return 8;
         case IRON_TYPE_R8:          return 8;
-        case IRON_TYPE_I:           return IRON_PTR_SIZE;
-        case IRON_TYPE_U:           return IRON_PTR_SIZE;
-        case IRON_TYPE_PTR:         return IRON_PTR_SIZE;
-        case IRON_TYPE_BYREF:       return IRON_PTR_SIZE;
-        case IRON_TYPE_STRING:      return IRON_PTR_SIZE;
-        case IRON_TYPE_CLASS:       return IRON_PTR_SIZE;
-        case IRON_TYPE_OBJECT:      return IRON_PTR_SIZE;
-        case IRON_TYPE_SZARRAY:     return IRON_PTR_SIZE;
-        case IRON_TYPE_ARRAY:       return IRON_PTR_SIZE;
-        case IRON_TYPE_FNPTR:       return IRON_PTR_SIZE;
+        case IRON_TYPE_I:           return sizeof(void *);
+        case IRON_TYPE_U:           return sizeof(void *);
+        case IRON_TYPE_PTR:         return sizeof(void *);
+        case IRON_TYPE_BYREF:       return sizeof(void *);
+        case IRON_TYPE_STRING:      return sizeof(void *);
+        case IRON_TYPE_CLASS:       return sizeof(void *);
+        case IRON_TYPE_OBJECT:      return sizeof(void *);
+        case IRON_TYPE_SZARRAY:     return sizeof(void *);
+        case IRON_TYPE_ARRAY:       return sizeof(void *);
+        case IRON_TYPE_FNPTR:       return sizeof(void *);
         default:                    return 0; /* Unknown/variable size */
     }
 }

@@ -2,11 +2,9 @@
  * IronNet CLR Interpreter
  * iron.h - Main header file (includes all components)
  * 
- * Strict C99 CLR interpreter supporting:
- * - Multi-platform (Windows, Linux, macOS, BSD, bare-metal)
- * - Multi-architecture (x86, x64, ARM, ARM64, MIPS, PPC, RISC-V)
- * - Multi-endianness (little-endian, big-endian)
- * - Word sizes: 16, 24, 31, 32, 64 bits
+ * C11 CLR interpreter supporting:
+ * - Windows, Linux and macOS, and portable to BSD, AIX and other POSIX systems
+ * - 32- and 64-bit, little- and big-endian CPUs, including strict-alignment ones
  * - Full CLI metadata and IL interpretation
  * - Generics support
  * - Multi-threading with Tasks
@@ -20,7 +18,6 @@
 #include "platform.h"
 #include "types.h"
 #include "memory.h"
-#include "vtable.h"
 
 /* Threading */
 #include "thread.h"
@@ -35,10 +32,6 @@
 #include "exec.h"
 #include "gc.h"
 #include "debug.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * Version Information
@@ -85,9 +78,5 @@ IRON_API iron_result_t iron_run_assembly_memory(const iron_u8 *data,
 
 /* Register the built-in corlib internal calls */
 IRON_API iron_result_t iron_register_corlib(iron_exec_context_t *ctx);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_H */

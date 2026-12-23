@@ -1,0 +1,69 @@
+-- ArrayList
+4 4 8 5 [5,3,9,1,7] 2 2 False
+[0,3,9,1,7] [3,9]
+[0,1,3,7,9] 3 -4 [0,1,3,7,9] Int32[]
+[9,10,11,1,0]
+readonly add: NotSupportedException: Collection is read-only.
+fixed add: NotSupportedException: Collection was of a fixed size.
+fixed set: [99,10,11,1,0]
+adapter: [a,b]
+repeat: [r,r,r]
+sync: True
+bad index: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+bad range: ArgumentException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.
+sort mixed: InvalidOperationException: Failed to compare two elements in the array.
+modified: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+ToArray wrong type: InvalidCastException: At least one element in the source array could not be cast down to the destination array type.
+4 6
+-- Hashtable
+3 11 True True True True
+[one,three,two] [2,3,11]
+dup: ArgumentException: Item has already been added. Key in dictionary: 'two'  Key being added: 'two'
+null key: ArgumentNullException: Value cannot be null. (Parameter 'key')
+1 True
+v SortedList
+3 2 True
+modified: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+value change: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+True
+500 500000 1998
+-- Queue and Stack
+1 2 [2,3] True [2,3] [2,3]
+queue empty: InvalidOperationException: Queue empty.
+growFactor: ArgumentOutOfRangeException: growFactor ('11') must be less than or equal to '10'. (Parameter 'growFactor')
+Actual value was 11.
+c b [b,a] True [b,a] [b,a]
+stack empty: InvalidOperationException: Stack empty.
+-- SortedList
+[a=1,b=2,c=3] a 3 1 2 [a,b,c][1,2,3]
+[a=10,c=3] True 3
+sl dup: ArgumentException: Item has already been added. Key in dictionary: 'c'  Key being added: 'c'
+sl mixed keys: InvalidOperationException: Failed to compare two elements in the array.
+sl keylist add: NotSupportedException: This operation is not supported on SortedList nested types because they require modifying the original SortedList.
+-- BitArray
+9 True [True,False,True,True,False,False,False,True,True]
+[False,False,False,False,False,False,False,False,True] [True,False,True,True,False,False,False,True,True] [False,True,False,False,True,True,True,False,False] [False,True,False,False,True,True,True,False,False]
+397 141,1 [True,False,True,True,False,False,False,True,True]
+35 [True,True,True,False,True]
+-1 5 0
+and length: ArgumentException: Array lengths must be the same.
+bit index: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+Actual value was 9.
+copy type: ArgumentException: Only supported array types for CopyTo on BitArrays are Boolean[], Int32[] and Byte[]. (Parameter 'array')
+modified: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+[True,True,True,True,True,True,True,True,True] True
+-- bases
+insert 0 ann
+insert 1 bob
+removed 0 ann
+1 bob
+validate: ArgumentException: strings only
+set x 1->2
+2 1
+clear 1
+2 [1,two]
+frozen add: InvalidCastException: Unable to cast object of type 'Frozen' to type 'System.Collections.IList'.
+-- comparers
+0 -1 -1
+comparer mismatch: ArgumentException: Object must be of type Int32.
+not comparable: ArgumentException: At least one object must implement IComparable.

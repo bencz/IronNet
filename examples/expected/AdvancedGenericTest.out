@@ -1,0 +1,22 @@
+=== Advanced Generic Test ===
+Test 1: SimpleList<int> with 100 items
+Count: 100
+First: 0
+Last: 990
+Middle: 500
+Test 2: SimpleList<Person> with 50 objects
+People count: 50
+First person age: 21
+Last person age: 22
+Last person ID: 49
+Test 3: SimpleList<string>
+String count: 4
+Hello
+Test
+Test 4: Nested generics
+KV count: 3
+Key: 2
+Value: Two
+Test 5: GC stress with temporary objects
+Sum: 59700
+=== Advanced Generic Test Complete ===

@@ -1,0 +1,19 @@
+Outer.Entry Other.Entry
+False
+Outer+Entry
+Other+Entry
+5
+7
+False False T
+False
+Foo Base`1[Foo]
+True True
+SelfValue 1 4
+1,2,3
+48 True
+True Gen`1[System.Int32[]]
+64
+True
+True
+List`1 System.Collections.Generic.List`1[System.Int32]
+System.Collections.Generic.Dictionary`2[System.String,System.Collections.Generic.List`1[System.Int32]]

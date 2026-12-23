@@ -1,0 +1,24 @@
+prop int: Int32 Number
+prop wrong type: null
+prop object type: null
+indexer int: System.Int32
+indexer string: System.String
+indexer ambiguous: AmbiguousMatchException: Ambiguous match found for 'Indexed Int32 Item [Int32]'.
+indexer none: null
+indexer null types: ArgumentNullException: Value cannot be null. (Parameter 'types')
+indexer null elem: ArgumentNullException: Value cannot be null. (Parameter 'indexes')
+static prop: System.String Static
+empty types: 0
+True
+taken again: ArgumentException: Argument must be initialized to false (Parameter 'lockTaken')
+enter taken: ArgumentException: Argument must be initialized to false (Parameter 'lockTaken')
+bad timespan: ArgumentOutOfRangeException: timeout ('-2') must be greater than or equal to '-1'. (Parameter 'timeout')
+Actual value was -2.
+False False False
+True
+join bad: ArgumentOutOfRangeException: timeout ('-5') must be greater than or equal to '-1'. (Parameter 'timeout')
+Actual value was -5.
+1,2 1 True True
+whenany empty: ArgumentException: The tasks argument contains no tasks. (Parameter 'tasks')
+whenall null elem: ArgumentException: The tasks argument included a null value. (Parameter 'tasks')
+whenall null: ArgumentNullException: Value cannot be null. (Parameter 'tasks')

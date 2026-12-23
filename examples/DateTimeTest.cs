@@ -56,8 +56,8 @@ internal static class DateTimeTest
         Assert(span == TimeSpan.FromDays(2) + new TimeSpan(3, 4, 5) + TimeSpan.FromMilliseconds(678), "TimeSpan addition");
         Assert(TimeSpan.FromSeconds(-2).Duration() == TimeSpan.FromSeconds(2), "TimeSpan.Duration");
         Assert(TimeSpan.Compare(TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(59)) > 0, "TimeSpan.Compare");
-        Assert(TimeSpan.FromMilliseconds(1.6).Ticks == 20000, "TimeSpan interval rounding");
-        Assert(TimeSpan.FromMilliseconds(-1.6).Ticks == -20000, "Negative TimeSpan interval rounding");
+        Assert(TimeSpan.FromMilliseconds(1.6).Ticks == 16000, "TimeSpan interval keeps sub-millisecond precision");
+        Assert(TimeSpan.FromMilliseconds(-1.6).Ticks == -16000, "Negative TimeSpan interval keeps sub-millisecond precision");
 
         bool overflowed = false;
         try

@@ -8,6 +8,8 @@
 #include "iron/iron.h"
 #include "iron/corlib.h"
 #include "iron/disasm.h"
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +26,7 @@ static void print_version(void)
 {
     printf("IronNet CLI Interpreter v%d.%d.%d\n",
            IRONNET_VERSION_MAJOR, IRONNET_VERSION_MINOR, IRONNET_VERSION_PATCH);
-    printf("Strict C99 implementation of ECMA-335 CLI\n");
+    printf("C11 implementation of the ECMA-335 CLI\n");
 }
 
 static void print_usage(const char *program)
@@ -41,7 +43,10 @@ static void print_usage(const char *program)
     printf("                          Components: core,gc,exec,metadata,pe,thread,corlib,all\n");
     printf("  --no-color              Disable colored output\n");
     printf("  --trace                 Trace IL execution (shortcut for --debug-level trace)\n");
-    printf("  --gc-threshold <n>      Set GC threshold in bytes\n");
+    printf("  --disasm                Print the IL of the entry point before running it\n");
+    printf("  --gc-threshold <n>      Collect when the managed heap reaches n bytes\n");
+    printf("  --gc-stress             Collect before every allocation (finds unrooted references)\n");
+    printf("  --verify-internal-calls Check the corlib's InternalCall methods against the native table, then exit\n");
     printf("\n");
     printf("Examples:\n");
     printf("  %s HelloWorld.exe\n", program);
@@ -68,6 +73,8 @@ typedef struct ironnet_config {
     iron_log_level_t debug_level;
     iron_u32 debug_components;
     iron_bool no_color;
+    iron_bool verify_internal_calls;
+    iron_bool gc_threshold_set;
     iron_size gc_threshold;
 } ironnet_config_t;
 
@@ -75,7 +82,6 @@ static void config_init(ironnet_config_t *config)
 {
     memset(config, 0, sizeof(*config));
     config->corlib_path = "corlib/corlib.dll";
-    config->gc_threshold = 1024 * 1024; /* 1MB default */
     config->debug_level = IRON_LOG_INFO;
     config->debug_components = IRON_LOG_COMP_ALL;
 }
@@ -163,11 +169,28 @@ static int parse_args(int argc, char **argv, ironnet_config_t *config)
             config->disasm_mode = IRON_TRUE;
         }
         else if (strcmp(argv[i], "--gc-threshold") == 0) {
+            char *end;
+            unsigned long long threshold;
+
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --gc-threshold requires a number\n");
                 return 1;
             }
-            config->gc_threshold = (iron_size)atol(argv[++i]);
+            errno = 0;
+            threshold = strtoull(argv[++i], &end, 10);
+            if (argv[i][0] < '0' || argv[i][0] > '9' || errno != 0 || *end != '\0' || threshold > (unsigned long long)SIZE_MAX) {
+                fprintf(stderr, "Error: --gc-threshold requires a byte count\n");
+                return 1;
+            }
+            config->gc_threshold = (iron_size)threshold;
+            config->gc_threshold_set = IRON_TRUE;
+        }
+        else if (strcmp(argv[i], "--verify-internal-calls") == 0) {
+            config->verify_internal_calls = IRON_TRUE;
+        }
+        else if (strcmp(argv[i], "--gc-stress") == 0) {
+            config->gc_threshold = 0;
+            config->gc_threshold_set = IRON_TRUE;
         }
         else if (argv[i][0] == '-') {
             fprintf(stderr, "Error: Unknown option '%s'\n", argv[i]);
@@ -183,7 +206,7 @@ static int parse_args(int argc, char **argv, ironnet_config_t *config)
         }
     }
     
-    if (!config->assembly_path) {
+    if (!config->assembly_path && !config->verify_internal_calls) {
         fprintf(stderr, "Error: No assembly specified\n");
         print_usage(argv[0]);
         return 1;
@@ -223,9 +246,7 @@ static void on_exception(iron_exec_context_t *ctx, iron_exception_t *ex)
         iron_runtime_type_t *exception_type;
 
         exception_type = IRON_GC_HEADER(ex)->type;
-        printf("[EXCEPTION] %s: %p\n",
-               exception_type ? exception_type->name : "Exception",
-               ex->message);
+        printf("[EXCEPTION] %s\n", exception_type ? exception_type->name : "Exception");
     }
 }
 
@@ -233,12 +254,20 @@ static void on_exception(iron_exec_context_t *ctx, iron_exception_t *ex)
  * Main Entry Point
  * ============================================================================ */
 
+/* Host failures are always reported, whatever the log level. */
+static int report_failure(const char *what, iron_result_t result)
+{
+    fprintf(stderr, "ironnet: %s: %s\n", what, result.message ? result.message : iron_error_str(result.error));
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     ironnet_config_t config;
     iron_result_t result;
     iron_domain_t *domain = NULL;
     iron_exec_context_t *ctx = NULL;
+    iron_exec_config_t exec_config = IRON_EXEC_DEFAULT_CONFIG;
     iron_assembly_t *corlib = NULL;
     iron_assembly_t *main_assembly = NULL;
     iron_runtime_method_t *entry_point = NULL;
@@ -277,7 +306,7 @@ int main(int argc, char **argv)
     }
     
     IRON_INFO_CORE("IronNet initialized");
-    IRON_INFO_CORE("Assembly: %s", config.assembly_path);
+    IRON_INFO_CORE("Assembly: %s", config.assembly_path ? config.assembly_path : "(none)");
     IRON_INFO_CORE("Corlib: %s", config.corlib_path);
     IRON_DEBUG_CORE("Debug level: %s", iron_debug_level_name(config.debug_level));
     
@@ -288,7 +317,7 @@ int main(int argc, char **argv)
     
     result = iron_domain_create(&domain, &domain_config, NULL);
     if (!IRON_RESULT_OK(result)) {
-        fprintf(stderr, "Error: Failed to create domain: %s\n", result.message);
+        exit_code = report_failure("cannot create the application domain", result);
         goto cleanup;
     }
     
@@ -299,9 +328,12 @@ int main(int argc, char **argv)
     }
     
     /* Create execution context */
-    result = iron_exec_create(&ctx, domain);
+    if (config.gc_threshold_set) {
+        exec_config.gc.threshold = config.gc_threshold;
+    }
+    result = iron_exec_create(&ctx, domain, &exec_config);
     if (!IRON_RESULT_OK(result)) {
-        IRON_ERROR_CORE("Failed to create execution context: %s", result.message);
+        exit_code = report_failure("cannot create the execution context", result);
         goto cleanup;
     }
     
@@ -315,7 +347,7 @@ int main(int argc, char **argv)
     /* Register internal calls */
     result = iron_register_corlib(ctx);
     if (!IRON_RESULT_OK(result)) {
-        IRON_ERROR_CORLIB("Failed to register corlib: %s", result.message);
+        exit_code = report_failure("cannot register the internal calls", result);
         goto cleanup;
     }
     IRON_DEBUG_CORLIB("Internal calls registered");
@@ -325,18 +357,23 @@ int main(int argc, char **argv)
     
     result = iron_domain_load_assembly(domain, config.corlib_path, &corlib);
     if (!IRON_RESULT_OK(result)) {
-        IRON_WARN_CORE("Failed to load corlib from '%s': %s", config.corlib_path, result.message);
-        IRON_WARN_CORE("Continuing without corlib (internal calls only)");
-    } else {
-        IRON_INFO_CORE("Corlib loaded successfully");
+        fprintf(stderr, "ironnet: cannot load the corlib '%s': %s\n", config.corlib_path, result.message ? result.message : iron_error_str(result.error));
+        exit_code = 1;
+        goto cleanup;
     }
+    IRON_INFO_CORE("Corlib loaded successfully");
     
+    if (config.verify_internal_calls) {
+        exit_code = iron_corlib_verify_internal_calls(ctx, corlib) == 0 ? 0 : 1;
+        goto cleanup;
+    }
+
     /* Load main assembly */
     IRON_INFO_CORE("Loading assembly: %s", config.assembly_path);
     
     result = iron_domain_load_assembly(domain, config.assembly_path, &main_assembly);
     if (!IRON_RESULT_OK(result)) {
-        IRON_ERROR_CORE("Failed to load assembly '%s': %s", config.assembly_path, result.message);
+        fprintf(stderr, "ironnet: cannot load '%s': %s\n", config.assembly_path, result.message ? result.message : iron_error_str(result.error));
         exit_code = 1;
         goto cleanup;
     }
@@ -355,7 +392,7 @@ int main(int argc, char **argv)
     /* Find entry point */
     entry_point = iron_assembly_get_entry_point(main_assembly);
     if (!entry_point) {
-        IRON_ERROR_CORE("Assembly has no entry point");
+        fprintf(stderr, "ironnet: '%s' has no entry point\n", config.assembly_path);
         exit_code = 1;
         goto cleanup;
     }
@@ -375,8 +412,7 @@ int main(int argc, char **argv)
     IRON_INFO_EXEC("========================================");
     
     if (!IRON_RESULT_OK(result)) {
-        IRON_ERROR_EXEC("Execution failed: %s", result.message);
-        exit_code = 1;
+        exit_code = report_failure("execution failed", result);
     } else {
         IRON_INFO_EXEC("Execution completed with exit code: %d", exit_code);
     }

@@ -8,18 +8,22 @@
 #include "iron/thread.h"
 #include <string.h>
 
+/* The location of a ref argument: a managed reference, or an unmanaged pointer converted to one (ref *(long*)p),
+ * which reaches the call as a native integer. */
 static void *byref_address(const iron_stack_value_t *argument)
 {
     if (!argument) {
         return NULL;
     }
-    if (argument->type == IRON_VAL_BYREF) {
-        return argument->value.byref.ptr;
+    switch (argument->type) {
+        case IRON_VAL_BYREF:
+        case IRON_VAL_PTR:
+        case IRON_VAL_I32:
+        case IRON_VAL_I64:
+            return iron_corlib_pointer_argument(argument);
+        default:
+            return NULL;
     }
-    if (argument->type == IRON_VAL_PTR) {
-        return argument->value.ptr;
-    }
-    return NULL;
 }
 
 static iron_result_t require_arguments(iron_stack_value_t *args, iron_u32 arg_count, iron_u32 required, iron_stack_value_t *result)
@@ -380,7 +384,7 @@ iron_result_t icall_Thread_GetCurrentThreadInternal(iron_exec_context_t *ctx, ir
 
     managed_thread = thread->managed_thread;
     if (!managed_thread) {
-        thread_type = iron_domain_find_type(ctx->domain, "System.Threading.Thread");
+        thread_type = iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_THREAD);
         if (!thread_type || !IRON_RESULT_OK(iron_type_compute_layout(thread_type))) {
             return IRON_ERROR(IRON_ERR_TYPE_NOT_FOUND, "System.Threading.Thread is not available");
         }
@@ -458,6 +462,26 @@ iron_result_t icall_Monitor_TryEnter(iron_exec_context_t *ctx, iron_stack_value_
 
     result->type = IRON_VAL_I32;
     result->value.i32 = acquired ? 1 : 0;
+    return IRON_SUCCESS;
+}
+
+/* Monitor.IsEnteredCore(object): the argument is never null (Monitor.IsEntered checks it). */
+iron_result_t icall_Monitor_IsEnteredCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_bool entered;
+    iron_result_t query_result;
+
+    if (!args || arg_count < 1 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Monitor.IsEntered requires an object and result slot");
+    }
+
+    query_result = iron_monitor_is_entered(ctx, iron_corlib_object_argument(&args[0]), &entered);
+    if (!IRON_RESULT_OK(query_result)) {
+        return query_result;
+    }
+
+    result->type = IRON_VAL_I32;
+    result->value.i32 = entered ? 1 : 0;
     return IRON_SUCCESS;
 }
 

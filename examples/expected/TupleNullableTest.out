@@ -1,0 +1,13 @@
+(1) (a, 2.5) (1, b, c) (1, 2, 3, 4, 5, 6, 7, 8) (1, 2, 3, 4, 5, 6, 7, 8, 9, 10) (, )
+(8) 7 10 Tuple`8
+bad rest: ArgumentException: The last element of an eight element tuple must be a Tuple.
+True False False True True
+True False True 1 0 1
+compare other type: ArgumentException: Argument must be of type System.Tuple`1[System.Int32]. (Parameter 'other')
+(1, z) (2, a) (2, b) 1
+5five (1, 2, 3) (7, seven, 7.5) Tuple`3 36 (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+1 -1 0 -1 True True False
+System.Int32 [] [] DateTime
+underlying null: ArgumentNullException: Value cannot be null. (Parameter 'nullableType')
+5 9 [] True True 0 True
+Value of null: InvalidOperationException: Nullable object must have a value.

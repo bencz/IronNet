@@ -94,7 +94,7 @@ iron_result_t iron_run_assembly(const char *path, int argc, const char **argv,
     }
     
     /* Create execution context */
-    result = iron_exec_create(&ctx, domain);
+    result = iron_exec_create(&ctx, domain, NULL);
     if (!IRON_RESULT_OK(result)) {
         iron_domain_destroy(domain);
         return result;
@@ -164,7 +164,7 @@ iron_result_t iron_run_assembly_memory(const iron_u8 *data, iron_size size,
     }
     
     /* Create execution context */
-    result = iron_exec_create(&ctx, domain);
+    result = iron_exec_create(&ctx, domain, NULL);
     if (!IRON_RESULT_OK(result)) {
         iron_domain_destroy(domain);
         return result;

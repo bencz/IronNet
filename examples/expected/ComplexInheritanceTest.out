@@ -1,0 +1,37 @@
+=== Complex Inheritance Test ===
+Test 1: Inheritance chain (Person -> Employee -> Manager)
+Person: Alice
+Employee: Engineering
+Manager: Engineering
+Test 2: Virtual method override (GetIdentifier)
+Person ID: Entity
+Employee ID: EMP
+Manager ID: MGR
+Test 3: ISerializable interface
+Serialized Employee: Engineering
+Serialized Manager: Engineering
+Test 4: IComparable and ICloneable
+Alice.CompareTo(Dave): 1
+Cloned person: Alice
+Test 5: Generic Repository<T> where T : IIdentifiable
+Repository count: 4
+Found at index 1: Dave
+Test 6: ComparableList<Person> with GetFirst/GetLast
+First: Alice
+Last: Engineering
+Test 7: Polymorphism through IEntity interface
+Entity 0: Alice
+Entity 1: Engineering
+Entity 2: Engineering
+Test 8: Abstract method Update()
+Before update - Alice age: 30
+After update - Alice age: 31
+Test 9: Derived class specific method
+Before AddToTeam - Team size: 5
+After AddToTeam - Team size: 7
+Test 10: Multiple interface casting
+As IIdentifiable: MGR
+As INameable: Carol
+As IDescribable: Engineering
+As ISerializable: Engineering
+=== Complex Inheritance Test Complete ===

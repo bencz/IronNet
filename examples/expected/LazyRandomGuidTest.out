@@ -1,0 +1,107 @@
+False Value is not created. 0
+Widget#1 True True 1
+None: made1 made1 True
+  first: ArgumentException: factory 1
+  second: ArgumentException: factory 1
+  created False 1
+PublicationOnly: made2 made2 True
+  first: ArgumentException: factory 1
+  second: ArgumentException: factory 2
+  created False 2
+ExecutionAndPublication: made3 made3 True
+  first: ArgumentException: factory 1
+  second: ArgumentException: factory 1
+  created False 1
+default ctor throws: TargetInvocationException: Exception has been thrown by the target of an invocation. / InvalidOperationException: ctor failed
+no default ctor: MissingMemberException: The lazily-initialized type does not have a public, parameterless constructor.
+struct: 0
+string: MissingMemberException: The lazily-initialized type does not have a public, parameterless constructor.
+interface: MissingMemberException: The lazily-initialized type does not have a public, parameterless constructor.
+recursive: InvalidOperationException: ValueFactory attempted to access the Value property of this instance.
+bad mode: ArgumentOutOfRangeException: The mode argument specifies an invalid value. (Parameter 'mode')
+null factory: ArgumentNullException: Value cannot be null. (Parameter 'valueFactory')
+7 0 9 True
+42 v
+value ToString null: Value is not created.
+seed 0: 1559595546 1755192844 1649316166 | 55 20 55 | 40 -6 47 | 587775846 0.4673147003479836 | F5-19-DB-C8-2B | 2901599550064024034 538 3 0.08110995
+seed 42: 1434747710 302596119 269548474 | 52 16 26 | 22 1 -33 | -1634773128 0.2573213978937461 | F0-AD-BF-3A-6F | 5323701725429834068 92 3 0.044147138
+seed -1: 534011718 237820880 1002897798 | 77 65 43 | -15 44 -40 | 1379662798 0.24802914552764463 | 69-9C-73-C4-A1 | 6472936700496818410 164 -3 0.7937836
+seed -2147483648: 1559595546 1755192844 1649316172 | 55 20 55 | 40 -6 47 | 587775834 0.4673147003479836 | E7-19-DB-C8-17 | 2901599550064024034 538 3 0.08110995
+seed 2147483647: 1559595546 1755192844 1649316172 | 55 20 55 | 40 -6 47 | 587775834 0.4673147003479836 | E7-19-DB-C8-17 | 2901599550064024034 538 3 0.08110995
+derived: 191 0.4356278413606937 1419354884 10 2
+negative max: ArgumentOutOfRangeException: maxValue ('-1') must be a non-negative value. (Parameter 'maxValue')
+Actual value was -1.
+swapped: ArgumentOutOfRangeException: 'minValue' cannot be greater than maxValue. (Parameter 'minValue')
+null bytes: ArgumentNullException: Value cannot be null. (Parameter 'buffer')
+unseeded in range: True
+format : d85b1407-351d-4694-9392-03acc5870eb1
+format D: d85b1407-351d-4694-9392-03acc5870eb1
+format N: d85b1407351d4694939203acc5870eb1
+format B: {d85b1407-351d-4694-9392-03acc5870eb1}
+format P: (d85b1407-351d-4694-9392-03acc5870eb1)
+format X: {0xd85b1407,0x351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}
+format d: d85b1407-351d-4694-9392-03acc5870eb1
+format x: {0xd85b1407,0x351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}
+d85b1407-351d-4694-9392-03acc5870eb1 00000000-0000-0000-0000-000000000000 07-14-5B-D8-1D-35-94-46-93-92-03-AC-C5-87-0E-B1 True
+00000001-0002-0003-0405-060708090a0b ffffffff-ffff-0000-ff00-000000000001 ffffffff-fffe-fffd-0102-030405060708
+Parse d85b1407351d4694939203acc5870eb1: d85b1407-351d-4694-9392-03acc5870eb1
+  ctor: d85b1407-351d-4694-9392-03acc5870eb1
+  TryParse True d85b1407-351d-4694-9392-03acc5870eb1
+Parse  {d85b1407-351d-4694-9392-03acc5870eb1} : d85b1407-351d-4694-9392-03acc5870eb1
+  ctor: d85b1407-351d-4694-9392-03acc5870eb1
+  TryParse True d85b1407-351d-4694-9392-03acc5870eb1
+Parse (D85B1407-351D-4694-9392-03ACC5870EB1): d85b1407-351d-4694-9392-03acc5870eb1
+  ctor: d85b1407-351d-4694-9392-03acc5870eb1
+  TryParse True d85b1407-351d-4694-9392-03acc5870eb1
+Parse {0xd85b1407,0x351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}: d85b1407-351d-4694-9392-03acc5870eb1
+  ctor: d85b1407-351d-4694-9392-03acc5870eb1
+  TryParse True d85b1407-351d-4694-9392-03acc5870eb1
+Parse { 0xd85b1407 , 0x351d,0x4694, {0x93,0x92,0x3,0xac,0xc5,0x87,0xe,0xb1}}: d85b1407-351d-4694-9392-03acc5870eb1
+  ctor: d85b1407-351d-4694-9392-03acc5870eb1
+  TryParse True d85b1407-351d-4694-9392-03acc5870eb1
+Parse +0x5b1407-+0x1d-0X94-9392-03acc5870eb1: FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+  ctor: FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse d85b1407-351d-4694-9392-03acc5870eb: FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+  ctor: FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse d85b1407-351d-4694-9392_03acc5870eb1: FormatException: Dashes are in the wrong position for GUID parsing.
+  ctor: FormatException: Dashes are in the wrong position for GUID parsing.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse d85b1407-351d-4694-9392-03acc5870ebz: FormatException: Guid string should only contain hexadecimal characters.
+  ctor: FormatException: Guid string should only contain hexadecimal characters.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse {d85b1407-351d-4694-9392-03acc5870eb1): FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+  ctor: FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse {0xd85b1407,0x351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0x1b1}}: FormatException: Unrecognized Guid format.
+  ctor: FormatException: Unrecognized Guid format.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse {0x1d85b14070,0x351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}: FormatException: Unrecognized Guid format.
+  ctor: OverflowException: Value was either too large or too small for a UInt32.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse {0xd85b1407,0x351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}x: FormatException: Additional non-parsable characters are at the end of the string.
+  ctor: FormatException: Additional non-parsable characters are at the end of the string.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse {0xd85b1407,351d,0x4694,{0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}: FormatException: Expected 0x prefix.
+  ctor: FormatException: Expected 0x prefix.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse {0xd85b1407,0x351d,0x4694,0x93,0x92,0x03,0xac,0xc5,0x87,0x0e,0xb1}}: FormatException: Expected {0xdddddddd, etc}.
+  ctor: FormatException: Expected {0xdddddddd, etc}.
+  TryParse False 00000000-0000-0000-0000-000000000000
+Parse short: FormatException: Unrecognized Guid format.
+  ctor: FormatException: Unrecognized Guid format.
+  TryParse False 00000000-0000-0000-0000-000000000000
+ParseExact N: d85b1407-351d-4694-9392-03acc5870eb1
+ParseExact N wrong: FormatException: Guid should contain 32 digits with 4 dashes (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+ParseExact bad format: FormatException: Format string can be only "D", "d", "N", "n", "P", "p", "B", "b", "X" or "x".
+ParseExact long format: FormatException: Format string can be only "D", "d", "N", "n", "P", "p", "B", "b", "X" or "x".
+True d85b1407-351d-4694-9392-03acc5870eb1 False False
+Parse null: ArgumentNullException: Value cannot be null. (Parameter 'input')
+bad bytes: ArgumentException: Byte array for Guid must be exactly 16 bytes long. (Parameter 'b')
+bad d: ArgumentException: Byte array for Guid must be exactly 8 bytes long. (Parameter 'd')
+format bad: FormatException: Format string can be only "D", "d", "N", "n", "P", "p", "B", "b", "X" or "x".
+-1 1 0 1 True True True True True False
+compare string: ArgumentException: Object must be of type GUID. (Parameter 'value')
+00000000-0000-0000-0000-000000000000,00000000-0000-0000-0000-000000000001,80000000-0000-0000-0000-000000000000
+36 4 True True True

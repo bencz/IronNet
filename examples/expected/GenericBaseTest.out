@@ -1,0 +1,9 @@
+is Gen<int>: True
+subclass: True
+base type matches: True
+field through base: 5
+Derived over Gen of Int32
+generic over array: True
+list total: 7, count: 2
+sorted: 9,4,2
+lookup 23: thirteen

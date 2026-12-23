@@ -1,10 +1,36 @@
+using System.Globalization;
+
 namespace System
 {
     /// <summary>
     /// Represents a time interval with a resolution of one hundred nanoseconds.
     /// </summary>
-    public partial struct TimeSpan
+    public struct TimeSpan : IComparable, IFormattable, IComparable<TimeSpan>, IEquatable<TimeSpan>
     {
+        public int CompareTo(TimeSpan value)
+        {
+            return Compare(this, value);
+        }
+
+        public int CompareTo(object value)
+        {
+            if (value == null)
+            {
+                return 1;
+            }
+            if (!(value is TimeSpan))
+            {
+                throw new ArgumentException(SR.Arg_MustBeTimeSpan);
+            }
+
+            return CompareTo((TimeSpan)value);
+        }
+
+        public bool Equals(TimeSpan value)
+        {
+            return _ticks == value._ticks;
+        }
+
         public const long TicksPerMillisecond = 10000;
         public const long TicksPerSecond = TicksPerMillisecond * 1000;
         public const long TicksPerMinute = TicksPerSecond * 60;
@@ -152,30 +178,11 @@ namespace System
             return (int)_ticks ^ (int)(_ticks >> 32);
         }
 
-        public override string ToString()
-        {
-            bool negative = _ticks < 0;
-            ulong magnitude = negative ? 0ul - (ulong)_ticks : (ulong)_ticks;
-            ulong days = magnitude / (ulong)TicksPerDay;
-            int hours = (int)((magnitude / (ulong)TicksPerHour) % 24);
-            int minutes = (int)((magnitude / (ulong)TicksPerMinute) % 60);
-            int seconds = (int)((magnitude / (ulong)TicksPerSecond) % 60);
-            int fraction = (int)(magnitude % (ulong)TicksPerSecond);
+        public override string ToString() => TimeSpanFormat.FormatC(this);
 
-            string result = negative ? "-" : "";
-            if (days != 0)
-            {
-                result += days.ToString() + ".";
-            }
+        public string ToString(string format) => TimeSpanFormat.Format(this, format, null);
 
-            result += hours.ToString().PadLeft(2, '0') + ":" + minutes.ToString().PadLeft(2, '0') + ":" + seconds.ToString().PadLeft(2, '0');
-            if (fraction != 0)
-            {
-                result += "." + fraction.ToString().PadLeft(7, '0');
-            }
-
-            return result;
-        }
+        public string ToString(string format, IFormatProvider formatProvider) => TimeSpanFormat.Format(this, format, formatProvider);
 
         public static TimeSpan operator +(TimeSpan left, TimeSpan right)
         {
@@ -222,21 +229,21 @@ namespace System
             return left._ticks >= right._ticks;
         }
 
-        private static TimeSpan Interval(double value, double scale)
+        private static TimeSpan Interval(double value, double millisecondsPerUnit)
         {
             if (Double.IsNaN(value))
             {
                 throw new ArgumentException("TimeSpan does not accept NaN.");
             }
 
-            double milliseconds = value * scale;
-            double rounded = milliseconds + (value >= 0 ? 0.5 : -0.5);
-            if (rounded > (double)(Int64.MaxValue / TicksPerMillisecond) || rounded < (double)(Int64.MinValue / TicksPerMillisecond))
+            double ticks = value * (millisecondsPerUnit * TicksPerMillisecond);
+            if (ticks > Int64.MaxValue || ticks < Int64.MinValue)
             {
                 throw new OverflowException("TimeSpan overflowed because the duration is too long.");
             }
 
-            return new TimeSpan((long)rounded * TicksPerMillisecond);
+            // 2^63 itself passes the range test, because Int64.MaxValue converts to 2^63; .NET saturates it to Int64.MaxValue.
+            return new TimeSpan(ticks >= Int64.MaxValue ? Int64.MaxValue : (long)ticks);
         }
     }
 }

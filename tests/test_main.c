@@ -5,6 +5,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "iron/iron.h"
 
 static int g_tests_run = 0;
@@ -42,12 +43,13 @@ static iron_bool g_current_test_failed = IRON_FALSE;
 
 TEST(platform_info)
 {
-    const iron_platform_info_t *info = iron_get_platform_info();
-    ASSERT(info != NULL);
-    ASSERT(info->arch_name != NULL);
-    ASSERT(info->os_name != NULL);
-    ASSERT(info->word_size > 0);
-    ASSERT(info->ptr_size > 0);
+    iron_platform_info_t info;
+
+    iron_get_platform_info(&info);
+    ASSERT_EQ(info.ptr_size, sizeof(void *));
+    ASSERT_EQ(info.word_size, sizeof(void *) * 8);
+    ASSERT_EQ(info.endianness, iron_detect_endian());
+    ASSERT(info.page_size >= 1024);
 }
 
 TEST(endian_detection)
@@ -58,19 +60,36 @@ TEST(endian_detection)
 
 TEST(byte_read_write)
 {
+    static const iron_u8 expected[8] = { 0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12 };
     iron_u8 buf[8];
-    
-    /* Test 16-bit */
+
+    /* The helpers must produce and consume little-endian bytes whatever the host byte order. */
     iron_write_u16_le(buf, 0x1234);
+    ASSERT(buf[0] == 0x34 && buf[1] == 0x12);
     ASSERT_EQ(iron_read_u16_le(buf), 0x1234);
-    
-    /* Test 32-bit */
+
     iron_write_u32_le(buf, 0x12345678);
+    ASSERT(buf[0] == 0x78 && buf[1] == 0x56 && buf[2] == 0x34 && buf[3] == 0x12);
     ASSERT_EQ(iron_read_u32_le(buf), 0x12345678);
-    
-    /* Test 64-bit */
+
     iron_write_u64_le(buf, 0x123456789ABCDEF0ULL);
+    ASSERT(memcmp(buf, expected, sizeof(expected)) == 0);
     ASSERT_EQ(iron_read_u64_le(buf), 0x123456789ABCDEF0ULL);
+    ASSERT_EQ(iron_read_u32_le(expected + 4), 0x12345678);
+}
+
+TEST(size_mul_add)
+{
+    iron_size result = 7;
+
+    ASSERT(iron_size_mul_add(3, 4, 5, &result) && result == 17);
+    ASSERT(iron_size_mul_add(0, SIZE_MAX, 0, &result) && result == 0);
+    ASSERT(iron_size_mul_add(SIZE_MAX, 0, 9, &result) && result == 9);
+    ASSERT(iron_size_mul_add(SIZE_MAX, 1, 0, &result) && result == SIZE_MAX);
+    result = 7;
+    ASSERT(!iron_size_mul_add(SIZE_MAX, 1, 1, &result) && result == 7);
+    ASSERT(!iron_size_mul_add(SIZE_MAX / 2 + 1, 2, 0, &result) && result == 7);
+    ASSERT(!iron_size_mul_add(2, SIZE_MAX / 2, 2, &result) && result == 7);
 }
 
 /* ============================================================================
@@ -114,6 +133,166 @@ TEST(arena_allocator)
     iron_allocator_destroy(&arena.base);
 }
 
+/* Frames save and restore marks around allocations that spill into new blocks, again and again: the blocks emptied by a
+ * restore are reused or kept in the chain, never lost (the sanitizer builds report a lost block as a leak). */
+TEST(arena_reuses_blocks_after_restore)
+{
+    iron_arena_t arena;
+    iron_arena_mark_t mark;
+    iron_u32 round;
+    iron_u32 i;
+    iron_size first_total;
+
+    iron_arena_init(&arena, NULL, 256);
+    ASSERT(iron_alloc(&arena.base, 64) != NULL);
+    mark = iron_arena_save(&arena);
+    first_total = 0;
+    for (round = 0; round < 50; round++) {
+        for (i = 0; i < 40; i++) {
+            iron_u8 *memory = (iron_u8 *)iron_alloc(&arena.base, 100 + (i % 3) * 200);
+
+            ASSERT(memory != NULL);
+            memory[0] = (iron_u8)i;
+        }
+        if (round == 0) {
+            first_total = arena.total_allocated;
+        }
+        iron_arena_restore(&arena, mark);
+    }
+    /* The same sequence fits in the blocks of the first round. */
+    ASSERT_EQ(arena.total_allocated, first_total);
+    iron_allocator_destroy(&arena.base);
+}
+
+TEST(arena_growing_requests_keep_bounded_memory)
+{
+    iron_arena_t arena;
+    iron_arena_mark_t mark;
+    iron_u32 i;
+    iron_size largest;
+
+    iron_arena_init(&arena, NULL, 4096);
+    mark = iron_arena_save(&arena);
+    for (i = 0; i < 2000; i++) {
+        iron_size size = 8192 + 64 * (iron_size)i;
+        iron_u8 *memory = (iron_u8 *)iron_alloc(&arena.base, size);
+
+        ASSERT(memory != NULL);
+        memory[size - 1] = 1;
+        iron_arena_restore(&arena, mark);
+    }
+    /* A too-small empty block is replaced, not kept: what is held stays near the largest single request. */
+    largest = 8192 + 64 * (iron_size)1999;
+    ASSERT(arena.total_allocated < 2 * largest + 8192);
+    iron_allocator_destroy(&arena.base);
+}
+
+TEST(arena_aligns_and_rejects_overflowing_sizes)
+{
+    iron_arena_t arena;
+    iron_u32 i;
+
+    iron_arena_init(&arena, NULL, 1024);
+    for (i = 0; i < 100; i++) {
+        void *memory = iron_alloc_aligned(&arena.base, 1 + i * 7, 16);
+
+        ASSERT(memory != NULL);
+        ASSERT_EQ((uintptr_t)memory % 16, 0);
+    }
+    ASSERT(iron_alloc_aligned(&arena.base, 24, 64) != NULL);
+    ASSERT_EQ((uintptr_t)iron_alloc_aligned(&arena.base, 24, 64) % 64, 0);
+    ASSERT(iron_alloc(&arena.base, SIZE_MAX - 15) == NULL);
+    ASSERT(iron_alloc(&arena.base, SIZE_MAX) == NULL);
+    ASSERT(iron_alloc(&arena.base, 32) != NULL);
+    iron_allocator_destroy(&arena.base);
+}
+
+TEST(platform_random_bytes)
+{
+    iron_u8 first[600];
+    iron_u8 second[600];
+    iron_size index;
+    iron_size zero_bytes = 0;
+
+    memset(first, 0, sizeof(first));
+    memset(second, 0, sizeof(second));
+    ASSERT(iron_platform_random_bytes(first, sizeof(first)));
+    ASSERT(iron_platform_random_bytes(second, sizeof(second)));
+    ASSERT(memcmp(first, second, sizeof(first)) != 0);
+    for (index = 0; index < sizeof(first); index++) {
+        zero_bytes += first[index] == 0;
+    }
+    /* About 2 zero bytes expected out of 600; all of them zero would mean the buffer was never filled. */
+    ASSERT(zero_bytes < 50);
+    ASSERT(iron_platform_random_bytes(first, 0));
+}
+
+/* The offset must turn the UTC calendar of an instant into the local calendar the C library gives for it. The instants
+ * are now and half a year away, so both seasons are seen; older ones are not compared, because the C library of Windows
+ * applies the current year's rules to every year. Instants far from now must only convert. */
+TEST(platform_local_utc_offset)
+{
+    static const iron_i64 distant[] = { 0, -86400, 951782400, 2147483647, 253402300799LL, -62135596800LL };
+    iron_i64 utc_ticks;
+    iron_i64 local_ticks;
+    iron_i64 now;
+    iron_size index;
+
+    ASSERT(iron_platform_get_utc_ticks(&utc_ticks));
+    /* .NET ticks (100 ns since 0001-01-01) to Unix seconds. */
+    now = (utc_ticks - 621355968000000000LL) / 10000000;
+    for (index = 0; index < 3; index++) {
+        iron_i64 seconds = now + ((iron_i64)index - 1) * 182 * 86400;
+        iron_i32 offset = 0;
+        iron_bool is_dst = IRON_FALSE;
+        time_t instant = (time_t)seconds;
+        time_t shifted;
+        struct tm local_copy;
+        struct tm *expected;
+        struct tm *shifted_utc;
+
+        expected = localtime(&instant);
+        ASSERT(expected != NULL);
+        local_copy = *expected;
+        ASSERT(iron_platform_local_utc_offset(seconds, &offset, &is_dst));
+        ASSERT(offset > -18 * 3600 && offset < 18 * 3600);
+        ASSERT(is_dst == (local_copy.tm_isdst > 0));
+        shifted = (time_t)(seconds + offset);
+        shifted_utc = gmtime(&shifted);
+        ASSERT(shifted_utc != NULL);
+        ASSERT(shifted_utc->tm_year == local_copy.tm_year && shifted_utc->tm_mon == local_copy.tm_mon && shifted_utc->tm_mday == local_copy.tm_mday);
+        ASSERT(shifted_utc->tm_hour == local_copy.tm_hour && shifted_utc->tm_min == local_copy.tm_min && shifted_utc->tm_sec == local_copy.tm_sec);
+    }
+
+    for (index = 0; index < sizeof(distant) / sizeof(distant[0]); index++) {
+        iron_i32 offset = 0;
+        iron_bool is_dst = IRON_FALSE;
+
+        ASSERT(iron_platform_local_utc_offset(distant[index], &offset, &is_dst));
+        ASSERT(offset > -18 * 3600 && offset < 18 * 3600);
+    }
+
+    /* The offset of now agrees with the platform's local clock. */
+    ASSERT(iron_platform_get_utc_ticks(&utc_ticks) && iron_platform_get_local_ticks(&local_ticks));
+    {
+        iron_i32 offset = 0;
+        iron_bool is_dst = IRON_FALSE;
+        iron_i64 difference;
+
+        ASSERT(iron_platform_local_utc_offset((utc_ticks - 621355968000000000LL) / 10000000, &offset, &is_dst));
+        difference = (local_ticks - utc_ticks) / 10000000 - offset;
+        ASSERT(difference >= -2 && difference <= 2);
+    }
+    ASSERT(!iron_platform_local_utc_offset(0, NULL, NULL));
+}
+
+/* Only the argument checks: real text would go to the host's system log on every run. */
+TEST(platform_debug_log)
+{
+    iron_platform_debug_log(NULL, 0);
+    iron_platform_debug_log(NULL, 16);
+}
+
 TEST(pool_allocator)
 {
     iron_pool_t pool;
@@ -152,6 +331,40 @@ TEST(string_builder)
     iron_sb_destroy(&sb);
 }
 
+TEST(string_builder_caller_buffer)
+{
+    iron_string_builder_t sb;
+    char buffer[8];
+
+    iron_sb_init_buffer(&sb, NULL, buffer, sizeof(buffer));
+    iron_sb_append_cstr(&sb, "Hello");
+    ASSERT(sb.data == buffer);
+    iron_sb_append_cstr(&sb, " World");
+    ASSERT(!iron_sb_failed(&sb));
+    ASSERT(sb.data != buffer);
+    ASSERT_EQ(sb.length, 11);
+    ASSERT_STR_EQ(sb.data, "Hello World");
+    iron_sb_destroy(&sb);
+}
+
+TEST(string_builder_long_printf)
+{
+    iron_string_builder_t sb;
+    char long_text[3000];
+
+    memset(long_text, 'x', sizeof(long_text) - 1);
+    long_text[sizeof(long_text) - 1] = '\0';
+    iron_sb_init(&sb, NULL, 16);
+    iron_sb_printf(&sb, "<%s>", long_text);
+    ASSERT(!iron_sb_failed(&sb));
+    ASSERT_EQ(sb.length, sizeof(long_text) + 1);
+    ASSERT_EQ(sb.data[0], '<');
+    ASSERT_EQ(sb.data[sizeof(long_text) - 1], 'x');
+    ASSERT_EQ(sb.data[sizeof(long_text)], '>');
+    ASSERT_EQ(sb.data[sb.length], '\0');
+    iron_sb_destroy(&sb);
+}
+
 TEST(hashmap)
 {
     iron_hashmap_t map;
@@ -175,6 +388,44 @@ TEST(hashmap)
     ASSERT(iron_hashmap_remove(&map, &key1));
     ASSERT(!iron_hashmap_get(&map, &key1, &result));
     
+    iron_hashmap_destroy(&map);
+}
+
+/* Many keys through growth, then removal of every third one: backward-shift deletion must keep every probe run
+ * reachable, and the slot iteration must see exactly the live entries. */
+TEST(hashmap_many_keys)
+{
+    iron_hashmap_t map;
+    iron_u32 key;
+    iron_u32 value;
+    iron_u32 slot;
+    iron_u32 live;
+
+    iron_hashmap_init(&map, NULL, sizeof(iron_u32), sizeof(iron_u32), iron_hash_u32, NULL);
+    for (key = 1; key <= 5000; key++) {
+        value = key * 7;
+        ASSERT(iron_hashmap_set(&map, &key, &value));
+    }
+    for (key = 3; key <= 5000; key += 3) {
+        ASSERT(iron_hashmap_remove(&map, &key));
+        ASSERT(!iron_hashmap_remove(&map, &key));
+    }
+    for (key = 1; key <= 5000; key++) {
+        iron_bool found = iron_hashmap_get(&map, &key, &value);
+
+        ASSERT_EQ(found, key % 3 != 0);
+        if (found) {
+            ASSERT_EQ(value, key * 7);
+        }
+    }
+    live = 0;
+    for (slot = 0; slot < map.capacity; slot++) {
+        if (iron_hashmap_slot_value(&map, slot)) {
+            live++;
+        }
+    }
+    ASSERT_EQ(live, 5000 - 5000 / 3);
+    ASSERT_EQ(map.count, live);
     iron_hashmap_destroy(&map);
 }
 
@@ -290,11 +541,22 @@ TEST(eval_stack)
  * Threading Tests
  * ============================================================================ */
 
-static volatile iron_i32 g_once_count = 0;
+typedef struct mutex_counter {
+    iron_mutex_t *mutex;
+    iron_u32 value;
+} mutex_counter_t;
 
-static void once_initializer(void)
+static void *add_under_mutex(void *argument)
 {
-    iron_atomic_inc_i32(&g_once_count);
+    mutex_counter_t *counter = (mutex_counter_t *)argument;
+    iron_u32 i;
+
+    for (i = 0; i < 100000; i++) {
+        iron_mutex_lock(counter->mutex);
+        counter->value++;
+        iron_mutex_unlock(counter->mutex);
+    }
+    return NULL;
 }
 
 static void *increment_thread(void *argument)
@@ -306,16 +568,6 @@ static void *increment_thread(void *argument)
     return argument;
 }
 
-static void *semaphore_post_thread(void *argument)
-{
-    iron_semaphore_t *semaphore;
-
-    semaphore = (iron_semaphore_t *)argument;
-    iron_thread_sleep(10);
-    iron_semaphore_post(semaphore);
-    return argument;
-}
-
 TEST(thread_lifecycle)
 {
     volatile iron_i32 value;
@@ -324,7 +576,7 @@ TEST(thread_lifecycle)
     void *thread_result;
 
     value = 0;
-    result = iron_thread_create_simple(&thread, increment_thread, (void *)&value);
+    result = iron_thread_start(&thread, increment_thread, (void *)&value);
     ASSERT(IRON_RESULT_OK(result));
 
     thread_result = NULL;
@@ -337,92 +589,22 @@ TEST(thread_lifecycle)
 TEST(mutex)
 {
     iron_mutex_t mutex;
-    iron_result_t result;
-    
-    result = iron_mutex_init(&mutex);
-    ASSERT(IRON_RESULT_OK(result));
-    
-    iron_mutex_lock(&mutex);
-    ASSERT(!iron_mutex_trylock(&mutex)); /* Should fail - already locked */
-    iron_mutex_unlock(&mutex);
-    
-    ASSERT(iron_mutex_trylock(&mutex)); /* Should succeed */
-    iron_mutex_unlock(&mutex);
-    
-    iron_mutex_destroy(&mutex);
-}
-
-TEST(recursive_mutex)
-{
-    iron_rmutex_t mutex;
-    iron_result_t result;
-
-    result = iron_rmutex_init(&mutex);
-    ASSERT(IRON_RESULT_OK(result));
-
-    iron_rmutex_lock(&mutex);
-    ASSERT(iron_rmutex_trylock(&mutex));
-    iron_rmutex_unlock(&mutex);
-    iron_rmutex_unlock(&mutex);
-    iron_rmutex_destroy(&mutex);
-}
-
-TEST(read_write_lock)
-{
-    iron_rwlock_t lock;
-    iron_result_t result;
-
-    result = iron_rwlock_init(&lock);
-    ASSERT(IRON_RESULT_OK(result));
-
-    iron_rwlock_rdlock(&lock);
-    ASSERT(!iron_rwlock_trywrlock(&lock));
-    iron_rwlock_unlock(&lock);
-
-    iron_rwlock_wrlock(&lock);
-    ASSERT(!iron_rwlock_tryrdlock(&lock));
-    iron_rwlock_unlock(&lock);
-    iron_rwlock_destroy(&lock);
-}
-
-TEST(semaphore)
-{
-    iron_semaphore_t semaphore;
     iron_thread_t thread;
-    iron_result_t result;
+    mutex_counter_t counter;
+    iron_u32 i;
 
-    result = iron_semaphore_init(&semaphore, 0);
-    ASSERT(IRON_RESULT_OK(result));
-    ASSERT(!iron_semaphore_trywait(&semaphore));
-
-    result = iron_thread_create_simple(&thread, semaphore_post_thread, &semaphore);
-    ASSERT(IRON_RESULT_OK(result));
-    ASSERT(iron_semaphore_timedwait(&semaphore, 1000));
+    ASSERT(IRON_RESULT_OK(iron_mutex_init(&mutex)));
+    counter.mutex = &mutex;
+    counter.value = 0;
+    ASSERT(IRON_RESULT_OK(iron_thread_start(&thread, add_under_mutex, &counter)));
+    for (i = 0; i < 100000; i++) {
+        iron_mutex_lock(&mutex);
+        counter.value++;
+        iron_mutex_unlock(&mutex);
+    }
     ASSERT(IRON_RESULT_OK(iron_thread_join(&thread, NULL)));
-    ASSERT(!iron_semaphore_timedwait(&semaphore, 1));
-    iron_semaphore_destroy(&semaphore);
-}
-
-TEST(event)
-{
-    iron_event_t event;
-    iron_result_t result;
-
-    result = iron_event_init(&event, IRON_TRUE, IRON_FALSE);
-    ASSERT(IRON_RESULT_OK(result));
-    ASSERT(!iron_event_timedwait(&event, 1));
-    iron_event_set(&event);
-    ASSERT(iron_event_timedwait(&event, 1));
-    ASSERT(iron_event_timedwait(&event, 1));
-    iron_event_reset(&event);
-    ASSERT(!iron_event_timedwait(&event, 1));
-    iron_event_destroy(&event);
-
-    result = iron_event_init(&event, IRON_FALSE, IRON_TRUE);
-    ASSERT(IRON_RESULT_OK(result));
-    ASSERT(iron_event_timedwait(&event, 1));
-    ASSERT(!iron_event_timedwait(&event, 1));
-    iron_event_destroy(&event);
+    ASSERT_EQ(counter.value, 200000);
+    iron_mutex_destroy(&mutex);
 }
 
 TEST(thread_local_storage)
@@ -440,54 +622,36 @@ TEST(thread_local_storage)
     iron_tls_destroy(&key);
 }
 
-TEST(once)
-{
-    iron_once_t once = IRON_ONCE_INIT;
-
-    g_once_count = 0;
-    iron_once(&once, once_initializer);
-    iron_once(&once, once_initializer);
-    ASSERT_EQ(iron_atomic_load_i32(&g_once_count), 1);
-}
-
-TEST(spinlock)
-{
-    iron_spinlock_t lock = IRON_SPINLOCK_INIT;
-    
-    iron_spinlock_lock(&lock);
-    ASSERT(!iron_spinlock_trylock(&lock));
-    iron_spinlock_unlock(&lock);
-    
-    ASSERT(iron_spinlock_trylock(&lock));
-    iron_spinlock_unlock(&lock);
-}
-
 TEST(atomics)
 {
     volatile iron_i32 val = 0;
-#ifndef IRON_NO_NATIVE_64BIT
     volatile iron_i64 val64 = 0;
-#endif
-    
+    int first;
+    int second;
+    void *volatile pointer = &first;
+
     iron_atomic_store_i32(&val, 42);
     ASSERT_EQ(iron_atomic_load_i32(&val), 42);
-    
     ASSERT_EQ(iron_atomic_add_i32(&val, 10), 42);
     ASSERT_EQ(iron_atomic_load_i32(&val), 52);
-    
     ASSERT(iron_atomic_cas_i32(&val, 52, 100));
-    ASSERT_EQ(iron_atomic_load_i32(&val), 100);
-    
-    ASSERT(!iron_atomic_cas_i32(&val, 52, 200)); /* Should fail */
-    ASSERT_EQ(iron_atomic_load_i32(&val), 100);
+    ASSERT(!iron_atomic_cas_i32(&val, 52, 200));
+    ASSERT_EQ(iron_atomic_exchange_i32(&val, 7), 100);
+    ASSERT_EQ(iron_atomic_inc_i32(&val), 7);
+    ASSERT_EQ(iron_atomic_dec_i32(&val), 8);
+    ASSERT_EQ(iron_atomic_load_i32(&val), 7);
 
-#ifndef IRON_NO_NATIVE_64BIT
     iron_atomic_store_i64(&val64, 0x100000000LL);
     ASSERT_EQ(iron_atomic_add_i64(&val64, 5), 0x100000000LL);
     ASSERT(iron_atomic_cas_i64(&val64, 0x100000005LL, 9));
     ASSERT_EQ(iron_atomic_exchange_i64(&val64, 12), 9);
     ASSERT_EQ(iron_atomic_load_i64(&val64), 12);
-#endif
+
+    ASSERT_EQ(iron_atomic_load_ptr(&pointer), &first);
+    ASSERT(iron_atomic_cas_ptr(&pointer, &first, &second));
+    ASSERT(!iron_atomic_cas_ptr(&pointer, &first, NULL));
+    ASSERT_EQ(iron_atomic_exchange_ptr(&pointer, NULL), &second);
+    iron_atomic_fence_seq_cst();
 }
 
 /* ============================================================================
@@ -510,6 +674,49 @@ static iron_interp_result_t execute_control_flow_instruction(const iron_u8 *code
     result = iron_exec_instruction(&thread);
     *offset = frame.ip;
     return result;
+}
+
+/* Copies whose source has no root other than the pending copy: each copy reads from the previous, unrooted object,
+ * and the last one from inside an object. Every allocation collects (threshold of one byte) and the heap limit is far
+ * below the total allocated, so a copy that kept its source unrooted or did not collect fails here. */
+TEST(gc_copy_collects_and_keeps_source)
+{
+    iron_domain_t *domain;
+    iron_domain_config_t domain_config;
+    iron_exec_context_t *ctx;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_u8 *object;
+    iron_u8 *half;
+    iron_u32 i;
+    iron_u32 j;
+    iron_bool intact = IRON_TRUE;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-copy";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.max_heap_size = 64 * 1024;
+    config.gc.threshold = 1;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+
+    object = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 64);
+    ASSERT(object != NULL);
+    for (j = 0; j < 64; j++) {
+        object[j] = (iron_u8)(j * 7 + 1);
+    }
+    for (i = 0; i < 5000 && object; i++) {
+        object = (iron_u8 *)iron_gc_alloc_copy(&ctx->gc, NULL, 64, object);
+    }
+    ASSERT(object != NULL);
+    half = (iron_u8 *)iron_gc_alloc_copy(&ctx->gc, NULL, 32, object + 32);
+    ASSERT(half != NULL);
+    for (j = 0; j < 32 && intact; j++) {
+        intact = half[j] == (iron_u8)((j + 32) * 7 + 1);
+    }
+    ASSERT(intact);
+
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
 }
 
 TEST(leave_full_width_displacement)
@@ -572,7 +779,8 @@ TEST(fault_preserves_suspended_exception)
     iron_runtime_method_t method;
     iron_method_body_t body;
     iron_exception_clause_t clause;
-    iron_exception_t exception;
+    iron_u64 exception_storage[2];
+    iron_exception_t *exception = (iron_exception_t *)(void *)exception_storage;
     iron_bool entered;
     iron_interp_result_t result;
 
@@ -582,12 +790,12 @@ TEST(fault_preserves_suspended_exception)
     memset(&method, 0, sizeof(method));
     memset(&body, 0, sizeof(body));
     memset(&clause, 0, sizeof(clause));
-    memset(&exception, 0, sizeof(exception));
+    memset(exception_storage, 0, sizeof(exception_storage));
 
     context.allocator = iron_system_allocator();
     thread.exec_ctx = &context;
     thread.current_frame = &frame;
-    thread.exception_state.current_exception = &exception;
+    thread.exception_state.current_exception = exception;
     frame.method = &method;
     frame.code = code;
     frame.code_size = sizeof(code);
@@ -599,15 +807,15 @@ TEST(fault_preserves_suspended_exception)
     clause.handler_offset = 1;
     clause.handler_length = 1;
 
-    entered = iron_exec_enter_finally(&thread, 0, 0, 0, &exception);
+    entered = iron_exec_enter_finally(&thread, 0, 0, 0, exception);
     ASSERT(entered);
     ASSERT_EQ(thread.exception_state.current_exception, NULL);
-    ASSERT_EQ(frame.finally_continuation->exception, &exception);
+    ASSERT_EQ(frame.finally_continuation->exception, exception);
 
     result = iron_exec_instruction(&thread);
     iron_exec_discard_finally(&thread, UINT32_MAX);
     ASSERT_EQ(result, IRON_INTERP_EXCEPTION);
-    ASSERT_EQ(thread.exception_state.current_exception, &exception);
+    ASSERT_EQ(thread.exception_state.current_exception, exception);
     ASSERT_EQ(frame.finally_continuation, NULL);
     ASSERT_EQ(frame.flags & IRON_FRAME_FINALLY, 0);
 }
@@ -625,14 +833,24 @@ int main(void)
     RUN_TEST(platform_info);
     RUN_TEST(endian_detection);
     RUN_TEST(byte_read_write);
+    RUN_TEST(size_mul_add);
     printf("\n");
     
     printf("Memory Tests:\n");
     RUN_TEST(system_allocator);
     RUN_TEST(arena_allocator);
+    RUN_TEST(arena_reuses_blocks_after_restore);
+    RUN_TEST(arena_growing_requests_keep_bounded_memory);
+    RUN_TEST(arena_aligns_and_rejects_overflowing_sizes);
+    RUN_TEST(platform_random_bytes);
+    RUN_TEST(platform_local_utc_offset);
+    RUN_TEST(platform_debug_log);
     RUN_TEST(pool_allocator);
     RUN_TEST(string_builder);
+    RUN_TEST(string_builder_long_printf);
+    RUN_TEST(string_builder_caller_buffer);
     RUN_TEST(hashmap);
+    RUN_TEST(hashmap_many_keys);
     printf("\n");
     
     printf("Type Tests:\n");
@@ -649,6 +867,7 @@ int main(void)
     
     printf("Stack Tests:\n");
     RUN_TEST(eval_stack);
+    RUN_TEST(gc_copy_collects_and_keeps_source);
     RUN_TEST(leave_full_width_displacement);
     RUN_TEST(leave_operand_validation);
     RUN_TEST(endfinally_requires_active_handler);
@@ -658,13 +877,7 @@ int main(void)
     printf("Threading Tests:\n");
     RUN_TEST(thread_lifecycle);
     RUN_TEST(mutex);
-    RUN_TEST(recursive_mutex);
-    RUN_TEST(read_write_lock);
-    RUN_TEST(semaphore);
-    RUN_TEST(event);
     RUN_TEST(thread_local_storage);
-    RUN_TEST(once);
-    RUN_TEST(spinlock);
     RUN_TEST(atomics);
     printf("\n");
     

@@ -1,0 +1,23 @@
+True False
+True 0
+True True
+0
+True False True 0
+[IEquatable] True
+False True 0
+[object] True
+GenericEqualityComparer`1 ObjectEqualityComparer`1 NullableEqualityComparer`1 True
+True True False 0
+equals mismatched: ArgumentException: Type of argument is not compatible with the generic comparer.
+hash mismatched: ArgumentException: Type of argument is not compatible with the generic comparer.
+-1 -1 1 0
+1 1
+1
+-1 -1 1
+GenericComparer`1 ObjectComparer`1 NullableComparer`1
+derived: -1
+not comparable: ArgumentException: At least one object must implement IComparable.
+same instance: 0
+sort not comparable: InvalidOperationException: Failed to compare two elements in the array. / ArgumentException: At least one object must implement IComparable.
+-1 0 -1 1
+compare mismatched: ArgumentException: Type of argument is not compatible with the generic comparer.

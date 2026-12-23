@@ -3,8 +3,27 @@ namespace System
     /// <summary>
     /// Represents a point in time together with its offset from Coordinated Universal Time.
     /// </summary>
-    public partial struct DateTimeOffset
+    public struct DateTimeOffset : IComparable, IFormattable, IComparable<DateTimeOffset>, IEquatable<DateTimeOffset>
     {
+        public int CompareTo(DateTimeOffset value)
+        {
+            return Compare(this, value);
+        }
+
+        public int CompareTo(object value)
+        {
+            if (value == null)
+            {
+                return 1;
+            }
+            if (!(value is DateTimeOffset))
+            {
+                throw new ArgumentException(SR.Arg_MustBeDateTimeOffset);
+            }
+
+            return CompareTo((DateTimeOffset)value);
+        }
+
         private const long UnixEpochTicks = 621355968000000000;
         private const int MaxOffsetMinutes = 14 * 60;
 
@@ -34,7 +53,7 @@ namespace System
             }
             else
             {
-                offsetTicks = CurrentLocalOffsetTicks();
+                offsetTicks = DateTime.LocalUtcOffset(dateTime).Ticks;
             }
 
             int offsetMinutes = ValidateOffset(new TimeSpan(offsetTicks));
@@ -160,7 +179,7 @@ namespace System
 
         public DateTimeOffset ToLocalTime()
         {
-            return ToOffset(new TimeSpan(CurrentLocalOffsetTicks()));
+            return ToOffset(DateTime.LocalUtcOffset(UtcDateTime));
         }
 
         public DateTimeOffset ToUniversalTime()
@@ -237,20 +256,13 @@ namespace System
             return (int)_utcTicks ^ (int)(_utcTicks >> 32);
         }
 
-        public override string ToString()
-        {
-            int totalMinutes = _offsetMinutes;
-            char sign = '+';
-            if (totalMinutes < 0)
-            {
-                sign = '-';
-                totalMinutes = -totalMinutes;
-            }
+        public override string ToString() => DateTimeFormat.Format(DateTime, null, null, Offset);
 
-            int offsetHours = totalMinutes / 60;
-            int offsetMinutes = totalMinutes % 60;
-            return DateTime.ToString() + " " + sign + offsetHours.ToString().PadLeft(2, '0') + ":" + offsetMinutes.ToString().PadLeft(2, '0');
-        }
+        public string ToString(string format) => DateTimeFormat.Format(DateTime, format, null, Offset);
+
+        public string ToString(IFormatProvider formatProvider) => DateTimeFormat.Format(DateTime, null, formatProvider, Offset);
+
+        public string ToString(string format, IFormatProvider formatProvider) => DateTimeFormat.Format(DateTime, format, formatProvider, Offset);
 
         public static DateTimeOffset operator +(DateTimeOffset value, TimeSpan duration)
         {
@@ -319,12 +331,6 @@ namespace System
             {
                 throw new ArgumentOutOfRangeException("offset");
             }
-        }
-
-        private static long CurrentLocalOffsetTicks()
-        {
-            long offsetTicks = Environment.GetLocalNowTicks() - Environment.GetUtcNowTicks();
-            return offsetTicks / TimeSpan.TicksPerMinute * TimeSpan.TicksPerMinute;
         }
     }
 }

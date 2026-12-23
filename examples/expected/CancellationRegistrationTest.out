@@ -1,0 +1,5 @@
+CancellationRegistrationTest: pending removal passed
+CancellationRegistrationTest: identity and self disposal passed
+CancellationRegistrationTest: executing disposal passed
+CancellationRegistrationTest: exception policy passed
+CancellationRegistrationTest passed

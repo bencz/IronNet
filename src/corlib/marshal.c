@@ -9,43 +9,6 @@
 #include <stdint.h>
 #include <string.h>
 
-static void *native_pointer_argument(const iron_stack_value_t *argument)
-{
-    void *pointer;
-
-    if (!argument) {
-        return NULL;
-    }
-
-    switch (argument->type) {
-        case IRON_VAL_PTR:
-        case IRON_VAL_METHOD_PTR:
-            return argument->value.ptr;
-
-        case IRON_VAL_BYREF:
-            return argument->value.byref.ptr;
-
-        case IRON_VAL_I32:
-            return (void *)(uintptr_t)(iron_u32)argument->value.i32;
-
-        case IRON_VAL_I64:
-            return (void *)(uintptr_t)(iron_u64)argument->value.i64;
-
-        case IRON_VAL_OBJ:
-        case IRON_VAL_VALUETYPE:
-            if (!argument->value.obj) {
-                return NULL;
-            }
-
-            pointer = NULL;
-            memcpy(&pointer, argument->value.obj, sizeof(pointer));
-            return pointer;
-
-        default:
-            return NULL;
-    }
-}
-
 static iron_result_t validate_byte_array_range(void *array, iron_i32 start_index, iron_i32 length, const char *parameter_name)
 {
     iron_u32 array_length;
@@ -126,7 +89,7 @@ iron_result_t icall_Marshal_FreeHGlobal(iron_exec_context_t *ctx, iron_stack_val
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Marshal.FreeHGlobal requires a native pointer");
     }
 
-    iron_platform_free_hglobal(native_pointer_argument(&args[0]));
+    iron_platform_free_hglobal(iron_corlib_pointer_argument(&args[0]));
     return IRON_SUCCESS;
 }
 
@@ -147,7 +110,7 @@ iron_result_t icall_Marshal_CopyToNative(iron_exec_context_t *ctx, iron_stack_va
 
     array = iron_corlib_object_argument(&args[0]);
     start_index = args[1].value.i32;
-    destination = native_pointer_argument(&args[2]);
+    destination = iron_corlib_pointer_argument(&args[2]);
     length = args[3].value.i32;
     validation = validate_byte_array_range(array, start_index, length, "Marshal.Copy received a null source array");
     if (!IRON_RESULT_OK(validation)) {
@@ -179,7 +142,7 @@ iron_result_t icall_Marshal_CopyFromNative(iron_exec_context_t *ctx, iron_stack_
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Marshal.CopyFromNative requires four arguments");
     }
 
-    source = native_pointer_argument(&args[0]);
+    source = iron_corlib_pointer_argument(&args[0]);
     array = iron_corlib_object_argument(&args[1]);
     start_index = args[2].value.i32;
     length = args[3].value.i32;
@@ -206,7 +169,7 @@ iron_result_t icall_Marshal_PtrToStringAnsiCore(iron_exec_context_t *ctx, iron_s
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Marshal.PtrToStringAnsi requires a native pointer and a result slot");
     }
 
-    source = (const char *)native_pointer_argument(&args[0]);
+    source = (const char *)iron_corlib_pointer_argument(&args[0]);
     if (!source) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Marshal.PtrToStringAnsi received a null pointer");
     }
@@ -229,7 +192,7 @@ iron_result_t icall_Marshal_PtrToStringUniCore(iron_exec_context_t *ctx, iron_st
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Marshal.PtrToStringUni requires a native pointer and a result slot");
     }
 
-    source = (const iron_u16 *)native_pointer_argument(&args[0]);
+    source = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
     if (!source) {
         return IRON_ERROR(IRON_ERR_NULL_POINTER, "Marshal.PtrToStringUni received a null pointer");
     }
@@ -294,11 +257,10 @@ iron_result_t icall_Marshal_StringToHGlobalUniCore(iron_exec_context_t *ctx, iro
 
     string_object = iron_corlib_object_argument(&args[0]);
     length = iron_string_get_length(string_object);
-    if ((iron_size)length > ((iron_size)-1 / sizeof(iron_u16)) - 1) {
+    if (!iron_size_mul_add(length, sizeof(iron_u16), sizeof(iron_u16), &byte_count)) {
         return IRON_ERROR(IRON_ERR_BUFFER_OVERFLOW, "The managed string is too large for native UTF-16 storage");
     }
 
-    byte_count = ((iron_size)length + 1) * sizeof(iron_u16);
     allocation = (iron_u16 *)iron_platform_alloc_hglobal(byte_count);
     if (allocation) {
         iron_memcpy(allocation, iron_string_get_chars(string_object), (iron_size)length * sizeof(iron_u16));

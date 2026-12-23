@@ -1,0 +1,16 @@
+=== Class Field Test ===
+Creating Point:
+(10, 20)
+Modifying fields:
+(30, 40)
+Creating Line with Points:
+Line from (0, 0)
+ to (100, 100)
+Modifying referenced Point:
+Line from (5, 5)
+ to (100, 100)
+Multiple objects:
+Point 0: (1, 1)
+Point 1: (2, 2)
+Point 2: (3, 3)
+=== Class Field Test Complete ===

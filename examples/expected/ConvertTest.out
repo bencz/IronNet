@@ -1,0 +1,106 @@
+Boolean(True) Boolean=True Char=InvalidCastException SByte=1 Byte=1 Int16=1 UInt16=1 Int32=1 UInt32=1 Int64=1 UInt64=1 Single=1 Double=1 Decimal=1 String=True
+Boolean(False) Boolean=False Char=InvalidCastException SByte=0 Byte=0 Int16=0 UInt16=0 Int32=0 UInt32=0 Int64=0 UInt64=0 Single=0 Double=0 Decimal=0 String=False
+Char(U+0041) Boolean=InvalidCastException Char=U+0041 SByte=65 Byte=65 Int16=65 UInt16=65 Int32=65 UInt32=65 Int64=65 UInt64=65 Single=InvalidCastException Double=InvalidCastException Decimal=InvalidCastException String=A
+SByte(-5) Boolean=True Char=OverflowException SByte=-5 Byte=OverflowException Int16=-5 UInt16=OverflowException Int32=-5 UInt32=OverflowException Int64=-5 UInt64=OverflowException Single=-5 Double=-5 Decimal=-5 String=-5
+Byte(200) Boolean=True Char=U+00C8 SByte=OverflowException Byte=200 Int16=200 UInt16=200 Int32=200 UInt32=200 Int64=200 UInt64=200 Single=200 Double=200 Decimal=200 String=200
+Int16(-300) Boolean=True Char=OverflowException SByte=OverflowException Byte=OverflowException Int16=-300 UInt16=OverflowException Int32=-300 UInt32=OverflowException Int64=-300 UInt64=OverflowException Single=-300 Double=-300 Decimal=-300 String=-300
+UInt16(65535) Boolean=True Char=U+FFFF SByte=OverflowException Byte=OverflowException Int16=OverflowException UInt16=65535 Int32=65535 UInt32=65535 Int64=65535 UInt64=65535 Single=65535 Double=65535 Decimal=65535 String=65535
+Int32(-70000) Boolean=True Char=OverflowException SByte=OverflowException Byte=OverflowException Int16=OverflowException UInt16=OverflowException Int32=-70000 UInt32=OverflowException Int64=-70000 UInt64=OverflowException Single=-70000 Double=-70000 Decimal=-70000 String=-70000
+UInt32(4000000000) Boolean=True Char=OverflowException SByte=OverflowException Byte=OverflowException Int16=OverflowException UInt16=OverflowException Int32=OverflowException UInt32=4000000000 Int64=4000000000 UInt64=4000000000 Single=4E+09 Double=4000000000 Decimal=4000000000 String=4000000000
+Int64(-5000000000) Boolean=True Char=OverflowException SByte=OverflowException Byte=OverflowException Int16=OverflowException UInt16=OverflowException Int32=OverflowException UInt32=OverflowException Int64=-5000000000 UInt64=OverflowException Single=-5E+09 Double=-5000000000 Decimal=-5000000000 String=-5000000000
+UInt64(18000000000000000000) Boolean=True Char=OverflowException SByte=OverflowException Byte=OverflowException Int16=OverflowException UInt16=OverflowException Int32=OverflowException UInt32=OverflowException Int64=OverflowException UInt64=18000000000000000000 Single=1.8E+19 Double=1.8E+19 Decimal=18000000000000000000 String=18000000000000000000
+Single(2.5) Boolean=True Char=InvalidCastException SByte=2 Byte=2 Int16=2 UInt16=2 Int32=2 UInt32=2 Int64=2 UInt64=2 Single=2.5 Double=2.5 Decimal=2.5 String=2.5
+Double(-3.5) Boolean=True Char=InvalidCastException SByte=-4 Byte=OverflowException Int16=-4 UInt16=OverflowException Int32=-4 UInt32=OverflowException Int64=-4 UInt64=OverflowException Single=-3.5 Double=-3.5 Decimal=-3.5 String=-3.5
+Double(1E+20) Boolean=True Char=InvalidCastException SByte=OverflowException Byte=OverflowException Int16=OverflowException UInt16=OverflowException Int32=OverflowException UInt32=OverflowException Int64=OverflowException UInt64=OverflowException Single=1E+20 Double=1E+20 Decimal=100000000000000000000 String=1E+20
+Decimal(12.75) Boolean=True Char=InvalidCastException SByte=13 Byte=13 Int16=13 UInt16=13 Int32=13 UInt32=13 Int64=13 UInt64=13 Single=12.75 Double=12.75 Decimal=12.75 String=12.75
+String(123) Boolean=FormatException Char=FormatException SByte=123 Byte=123 Int16=123 UInt16=123 Int32=123 UInt32=123 Int64=123 UInt64=123 Single=123 Double=123 Decimal=123 String=123
+String(-1) Boolean=FormatException Char=FormatException SByte=-1 Byte=OverflowException Int16=-1 UInt16=OverflowException Int32=-1 UInt32=OverflowException Int64=-1 UInt64=OverflowException Single=-1 Double=-1 Decimal=-1 String=-1
+null Boolean=False Char=U+0000 SByte=0 Byte=0 Int16=0 UInt16=0 Int32=0 UInt32=0 Int64=0 UInt64=0 Single=0 Double=0 Decimal=0 String=
+DBNull() Boolean=InvalidCastException Char=InvalidCastException SByte=InvalidCastException Byte=InvalidCastException Int16=InvalidCastException UInt16=InvalidCastException Int32=InvalidCastException UInt32=InvalidCastException Int64=InvalidCastException UInt64=InvalidCastException Single=InvalidCastException Double=InvalidCastException Decimal=InvalidCastException String=
+DateTime(01/02/2020 00:00:00) Boolean=InvalidCastException Char=InvalidCastException SByte=InvalidCastException Byte=InvalidCastException Int16=InvalidCastException UInt16=InvalidCastException Int32=InvalidCastException UInt32=InvalidCastException Int64=InvalidCastException UInt64=InvalidCastException Single=InvalidCastException Double=InvalidCastException Decimal=InvalidCastException String=01/02/2020 00:00:00
+2 4 -2 2 1000000000000000000 254 12 14 0
+int from 2.5e9: OverflowException: Value was either too large or too small for an Int32.
+byte from 255.5: OverflowException: Value was either too large or too small for an unsigned byte.
+sbyte from -128.5: SByte -128
+char from double: InvalidCastException: Invalid cast from 'Double' to 'Char'.
+char from string: FormatException: String must be exactly one character long.
+char null string: ArgumentNullException: Value cannot be null. (Parameter 'value')
+bool from string: Boolean True
+bool from bad string: FormatException: String 'yes' was not recognized as a valid Boolean.
+int from string provider: FormatException: The input string '1,000' was not in a correct format.
+double from string: Double 1500
+decimal from string: FormatException: The input string '1.5e3' was not in a correct format.
+int from object: InvalidCastException: Unable to cast object of type 'System.Object' to type 'System.IConvertible'.
+datetime to int: InvalidCastException: Invalid cast from 'DateTime' to 'Int32'.
+decimal to char: InvalidCastException: Invalid cast from 'Decimal' to 'Char'.
+bool to char: InvalidCastException: Invalid cast from 'Boolean' to 'Char'.
+char to bool: InvalidCastException: Invalid cast from 'Char' to 'Boolean'.
+11111111 377 ffffffff 1111111111111111 a 1000000000000000000000 -12
+255 31 -12 511 255 -128 -32768 18446744073709551615 -9223372036854775808 0
+base 3: ArgumentException: Invalid Base.
+parse base 3: ArgumentException: Invalid Base.
+negative hex: ArgumentException: String cannot contain a minus sign if the base is not 10.
+junk: FormatException: Additional non-parsable characters are at the end of the string.
+no digits: FormatException: Could not find any recognizable digits.
+empty: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'Index was out of range. Must be non-negative and less than the size of the collection.')
+int overflow: OverflowException: Value was either too large or too small for an Int32.
+byte overflow: OverflowException: Value was either too large or too small for an unsigned byte.
+uint negative: OverflowException: The string was being parsed as an unsigned number and could not have a negative sign.
+ChangeType int: Int32 42
+ChangeType double code: Double 7
+ChangeType same: Version 1.2
+ChangeType object: Int32 5
+ChangeType null ref: null
+ChangeType null value: InvalidCastException: Null object cannot be converted to a value type.
+ChangeType null code: null
+ChangeType not convertible: InvalidCastException: Object must implement IConvertible.
+ChangeType DBNull code: InvalidCastException: Object cannot be cast to DBNull.
+ChangeType bad code: ArgumentException: Unknown TypeCode value.
+ChangeType to Version: InvalidCastException: Invalid cast from 'System.Int32' to 'System.Version'.
+ToType decimal: Decimal 5
+ChangeType null type: ArgumentNullException: Value cannot be null. (Parameter 'conversionType')
+Empty Decimal String Object DBNull DateTime True False True [] Char Single Boolean
+SXJvbk5ldCBiYXNlNjQgdGVzdCB3aXRoIGVub3VnaCBieXRlcyB0byBuZWVkIGEgbGluZSBicmVhayB3aGVuIHRoZSBvcHRpb24gYXNrcyBmb3Igb25lLCB5ZXMh
+SXJvbk5ldCBiYXNlNjQgdGVzdCB3aXRoIGVub3VnaCBieXRlcyB0byBuZWVkIGEgbGluZSBicmVh|ayB3aGVuIHRoZSBvcHRpb24gYXNrcyBmb3Igb25lLCB5ZXMh
+AQ== AQI= AQID [] bk5ldCA=
+12 SXJvbk5ldA==
+True
+FromBase64 "AQ==": Byte[] 01
+FromBase64 "AQI=": Byte[] 01-02
+FromBase64 "AQID": Byte[] 01-02-03
+FromBase64 " A Q I D ": Byte[] 01-02-03
+FromBase64 "AQ==  ": Byte[] 01
+FromBase64 "QR==": Byte[] 41
+FromBase64 "QUJD\r\nREVG": Byte[] 41-42-43-44-45-46
+FromBase64 "": Byte[] 
+FromBase64 "   ": Byte[] 
+FromBase64 "A": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AQ=": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AQ==A": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AQ==AQ==": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "A===": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AQ!D": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AQéD": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "=AAA": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AA=A": FormatException: The input is not a valid Base-64 string as it contains a non-base 64 character, more than two padding characters, or an illegal character among the padding characters.
+FromBase64 "AQ\tID": Byte[] 01-02-03
+FromBase64CharArray: Byte[] 01-02-03
+ToBase64 bad option: ArgumentException: Illegal enum value: 2. (Parameter 'options')
+ToBase64 null: ArgumentNullException: Value cannot be null. (Parameter 'inArray')
+ToBase64 range: ArgumentOutOfRangeException: offset ('1') must be less than or equal to '0'. (Parameter 'offset')
+Actual value was 1.
+ToBase64CharArray small: ArgumentOutOfRangeException: offsetOut ('0') must be less than or equal to '-1'. (Parameter 'offsetOut')
+Actual value was 0.
+True
+-123456 -2 -9223372036854775808 65000 4000000000 18446744073709551615 € -1.25 3.141592653589793 True 0 8 2
+04-03-02-01 1
+C000000000000000 1 3FC00000 3.1415927 FFF8000000000000 Infinity 80000000 5E-324
+7F-2C-4A-00 02-03 01-02 []
+ToString at end: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')
+ToInt32 short: ArgumentException: The array starting from the specified index is not long enough to read a value of the specified type. (Parameter 'value')
+ToInt32 index: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')
+ToInt32 negative: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')
+ToInt32 null: ArgumentNullException: Value cannot be null. (Parameter 'value')
+ToBoolean index: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')
+ToString range: ArgumentException: The array starting from the specified index is not long enough to read a value of the specified type. (Parameter 'value')
+ToString index: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')

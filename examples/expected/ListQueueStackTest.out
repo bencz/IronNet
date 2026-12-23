@@ -1,0 +1,56 @@
+-- List
+0
+4 4 4 4 8 8 8 8 16 
+[0,3,6,2,5,1,4,0,3] 2 -1 -1 2 2 -1
+2 4 4 4 4 4
+6 0 [0,6,2,4,0] True True
+[6,2,5] [v0,v3,v6,v2,v5,v1,v4,v0,v3] [0,3,6,2,5,1,4,0,3]
+[0,0,3,6,2]
+[101,100,0,3,5,1,4,0,3] 2 [0,3,5,1,4,0,3]
+[5,4,3,3,1,0,0] 3
+5433100
+7 7
+IndexOf range: ArgumentOutOfRangeException: Count must be positive and count must refer to a location within the string/array/collection. (Parameter 'count')
+LastIndexOf range: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+GetRange: ArgumentException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.
+CopyTo: ArgumentException: Destination array was not long enough. Check the destination index, length, and the array's lower bounds. (Parameter 'destinationArray')
+Insert: ArgumentOutOfRangeException: Index must be within the bounds of the List. (Parameter 'index')
+RemoveAt: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+Indexer: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+Capacity: ArgumentOutOfRangeException: capacity was less than the current size. (Parameter 'value')
+ctor: ArgumentOutOfRangeException: Non-negative number required. (Parameter 'capacity')
+FindIndex: ArgumentOutOfRangeException: Count must be positive and count must refer to a location within the string/array/collection. (Parameter 'count')
+FindLastIndex: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')
+modified: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+modified add: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+1 True -1 False False 2
+IList wrong type: ArgumentException: The value "5" is not of type "System.String" and cannot be used in this generic collection. (Parameter 'value')
+IList null for value type: ArgumentNullException: Value cannot be null. (Parameter 'item')
+1,2 False True
+empty Current: InvalidOperationException: Enumeration has not started. Call MoveNext.
+0
+-- Queue
+1 2 [2,3,4] 3 True [2,3,4]
+[17,18,19]
+Dequeue empty: InvalidOperationException: Queue empty.
+Peek empty: InvalidOperationException: Queue empty.
+modified: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+[0,17,18,19,1]
+CopyTo: ArgumentException: Offset and length were out of bounds for the array or count is greater than the number of elements from index to the end of the source collection.
+0
+-- Stack
+c b [b,a] 2 True [b,a]
+Pop empty: InvalidOperationException: Stack empty.
+Peek empty: InvalidOperationException: Stack empty.
+modified: InvalidOperationException: Collection was modified after the enumerator was instantiated.
+[,z,b,a]
+0
+-- HashSet
+False 3 True 1 2 True
+[1,2,4] True True True True
+True False True
+0 True 0
+CopyTo: ArgumentException: Destination array is not long enough to copy all the items in the collection. Check array index and length.
+modified: InvalidOperationException: Collection was modified; enumeration operation may not execute.
+remove while enumerating: 0
+0

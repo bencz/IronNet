@@ -1,0 +1,168 @@
+-- array
+Sum int = 11
+Sum int overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Sum long = 7000000002
+Sum long overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Sum float = 0.6
+Sum float big = 3.4028235E+38
+Sum double = 0.6000000000000001
+Sum double inf = Infinity
+Sum empty = 0
+Min int = -1
+Max int = 7
+Min long = -1
+Max long = 7000000000
+Min double NaN = NaN
+Max double NaN = 1
+Max double all NaN = NaN
+Min zeros = Infinity
+Max zeros = -Infinity
+Min float NaN = NaN
+Max float = 0.3
+Min empty: InvalidOperationException: Sequence contains no elements
+Max empty: InvalidOperationException: Sequence contains no elements
+Average int = 2.75
+Average int big = 2147483647
+Average long = 2333333334
+Average long overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Average float = 0.2
+Average double = 0.20000000000000004
+Average empty: InvalidOperationException: Sequence contains no elements
+-- list
+Sum int = 11
+Sum int overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Sum long = 7000000002
+Sum long overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Sum float = 0.6
+Sum float big = 3.4028235E+38
+Sum double = 0.6000000000000001
+Sum double inf = Infinity
+Sum empty = 0
+Min int = -1
+Max int = 7
+Min long = -1
+Max long = 7000000000
+Min double NaN = NaN
+Max double NaN = 1
+Max double all NaN = NaN
+Min zeros = Infinity
+Max zeros = -Infinity
+Min float NaN = NaN
+Max float = 0.3
+Min empty: InvalidOperationException: Sequence contains no elements
+Max empty: InvalidOperationException: Sequence contains no elements
+Average int = 2.75
+Average int big = 2147483647
+Average long = 2333333334
+Average long overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Average float = 0.2
+Average double = 0.20000000000000004
+Average empty: InvalidOperationException: Sequence contains no elements
+-- lazy
+Sum int = 11
+Sum int overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Sum long = 7000000002
+Sum long overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Sum float = 0.6
+Sum float big = 3.4028235E+38
+Sum double = 0.6000000000000001
+Sum double inf = Infinity
+Sum empty = 0
+Min int = -1
+Max int = 7
+Min long = -1
+Max long = 7000000000
+Min double NaN = NaN
+Max double NaN = 1
+Max double all NaN = NaN
+Min zeros = Infinity
+Max zeros = -Infinity
+Min float NaN = NaN
+Max float = 0.3
+Min empty: InvalidOperationException: Sequence contains no elements
+Max empty: InvalidOperationException: Sequence contains no elements
+Average int = 2.75
+Average int big = 2147483647
+Average long = 2333333334
+Average long overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Average float = 0.2
+Average double = 0.20000000000000004
+Average empty: InvalidOperationException: Sequence contains no elements
+-- nullable
+Sum int? = 2
+Sum int? empty = 0
+Sum int? nulls = 0
+Sum long? = 5
+Sum float? = 3.75
+Sum double? = NaN
+Sum int? overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Min int? = -2
+Max int? = 4
+Min int? empty = null
+Max int? nulls = null
+Min long? = 5
+Max long? = 5
+Min float? = 1.5
+Max float? = 2.25
+Min double? = NaN
+Max double? = 1.5
+Max double? NaN first = 2
+Average int? = 1
+Average int? nulls = null
+Average long? = 5
+Average float? = 1.875
+Average double? = NaN
+Average float? empty = null
+-- selectors
+Sum sel int = 17
+Sum sel long = 17000000000
+Sum sel float = 5.666667
+Sum sel double = 5.666666666666666
+Sum sel int? = 14
+Sum sel long? = 17
+Sum sel float? = 14
+Sum sel double? = 2.428571428571429
+Sum sel overflow: OverflowException: Arithmetic operation resulted in an overflow.
+Min sel int = 3
+Max sel int = 6
+Min sel int? = 4
+Max sel int? = null
+Min sel long = -6
+Max sel long? = 6
+Min sel long? = 3
+Max sel long = 6
+Min sel float = 1.5
+Max sel float? = 6
+Min sel float? = NaN
+Max sel float = 6
+Min sel double = NaN
+Max sel double = 9
+Min sel double? = 3
+Max sel double? = 6
+Average sel int = 4.25
+Average sel long = 4.25
+Average sel float = 4.25
+Average sel double = 4.25
+Average sel int? = 4.666666666666667
+Average sel long? = null
+Average sel float? = 4.25
+Average sel double? = 4.25
+Min sel empty: InvalidOperationException: Sequence contains no elements
+Max sel null source: ArgumentNullException: Value cannot be null. (Parameter 'source')
+Max sel null selector: ArgumentNullException: Value cannot be null. (Parameter 'selector')
+Average sel empty: InvalidOperationException: Sequence contains no elements
+-- generic
+Min string = banana
+Max string = pear
+Min string nulls = a
+Max string empty = null
+Min struct = I1
+Max struct empty: InvalidOperationException: Sequence contains no elements
+Min ref = R-1
+Max nullable generic = 9
+Min TResult = anana
+Max TResult = I6
+Max TResult empty = null
+Min char = e
+Max byte = 200
+Min no comparable: ArgumentException: At least one object must implement IComparable.

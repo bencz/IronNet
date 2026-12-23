@@ -6,6 +6,9 @@
 #include "iron/corlib.h"
 #include "iron/exec.h"
 #include "iron/gc.h"
+#include "iron/platform.h"
+#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ============================================================================
@@ -211,6 +214,38 @@ static iron_result_t string_constructor_result(void *string_object, iron_stack_v
     return IRON_SUCCESS;
 }
 
+/* The string constructors are internal calls that the interpreter runs in place of newobj, so they validate their
+ * arguments here, in the order and with the messages of .NET's String.Ctor helpers. The exceptions are created from
+ * the message alone: their ParamName and ActualValue stay null. */
+static iron_result_t throw_constructor_exception(iron_exec_context_t *ctx, iron_well_known_type_t exception_type, const char *message)
+{
+    iron_thread_context_t *thread;
+
+    thread = iron_exec_get_current_thread(ctx);
+    if (!thread || !iron_throw_new_type(thread, iron_domain_well_known_type(ctx->domain, exception_type), message)) {
+        return IRON_ERROR(IRON_ERR_ARGUMENT_OUT_OF_RANGE, "String constructor argument is out of range");
+    }
+    return IRON_ERROR(IRON_ERR_EXCEPTION, "String constructor threw an exception");
+}
+
+/* ArgumentOutOfRangeException.ThrowIfNegative(value). */
+static iron_result_t throw_negative_argument(iron_exec_context_t *ctx, const char *name, iron_i32 value)
+{
+    char message[160];
+
+    snprintf(message, sizeof(message), "%s ('%ld') must be a non-negative value. (Parameter '%s')\nActual value was %ld.", name, (long)value, name, (long)value);
+    return throw_constructor_exception(ctx, IRON_WELL_KNOWN_ARGUMENT_OUT_OF_RANGE_EXCEPTION, message);
+}
+
+/* new ArgumentOutOfRangeException(name, SR.ArgumentOutOfRange_PartialWCHAR). */
+static iron_result_t throw_partial_wchar(iron_exec_context_t *ctx, const char *name)
+{
+    char message[128];
+
+    snprintf(message, sizeof(message), "Pointer startIndex and length do not refer to a valid string. (Parameter '%s')", name);
+    return throw_constructor_exception(ctx, IRON_WELL_KNOWN_ARGUMENT_OUT_OF_RANGE_EXCEPTION, message);
+}
+
 iron_result_t icall_String_ctor_CharCount(iron_exec_context_t *ctx,
                                           iron_stack_value_t *args,
                                           iron_u32 arg_count,
@@ -227,7 +262,7 @@ iron_result_t icall_String_ctor_CharCount(iron_exec_context_t *ctx,
 
     count = args[2].value.i32;
     if (count < 0) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String character count cannot be negative");
+        return throw_negative_argument(ctx, "count", count);
     }
 
     string_object = iron_gc_alloc_string(ctx, NULL, (iron_u32)count);
@@ -257,7 +292,7 @@ iron_result_t icall_String_ctor_CharArray(iron_exec_context_t *ctx,
 
     array = iron_corlib_object_argument(&args[1]);
     if (!array) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "String character array cannot be null");
+        return string_constructor_result(iron_gc_alloc_string(ctx, NULL, 0), result);
     }
     if (iron_array_get_element_size(array) != sizeof(iron_u16)) {
         return IRON_ERROR(IRON_ERR_INVALID_TYPE, "String constructor requires a character array");
@@ -277,6 +312,7 @@ iron_result_t icall_String_ctor_CharArrayRange(iron_exec_context_t *ctx,
     iron_u32 array_length;
     iron_i32 start_index;
     iron_i32 length;
+    char message[160];
 
     if (!ctx || !args || arg_count < 4) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String(char[], int, int) requires an array, start index, and length");
@@ -284,7 +320,7 @@ iron_result_t icall_String_ctor_CharArrayRange(iron_exec_context_t *ctx,
 
     array = iron_corlib_object_argument(&args[1]);
     if (!array) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "String character array cannot be null");
+        return throw_constructor_exception(ctx, IRON_WELL_KNOWN_ARGUMENT_NULL_EXCEPTION, "Value cannot be null. (Parameter 'value')");
     }
     if (iron_array_get_element_size(array) != sizeof(iron_u16)) {
         return IRON_ERROR(IRON_ERR_INVALID_TYPE, "String constructor requires a character array");
@@ -293,11 +329,16 @@ iron_result_t icall_String_ctor_CharArrayRange(iron_exec_context_t *ctx,
     array_length = iron_array_get_length(array);
     start_index = args[2].value.i32;
     length = args[3].value.i32;
-    if (start_index < 0 || (iron_u32)start_index > array_length) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String start index is outside the character array");
+    if (start_index < 0) {
+        return throw_negative_argument(ctx, "startIndex", start_index);
     }
-    if (length < 0 || (iron_u32)length > array_length - (iron_u32)start_index) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String length is outside the character array");
+    if (length < 0) {
+        return throw_negative_argument(ctx, "length", length);
+    }
+    if ((iron_i64)start_index > (iron_i64)array_length - length) {
+        snprintf(message, sizeof(message), "startIndex ('%ld') must be less than or equal to '%lld'. (Parameter 'startIndex')\nActual value was %ld.",
+                 (long)start_index, (long long)((iron_i64)array_length - length), (long)start_index);
+        return throw_constructor_exception(ctx, IRON_WELL_KNOWN_ARGUMENT_OUT_OF_RANGE_EXCEPTION, message);
     }
 
     characters = (const iron_u16 *)iron_array_get_const_data(array);
@@ -316,9 +357,9 @@ iron_result_t icall_String_ctor_CharPointer(iron_exec_context_t *ctx,
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String(char*) requires a character pointer");
     }
 
-    characters = (const iron_u16 *)iron_corlib_object_argument(&args[1]);
+    characters = (const iron_u16 *)iron_corlib_pointer_argument(&args[1]);
     if (!characters) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "String character pointer cannot be null");
+        return string_constructor_result(iron_gc_alloc_string(ctx, NULL, 0), result);
     }
 
     length = 0;
@@ -345,14 +386,23 @@ iron_result_t icall_String_ctor_CharPointerRange(iron_exec_context_t *ctx,
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String(char*, int, int) requires a pointer, start index, and length");
     }
 
-    characters = (const iron_u16 *)iron_corlib_object_argument(&args[1]);
+    characters = (const iron_u16 *)iron_corlib_pointer_argument(&args[1]);
     start_index = args[2].value.i32;
     length = args[3].value.i32;
-    if (!characters) {
-        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "String character pointer cannot be null");
+    if (length < 0) {
+        return throw_negative_argument(ctx, "length", length);
     }
-    if (start_index < 0 || length < 0 || (iron_u32)start_index > UINT32_MAX - (iron_u32)length) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String character pointer range is invalid");
+    if (start_index < 0) {
+        return throw_negative_argument(ctx, "startIndex", start_index);
+    }
+    if ((uintptr_t)start_index > (UINTPTR_MAX - (uintptr_t)characters) / sizeof(iron_u16)) {
+        return throw_partial_wchar(ctx, "startIndex");
+    }
+    if (length == 0) {
+        return string_constructor_result(iron_gc_alloc_string(ctx, NULL, 0), result);
+    }
+    if (!characters) {
+        return throw_partial_wchar(ctx, "ptr");
     }
 
     return string_constructor_result(iron_gc_alloc_string(ctx, characters + start_index, (iron_u32)length), result);
@@ -380,7 +430,7 @@ iron_result_t icall_String_get_Length(
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_String_get_Item(
+iron_result_t icall_String_get_Chars(
     iron_exec_context_t *ctx,
     iron_stack_value_t *args,
     iron_u32 arg_count,
@@ -406,7 +456,7 @@ iron_result_t icall_String_get_Item(
     
     len = iron_string_get_length(str_obj);
     if (index < 0 || (iron_u32)index >= len) {
-        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "IndexOutOfRangeException");
+        return IRON_ERROR(IRON_ERR_INDEX_OUT_OF_RANGE, "Index was outside the bounds of the array.");
     }
     
     chars = iron_string_get_chars(str_obj);
@@ -472,7 +522,37 @@ iron_result_t icall_String_Equals(
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_String_InternalAllocateStr(
+/* String.InternCore(string): the context-wide intern table of ldstr (ECMA-335 III.4.16); the argument is never null. */
+iron_result_t icall_String_InternCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    void *string;
+
+    if (!ctx || !args || arg_count < 1 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String.InternCore requires a string");
+    }
+
+    string = iron_corlib_object_argument(&args[0]);
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = string ? iron_exec_intern_string(ctx, string) : NULL;
+    return IRON_SUCCESS;
+}
+
+/* String.IsInternedCore(string): the interned instance, or null. */
+iron_result_t icall_String_IsInternedCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    void *string;
+
+    if (!ctx || !args || arg_count < 1 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String.IsInternedCore requires a string");
+    }
+
+    string = iron_corlib_object_argument(&args[0]);
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = string ? iron_exec_find_interned_string(ctx, string) : NULL;
+    return IRON_SUCCESS;
+}
+
+iron_result_t icall_String_FastAllocateString(
     iron_exec_context_t *ctx,
     iron_stack_value_t *args,
     iron_u32 arg_count,
@@ -482,7 +562,7 @@ iron_result_t icall_String_InternalAllocateStr(
     void *str_obj;
 
     if (arg_count < 1 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "InternalAllocateStr requires length");
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "FastAllocateString requires length");
     }
 
     length = args[0].value.i32;
@@ -502,55 +582,312 @@ iron_result_t icall_String_InternalAllocateStr(
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_String_Concat(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+/* ============================================================================
+ * System.SpanHelpers: loops over raw UTF-16 and byte memory
+ *
+ * The managed callers validate every pointer and length; these only run the loop. Characters are host-order UTF-16
+ * code units, as in strings and char arrays.
+ * ============================================================================ */
+
+static iron_result_t span_int_result(iron_stack_value_t *result, iron_i32 value)
 {
-    void *str1, *str2, *new_str;
-    iron_u32 len1, len2, total_len;
-    iron_u16 *chars1, *chars2, *new_chars;
-    
-    if (arg_count < 2 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "String.Concat requires two strings");
+    if (!result) {
+        return IRON_ERROR(IRON_ERR_NULL_POINTER, "SpanHelpers call requires a result slot");
     }
-    
-    str1 = (args[0].type == IRON_VAL_PTR) ? args[0].value.ptr : args[0].value.obj;
-    str2 = (args[1].type == IRON_VAL_PTR) ? args[1].value.ptr : args[1].value.obj;
-    
-    len1 = str1 ? iron_string_get_length(str1) : 0;
-    len2 = str2 ? iron_string_get_length(str2) : 0;
-    total_len = len1 + len2;
-    
-    if (total_len == 0) {
-        result->type = IRON_VAL_OBJ;
-        result->value.obj = iron_string_new_utf8(ctx, "");
-        return IRON_SUCCESS;
-    }
-
-    if (total_len < len1) {
-        return IRON_ERROR(IRON_ERR_ARITHMETIC_OVERFLOW, "Combined string length overflow");
-    }
-
-    new_str = iron_gc_alloc_string(ctx, NULL, total_len);
-    if (!new_str) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate string");
-    }
-
-    new_chars = iron_string_get_chars(new_str);
-    
-    if (len1 > 0) {
-        chars1 = iron_string_get_chars(str1);
-        memcpy(new_chars, chars1, len1 * sizeof(iron_u16));
-    }
-    if (len2 > 0) {
-        chars2 = iron_string_get_chars(str2);
-        memcpy(new_chars + len1, chars2, len2 * sizeof(iron_u16));
-    }
-    
-    result->type = IRON_VAL_OBJ;
-    result->value.obj = new_str;
-    
+    result->type = IRON_VAL_I32;
+    result->value.i32 = value;
     return IRON_SUCCESS;
+}
+
+static iron_bool span_length_argument(const iron_stack_value_t *argument, iron_u32 *length)
+{
+    if (argument->value.i32 < 0) {
+        return IRON_FALSE;
+    }
+    *length = (iron_u32)argument->value.i32;
+    return IRON_TRUE;
+}
+
+/* Memmove(byte* destination, byte* source, long byteCount) */
+iron_result_t icall_SpanHelpers_Memmove(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    void *destination;
+    const void *source;
+    iron_i64 byte_count;
+
+    (void)ctx;
+    (void)result;
+    if (!args || arg_count < 3) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Memmove requires a destination, a source and a length");
+    }
+    destination = iron_corlib_pointer_argument(&args[0]);
+    source = iron_corlib_pointer_argument(&args[1]);
+    byte_count = args[2].value.i64;
+    if (byte_count < 0 || (iron_u64)byte_count > (iron_u64)SIZE_MAX) {
+        return IRON_ERROR(IRON_ERR_ARGUMENT_OUT_OF_RANGE, "Memmove length is out of range");
+    }
+    if (byte_count != 0) {
+        if (!destination || !source) {
+            return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Memmove received a null pointer");
+        }
+        memmove(destination, source, (size_t)byte_count);
+    }
+    return IRON_SUCCESS;
+}
+
+/* Fill(char* destination, char value, int count) */
+iron_result_t icall_SpanHelpers_Fill(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_u16 *destination;
+    iron_u16 value;
+    iron_u32 count;
+    iron_u32 index;
+
+    (void)ctx;
+    (void)result;
+    if (!args || arg_count < 3 || !span_length_argument(&args[2], &count)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Fill requires a destination, a value and a count");
+    }
+    destination = (iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    value = (iron_u16)args[1].value.i32;
+    if (count != 0 && !destination) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Fill received a null pointer");
+    }
+    for (index = 0; index < count; index++) {
+        destination[index] = value;
+    }
+    return IRON_SUCCESS;
+}
+
+/* IndexOfChar(char* searchSpace, char value, int length) and LastIndexOfChar with the same parameters */
+static iron_result_t span_index_of_char(iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result, iron_bool last)
+{
+    const iron_u16 *search_space;
+    iron_u16 value;
+    iron_u32 length;
+    iron_u32 index;
+
+    if (!args || arg_count < 3 || !span_length_argument(&args[2], &length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "IndexOfChar requires a search space, a value and a length");
+    }
+    search_space = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    value = (iron_u16)args[1].value.i32;
+    if (length != 0 && !search_space) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "IndexOfChar received a null pointer");
+    }
+    if (last) {
+        for (index = length; index > 0; index--) {
+            if (search_space[index - 1] == value) {
+                return span_int_result(result, (iron_i32)(index - 1));
+            }
+        }
+    } else {
+        for (index = 0; index < length; index++) {
+            if (search_space[index] == value) {
+                return span_int_result(result, (iron_i32)index);
+            }
+        }
+    }
+    return span_int_result(result, -1);
+}
+
+iron_result_t icall_SpanHelpers_IndexOfChar(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return span_index_of_char(args, arg_count, result, IRON_FALSE);
+}
+
+iron_result_t icall_SpanHelpers_LastIndexOfChar(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return span_index_of_char(args, arg_count, result, IRON_TRUE);
+}
+
+/* Reads (char* first, int firstLength, char* second, int secondLength), the shape of every two-sequence helper. */
+static iron_bool span_two_sequences(iron_stack_value_t *args, iron_u32 arg_count, const iron_u16 **first, iron_u32 *first_length,
+                                    const iron_u16 **second, iron_u32 *second_length)
+{
+    if (!args || arg_count < 4 || !span_length_argument(&args[1], first_length) || !span_length_argument(&args[3], second_length)) {
+        return IRON_FALSE;
+    }
+    *first = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    *second = (const iron_u16 *)iron_corlib_pointer_argument(&args[2]);
+    return (*first_length == 0 || *first) && (*second_length == 0 || *second);
+}
+
+static iron_bool span_contains_char(const iron_u16 *values, iron_u32 value_count, iron_u16 value)
+{
+    iron_u32 index;
+
+    for (index = 0; index < value_count; index++) {
+        if (values[index] == value) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* IndexOfAnyChar(char* searchSpace, int length, char* values, int valuesLength) and LastIndexOfAnyChar */
+static iron_result_t span_index_of_any_char(iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result, iron_bool last)
+{
+    const iron_u16 *search_space;
+    const iron_u16 *values;
+    iron_u32 length;
+    iron_u32 value_count;
+    iron_u32 index;
+
+    if (!span_two_sequences(args, arg_count, &search_space, &length, &values, &value_count)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "IndexOfAnyChar requires a search space and a set of values");
+    }
+    if (last) {
+        for (index = length; index > 0; index--) {
+            if (span_contains_char(values, value_count, search_space[index - 1])) {
+                return span_int_result(result, (iron_i32)(index - 1));
+            }
+        }
+    } else {
+        for (index = 0; index < length; index++) {
+            if (span_contains_char(values, value_count, search_space[index])) {
+                return span_int_result(result, (iron_i32)index);
+            }
+        }
+    }
+    return span_int_result(result, -1);
+}
+
+iron_result_t icall_SpanHelpers_IndexOfAnyChar(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return span_index_of_any_char(args, arg_count, result, IRON_FALSE);
+}
+
+iron_result_t icall_SpanHelpers_LastIndexOfAnyChar(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return span_index_of_any_char(args, arg_count, result, IRON_TRUE);
+}
+
+/* IndexOfSequence(char* searchSpace, int length, char* value, int valueLength) and LastIndexOfSequence: ordinal search;
+ * an empty value matches at 0 and at length respectively. */
+static iron_result_t span_index_of_sequence(iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result, iron_bool last)
+{
+    const iron_u16 *search_space;
+    const iron_u16 *value;
+    iron_u32 length;
+    iron_u32 value_length;
+    iron_u32 start;
+    iron_u32 candidates;
+
+    if (!span_two_sequences(args, arg_count, &search_space, &length, &value, &value_length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "IndexOfSequence requires a search space and a value");
+    }
+    if (value_length > length) {
+        return span_int_result(result, -1);
+    }
+    candidates = length - value_length + 1;
+    for (start = 0; start < candidates; start++) {
+        iron_u32 position = last ? candidates - 1 - start : start;
+
+        if (value_length == 0 || memcmp(search_space + position, value, (size_t)value_length * sizeof(iron_u16)) == 0) {
+            return span_int_result(result, (iron_i32)position);
+        }
+    }
+    return span_int_result(result, -1);
+}
+
+iron_result_t icall_SpanHelpers_IndexOfSequence(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return span_index_of_sequence(args, arg_count, result, IRON_FALSE);
+}
+
+iron_result_t icall_SpanHelpers_LastIndexOfSequence(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return span_index_of_sequence(args, arg_count, result, IRON_TRUE);
+}
+
+/* SequenceCompareTo(char* first, int firstLength, char* second, int secondLength): the difference of the first
+ * differing code units, else the difference of the lengths (the ordinal comparison of .NET's SpanHelpers). */
+iron_result_t icall_SpanHelpers_SequenceCompareTo(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    const iron_u16 *first;
+    const iron_u16 *second;
+    iron_u32 first_length;
+    iron_u32 second_length;
+    iron_u32 common;
+    iron_u32 index;
+
+    (void)ctx;
+    if (!span_two_sequences(args, arg_count, &first, &first_length, &second, &second_length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "SequenceCompareTo requires two sequences");
+    }
+    common = first_length < second_length ? first_length : second_length;
+    for (index = 0; index < common; index++) {
+        if (first[index] != second[index]) {
+            return span_int_result(result, (iron_i32)first[index] - (iron_i32)second[index]);
+        }
+    }
+    return span_int_result(result, (iron_i32)first_length - (iron_i32)second_length);
+}
+
+/* Licensed to the .NET Foundation under one or more agreements.
+ * The .NET Foundation licenses this file to you under the MIT license.
+ * Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Marvin.cs
+ * (Marvin32, translated to C in icall_SpanHelpers_ComputeHash and its helpers). The input is the sequence of UTF-16 code units read as
+ * little-endian 32-bit words, two units per word, so the result does not depend on the host's byte order. */
+static iron_u32 marvin_rotate_left(iron_u32 value, int count)
+{
+    return (value << count) | (value >> (32 - count));
+}
+
+static void marvin_block(iron_u32 *rp0, iron_u32 *rp1)
+{
+    iron_u32 p0 = *rp0;
+    iron_u32 p1 = *rp1;
+
+    p1 ^= p0;
+    p0 = marvin_rotate_left(p0, 20);
+    p0 += p1;
+    p1 = marvin_rotate_left(p1, 9);
+    p1 ^= p0;
+    p0 = marvin_rotate_left(p0, 27);
+    p0 += p1;
+    p1 = marvin_rotate_left(p1, 19);
+    *rp0 = p0;
+    *rp1 = p1;
+}
+
+/* SpanHelpers.ComputeHash(char* data, int length, ulong seed): Marvin32 of the code units with the per-process seed. */
+iron_result_t icall_SpanHelpers_ComputeHash(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    const iron_u16 *data;
+    iron_u32 length;
+    iron_u64 seed;
+    iron_u32 p0;
+    iron_u32 p1;
+    iron_u32 index;
+    iron_u32 partial;
+
+    (void)ctx;
+    if (!args || arg_count < 3 || !span_length_argument(&args[1], &length)) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "ComputeHash requires data, a length and a seed");
+    }
+    data = (const iron_u16 *)iron_corlib_pointer_argument(&args[0]);
+    if (length != 0 && !data) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "ComputeHash received a null pointer");
+    }
+    seed = (iron_u64)args[2].value.i64;
+    p0 = (iron_u32)seed;
+    p1 = (iron_u32)(seed >> 32);
+    for (index = 0; index + 1 < length; index += 2) {
+        p0 += (iron_u32)data[index] | ((iron_u32)data[index + 1] << 16);
+        marvin_block(&p0, &p1);
+    }
+    /* The final word holds the remaining code unit, if any, followed by the 0x80 padding byte. */
+    partial = (length & 1) != 0 ? ((iron_u32)data[length - 1] | 0x800000u) : 0x80u;
+    p0 += partial;
+    marvin_block(&p0, &p1);
+    marvin_block(&p0, &p1);
+    return span_int_result(result, (iron_i32)(p1 ^ p0));
 }

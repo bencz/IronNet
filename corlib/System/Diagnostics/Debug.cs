@@ -1,149 +1,215 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Diagnostics/Debug.cs
+// (adapted for IronNet: the members of the .NET Standard 2.0 contract; the interpolated string handlers and
+// SetProvider of newer .NET are left out, and the per-thread indent level lives in Thread).
+
+#define DEBUG
+
 using System.Threading;
 
 namespace System.Diagnostics
 {
-    /// <summary>
-    /// Provides a set of methods and properties that help debug your code
-    /// </summary>
+    // Every member is conditional on DEBUG, so calls compiled without it are removed.
     public static class Debug
     {
-        public static void Assert(bool condition)
+        private static readonly DebugProvider s_provider = new DebugProvider();
+
+        private static volatile int s_indentSize = 4;
+
+        public static bool AutoFlush
         {
-            Assert(condition, null, null);
+            get => true;
+            set { }
         }
 
-        public static void Assert(bool condition, string message)
+        public static int IndentLevel
         {
-            Assert(condition, message, null);
+            get => Thread.CurrentThread._debugIndentLevel;
+            set => Thread.CurrentThread._debugIndentLevel = value < 0 ? 0 : value;
         }
 
+        public static int IndentSize
+        {
+            get => s_indentSize;
+            set => s_indentSize = value < 0 ? 0 : value;
+        }
+
+        [Conditional("DEBUG")]
+        public static void Close() { }
+
+        [Conditional("DEBUG")]
+        public static void Flush() { }
+
+        [Conditional("DEBUG")]
+        public static void Indent() =>
+            IndentLevel++;
+
+        [Conditional("DEBUG")]
+        public static void Unindent() =>
+            IndentLevel--;
+
+        [Conditional("DEBUG")]
+        public static void Print(string message) =>
+            WriteLine(message);
+
+        [Conditional("DEBUG")]
+        public static void Print(string format, params object[] args) =>
+            WriteLine(string.Format(null, format, args));
+
+        [Conditional("DEBUG")]
+        public static void Assert(bool condition) =>
+            Assert(condition, string.Empty, string.Empty);
+
+        [Conditional("DEBUG")]
+        public static void Assert(bool condition, string message) =>
+            Assert(condition, message, string.Empty);
+
+        [Conditional("DEBUG")]
         public static void Assert(bool condition, string message, string detailMessage)
         {
             if (!condition)
             {
-                string msg = "Assertion failed";
-                if (message != null)
-                    msg += ": " + message;
-                if (detailMessage != null)
-                    msg += "\n" + detailMessage;
-                Console.WriteLine(msg);
+                Fail(message, detailMessage);
             }
         }
 
-        public static void WriteLine(string message)
+        [Conditional("DEBUG")]
+        public static void Assert(bool condition, string message, string detailMessageFormat, params object[] args) =>
+            Assert(condition, message, string.Format(detailMessageFormat, args));
+
+        [Conditional("DEBUG")]
+        public static void Fail(string message) =>
+            Fail(message, string.Empty);
+
+        [Conditional("DEBUG")]
+        public static void Fail(string message, string detailMessage) =>
+            s_provider.Fail(message, detailMessage);
+
+        [Conditional("DEBUG")]
+        public static void WriteLine(string message) =>
+            s_provider.WriteLine(message);
+
+        [Conditional("DEBUG")]
+        public static void Write(string message) =>
+            s_provider.Write(message);
+
+        [Conditional("DEBUG")]
+        public static void WriteLine(object value) =>
+            WriteLine(value?.ToString());
+
+        [Conditional("DEBUG")]
+        public static void WriteLine(object value, string category) =>
+            WriteLine(value?.ToString(), category);
+
+        [Conditional("DEBUG")]
+        public static void WriteLine(string format, params object[] args) =>
+            WriteLine(string.Format(null, format, args));
+
+        [Conditional("DEBUG")]
+        public static void WriteLine(string message, string category)
         {
-            Console.WriteLine(message);
+            if (category == null)
+            {
+                WriteLine(message);
+            }
+            else
+            {
+                WriteLine(category + ": " + message);
+            }
         }
 
-        public static void WriteLine(object value)
+        [Conditional("DEBUG")]
+        public static void Write(object value) =>
+            Write(value?.ToString());
+
+        [Conditional("DEBUG")]
+        public static void Write(string message, string category)
         {
-            Console.WriteLine(value);
+            if (category == null)
+            {
+                Write(message);
+            }
+            else
+            {
+                Write(category + ": " + message);
+            }
         }
 
-        public static void Write(string message)
-        {
-            Console.Write(message);
-        }
+        [Conditional("DEBUG")]
+        public static void Write(object value, string category) =>
+            Write(value?.ToString(), category);
 
+        [Conditional("DEBUG")]
         public static void WriteIf(bool condition, string message)
         {
             if (condition)
+            {
                 Write(message);
+            }
         }
 
+        [Conditional("DEBUG")]
+        public static void WriteIf(bool condition, object value)
+        {
+            if (condition)
+            {
+                Write(value);
+            }
+        }
+
+        [Conditional("DEBUG")]
+        public static void WriteIf(bool condition, string message, string category)
+        {
+            if (condition)
+            {
+                Write(message, category);
+            }
+        }
+
+        [Conditional("DEBUG")]
+        public static void WriteIf(bool condition, object value, string category)
+        {
+            if (condition)
+            {
+                Write(value, category);
+            }
+        }
+
+        [Conditional("DEBUG")]
+        public static void WriteLineIf(bool condition, object value)
+        {
+            if (condition)
+            {
+                WriteLine(value);
+            }
+        }
+
+        [Conditional("DEBUG")]
+        public static void WriteLineIf(bool condition, object value, string category)
+        {
+            if (condition)
+            {
+                WriteLine(value, category);
+            }
+        }
+
+        [Conditional("DEBUG")]
         public static void WriteLineIf(bool condition, string message)
         {
             if (condition)
+            {
                 WriteLine(message);
-        }
-
-        public static void Fail(string message)
-        {
-            WriteLine("Debug Fail: " + message);
-        }
-
-        public static void Fail(string message, string detailMessage)
-        {
-            WriteLine("Debug Fail: " + message);
-            if (detailMessage != null)
-                WriteLine(detailMessage);
-        }
-    }
-
-    /// <summary>
-    /// Provides a set of methods and properties for measuring elapsed time
-    /// </summary>
-    public class Stopwatch
-    {
-        private long _startTimestamp;
-        private long _elapsed;
-        private bool _isRunning;
-
-        public static readonly long Frequency = 10000000; // 100ns ticks
-        public static readonly bool IsHighResolution = false;
-
-        public Stopwatch()
-        {
-        }
-
-        public void Start()
-        {
-            if (!_isRunning)
-            {
-                _startTimestamp = GetTimestamp();
-                _isRunning = true;
             }
         }
 
-        public void Stop()
+        [Conditional("DEBUG")]
+        public static void WriteLineIf(bool condition, string message, string category)
         {
-            if (_isRunning)
+            if (condition)
             {
-                _elapsed += GetTimestamp() - _startTimestamp;
-                _isRunning = false;
+                WriteLine(message, category);
             }
-        }
-
-        public void Reset()
-        {
-            _elapsed = 0;
-            _isRunning = false;
-        }
-
-        public void Restart()
-        {
-            _elapsed = 0;
-            _startTimestamp = GetTimestamp();
-            _isRunning = true;
-        }
-
-        public bool IsRunning => _isRunning;
-
-        public TimeSpan Elapsed => new TimeSpan(ElapsedTicks);
-
-        public long ElapsedMilliseconds => ElapsedTicks / (Frequency / 1000);
-
-        public long ElapsedTicks
-        {
-            get
-            {
-                long elapsed = _elapsed;
-                if (_isRunning)
-                    elapsed += GetTimestamp() - _startTimestamp;
-                return elapsed;
-            }
-        }
-
-        public static Stopwatch StartNew()
-        {
-            Stopwatch sw = new Stopwatch();
-            sw.Start();
-            return sw;
-        }
-
-        public static long GetTimestamp()
-        {
-            return Environment.TickCount * (Frequency / 1000);
         }
     }
 }

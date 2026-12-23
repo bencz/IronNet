@@ -4,7 +4,7 @@
  * 
  * Supports reading Windows PE files and CLI assemblies
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_PE_H
@@ -13,10 +13,6 @@
 #include "platform.h"
 #include "types.h"
 #include "memory.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * DOS Header
@@ -258,44 +254,51 @@ typedef struct iron_optional_header64 {
 
 #define IRON_SECTION_NAME_SIZE 8
 
-/* Section characteristics */
-typedef enum iron_section_characteristics {
-    IRON_SCN_TYPE_NO_PAD            = 0x00000008,
-    IRON_SCN_CNT_CODE               = 0x00000020,
-    IRON_SCN_CNT_INITIALIZED_DATA   = 0x00000040,
-    IRON_SCN_CNT_UNINITIALIZED_DATA = 0x00000080,
-    IRON_SCN_LNK_OTHER              = 0x00000100,
-    IRON_SCN_LNK_INFO               = 0x00000200,
-    IRON_SCN_LNK_REMOVE             = 0x00000800,
-    IRON_SCN_LNK_COMDAT             = 0x00001000,
-    IRON_SCN_GPREL                  = 0x00008000,
-    IRON_SCN_MEM_PURGEABLE          = 0x00020000,
-    IRON_SCN_MEM_16BIT              = 0x00020000,
-    IRON_SCN_MEM_LOCKED             = 0x00040000,
-    IRON_SCN_MEM_PRELOAD            = 0x00080000,
-    IRON_SCN_ALIGN_1BYTES           = 0x00100000,
-    IRON_SCN_ALIGN_2BYTES           = 0x00200000,
-    IRON_SCN_ALIGN_4BYTES           = 0x00300000,
-    IRON_SCN_ALIGN_8BYTES           = 0x00400000,
-    IRON_SCN_ALIGN_16BYTES          = 0x00500000,
-    IRON_SCN_ALIGN_32BYTES          = 0x00600000,
-    IRON_SCN_ALIGN_64BYTES          = 0x00700000,
-    IRON_SCN_ALIGN_128BYTES         = 0x00800000,
-    IRON_SCN_ALIGN_256BYTES         = 0x00900000,
-    IRON_SCN_ALIGN_512BYTES         = 0x00A00000,
-    IRON_SCN_ALIGN_1024BYTES        = 0x00B00000,
-    IRON_SCN_ALIGN_2048BYTES        = 0x00C00000,
-    IRON_SCN_ALIGN_4096BYTES        = 0x00D00000,
-    IRON_SCN_ALIGN_8192BYTES        = 0x00E00000,
-    IRON_SCN_LNK_NRELOC_OVFL        = 0x01000000,
-    IRON_SCN_MEM_DISCARDABLE        = 0x02000000,
-    IRON_SCN_MEM_NOT_CACHED         = 0x04000000,
-    IRON_SCN_MEM_NOT_PAGED          = 0x08000000,
-    IRON_SCN_MEM_SHARED             = 0x10000000,
-    IRON_SCN_MEM_EXECUTE            = 0x20000000,
-    IRON_SCN_MEM_READ               = 0x40000000,
-    IRON_SCN_MEM_WRITE              = 0x80000000
-} iron_section_characteristics_t;
+/* Sizes in bytes of the on-disk headers (II.25.2, II.25.3; PE32+ from the PE/COFF specification) */
+#define IRON_DOS_HEADER_SIZE          64u
+#define IRON_PE_SIGNATURE_SIZE        4u
+#define IRON_COFF_HEADER_SIZE         20u
+#define IRON_OPTIONAL_HEADER32_SIZE   96u
+#define IRON_OPTIONAL_HEADER64_SIZE   112u
+#define IRON_DATA_DIRECTORY_SIZE      8u
+#define IRON_SECTION_HEADER_SIZE      40u
+
+/* Section characteristics (bit mask) */
+#define IRON_SCN_TYPE_NO_PAD             0x00000008u
+#define IRON_SCN_CNT_CODE                0x00000020u
+#define IRON_SCN_CNT_INITIALIZED_DATA    0x00000040u
+#define IRON_SCN_CNT_UNINITIALIZED_DATA  0x00000080u
+#define IRON_SCN_LNK_OTHER               0x00000100u
+#define IRON_SCN_LNK_INFO                0x00000200u
+#define IRON_SCN_LNK_REMOVE              0x00000800u
+#define IRON_SCN_LNK_COMDAT              0x00001000u
+#define IRON_SCN_GPREL                   0x00008000u
+#define IRON_SCN_MEM_PURGEABLE           0x00020000u
+#define IRON_SCN_MEM_16BIT               0x00020000u
+#define IRON_SCN_MEM_LOCKED              0x00040000u
+#define IRON_SCN_MEM_PRELOAD             0x00080000u
+#define IRON_SCN_ALIGN_1BYTES            0x00100000u
+#define IRON_SCN_ALIGN_2BYTES            0x00200000u
+#define IRON_SCN_ALIGN_4BYTES            0x00300000u
+#define IRON_SCN_ALIGN_8BYTES            0x00400000u
+#define IRON_SCN_ALIGN_16BYTES           0x00500000u
+#define IRON_SCN_ALIGN_32BYTES           0x00600000u
+#define IRON_SCN_ALIGN_64BYTES           0x00700000u
+#define IRON_SCN_ALIGN_128BYTES          0x00800000u
+#define IRON_SCN_ALIGN_256BYTES          0x00900000u
+#define IRON_SCN_ALIGN_512BYTES          0x00A00000u
+#define IRON_SCN_ALIGN_1024BYTES         0x00B00000u
+#define IRON_SCN_ALIGN_2048BYTES         0x00C00000u
+#define IRON_SCN_ALIGN_4096BYTES         0x00D00000u
+#define IRON_SCN_ALIGN_8192BYTES         0x00E00000u
+#define IRON_SCN_LNK_NRELOC_OVFL         0x01000000u
+#define IRON_SCN_MEM_DISCARDABLE         0x02000000u
+#define IRON_SCN_MEM_NOT_CACHED          0x04000000u
+#define IRON_SCN_MEM_NOT_PAGED           0x08000000u
+#define IRON_SCN_MEM_SHARED              0x10000000u
+#define IRON_SCN_MEM_EXECUTE             0x20000000u
+#define IRON_SCN_MEM_READ                0x40000000u
+#define IRON_SCN_MEM_WRITE               0x80000000u
 
 typedef struct iron_section_header {
     char name[IRON_SECTION_NAME_SIZE];
@@ -354,7 +357,6 @@ typedef struct iron_pe_section {
     iron_u32 file_offset;
     iron_u32 file_size;
     iron_u32 characteristics;
-    const iron_u8 *data;
 } iron_pe_section_t;
 
 /* PE Image structure */
@@ -412,28 +414,17 @@ IRON_API void iron_pe_free(iron_pe_image_t *image);
 /* Check if image is a CLI assembly */
 IRON_API iron_bool iron_pe_is_cli(const iron_pe_image_t *image);
 
-/* Convert RVA to file offset */
-IRON_API iron_u32 iron_pe_rva_to_offset(const iron_pe_image_t *image, 
-                                         iron_u32 rva);
-
-/* Get pointer to data at RVA */
-IRON_API const iron_u8 *iron_pe_rva_to_ptr(const iron_pe_image_t *image,
-                                            iron_u32 rva);
+/* Maps rva to the image file: *data receives the address of its byte and *available the number of bytes of the
+ * section's raw data from there to the end of that data or of the file (II.25.3). IRON_FALSE when rva lies in no
+ * section, or in the zero-filled part of one past its raw data. */
+IRON_API iron_bool iron_pe_rva_to_span(const iron_pe_image_t *image, iron_u32 rva, const iron_u8 **data, iron_size *available);
 
 /* Find section by name */
 IRON_API const iron_pe_section_t *iron_pe_find_section(const iron_pe_image_t *image,
                                                         const char *name);
 
-/* Find section containing RVA */
-IRON_API const iron_pe_section_t *iron_pe_section_from_rva(const iron_pe_image_t *image,
-                                                            iron_u32 rva);
-
 /* Get data directory */
 IRON_API const iron_data_directory_t *iron_pe_get_directory(const iron_pe_image_t *image,
                                                              iron_data_dir_index_t index);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_PE_H */

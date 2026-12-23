@@ -1,0 +1,37 @@
+System.MemberAccessException | Cannot access member.
+System.MissingMemberException | Attempted to access a missing member.
+System.MissingMemberException | Member 'Owner.Member' not found.
+System.MissingMethodException | Attempted to access a missing method.
+System.MissingMethodException | Method 'Owner.Method' not found.
+System.MissingMethodException | Attempted to access a missing member.
+System.MissingFieldException | Attempted to access a non-existing field.
+System.MissingFieldException | Field 'Owner.Field' not found.
+System.TypeLoadException | Failure has occurred while loading a type.
+System.InvalidProgramException | Common Language Runtime detected an invalid program.
+System.BadImageFormatException | Format of the executable (.exe) or library (.dll) is invalid.
+System.Threading.SynchronizationLockException | Object synchronization method was called from an unsynchronized block of code.
+System.Threading.ThreadStateException | Thread was in an invalid state for the operation being executed.
+System.TypeInitializationException | The type initializer for 'Some.Type' threw an exception.
+System.ArrayTypeMismatchException | Attempted to access an element as a type incompatible with the array.
+System.PlatformNotSupportedException | Operation is not supported on this platform.
+TypeLoadException.TypeName: []
+TypeInitializationException.TypeName: Some.Type
+System.BadImageFormatException: bad
+File name: 'image.dll'
+System.Exception: outer
+ ---> System.InvalidOperationException: inner
+   --- End of inner exception stack trace ---
+System.Exception
+inner
+[Specified method is not supported.]
+[Cannot access member.]
+[Attempted to access a missing member.]
+[Attempted to access a missing member.]
+[Method 'C.M' not found.]
+[Field 'C.F' not found.]
+System.BadImageFormatException: message
+File name: 'file.dll' ---> System.Exception: inner
+System.BadImageFormatException: message
+System.BadImageFormatException: Could not load file or assembly 'file.dll'. An attempt was made to load a program with an incorrect format.
+
+File name: 'file.dll'

@@ -1,0 +1,159 @@
+-- array
+Select.Count: 8 calls=8
+Select.ElementAt: 9 calls=1
+Select.Last: 6 calls=1
+Select.First: 4 calls=1
+Select.Skip: [2,6] calls=2
+Select.Take: [4,1] calls=2
+Select.Skip.Take.Count: 3 calls=3
+Select.ToArray: 8 calls=8
+Select.Any: True calls=0
+Select.Contains: True calls=3
+Where.Count: 5 calls=8
+Where.First: 5 calls=5
+Where.Last: 6 calls=1
+Where.Select.ElementAt: 5 calls=6
+OrderBy.First: 1 calls=8
+OrderBy.Last: 1 calls=8
+OrderBy.ElementAt: 3 calls=8
+OrderBy.Skip.Take: [2,3,4] calls=8
+OrderBy.Count: 8 calls=0
+OrderBy.ThenBy: [3,6,9,1,1,4,2,5] calls=16
+Reverse.First: 6 calls=1
+Distinct.Count: 7 calls=8
+Concat.Count: 16 calls=0
+Append.Count: 9 calls=8
+SelectMany.Count: 8 calls=8
+Cast.Count: 8 calls=0
+ToDictionary: 7 calls=7
+Zip.Count: 8 calls=8
+-- list
+Select.Count: 8 calls=8
+Select.ElementAt: 9 calls=1
+Select.Last: 6 calls=1
+Select.First: 4 calls=1
+Select.Skip: [2,6] calls=2
+Select.Take: [4,1] calls=2
+Select.Skip.Take.Count: 3 calls=3
+Select.ToArray: 8 calls=8
+Select.Any: True calls=0
+Select.Contains: True calls=3
+Where.Count: 5 calls=8
+Where.First: 5 calls=5
+Where.Last: 6 calls=1
+Where.Select.ElementAt: 5 calls=6
+OrderBy.First: 1 calls=8
+OrderBy.Last: 1 calls=8
+OrderBy.ElementAt: 3 calls=8
+OrderBy.Skip.Take: [2,3,4] calls=8
+OrderBy.Count: 8 calls=0
+OrderBy.ThenBy: [3,6,9,1,1,4,2,5] calls=16
+Reverse.First: 6 calls=1
+Distinct.Count: 7 calls=8
+Concat.Count: 16 calls=0
+Append.Count: 9 calls=8
+SelectMany.Count: 8 calls=8
+Cast.Count: 8 calls=0
+ToDictionary: 7 calls=7
+Zip.Count: 8 calls=8
+-- lazy
+Select.Count: 8 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Select.ElementAt: 9 calls=1 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9
+Select.Last: 6 calls=1 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Select.First: 4 calls=1 log=yield 4
+Select.Skip: [2,6] calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Select.Take: [4,1] calls=2 log=yield 4|yield 1
+Select.Skip.Take.Count: 3 calls=5 log=yield 4|yield 1|yield 3|yield 1|yield 5
+Select.ToArray: 8 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Select.Any: True calls=1 log=yield 4
+Select.Contains: True calls=3 log=yield 4|yield 1|yield 3
+Where.Count: 5 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Where.First: 5 calls=5 log=yield 4|yield 1|yield 3|yield 1|yield 5
+Where.Last: 6 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Where.Select.ElementAt: 5 calls=6 log=yield 4|yield 1|yield 3|yield 1|yield 5
+OrderBy.First: 1 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+OrderBy.Last: 1 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+OrderBy.ElementAt: 3 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+OrderBy.Skip.Take: [2,3,4] calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+OrderBy.Count: 8 calls=0 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+OrderBy.ThenBy: [3,6,9,1,1,4,2,5] calls=16 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Reverse.First: 6 calls=1 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Distinct.Count: 7 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Concat.Count: 16 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end|yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Append.Count: 9 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+SelectMany.Count: 8 calls=8 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Cast.Count: 8 calls=0 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+ToDictionary: 7 calls=7 log=yield 4|yield 1|yield 3|yield 1|yield 5|yield 9|yield 2|yield 6|end
+Zip.Count: 8 calls=8 log=yield 4|yield 4|yield 1|yield 1|yield 3|yield 3|yield 1|yield 1|yield 5|yield 5|yield 9|yield 9|yield 2|yield 2|yield 6|yield 6|end
+-- range
+Select.Count: 8 calls=8
+Select.ElementAt: 6 calls=1
+Select.Last: 8 calls=1
+Select.First: 1 calls=1
+Select.Skip: [7,8] calls=2
+Select.Take: [1,2] calls=2
+Select.Skip.Take.Count: 3 calls=3
+Select.ToArray: 8 calls=8
+Select.Any: True calls=0
+Select.Contains: True calls=3
+Where.Count: 6 calls=8
+Where.First: 5 calls=5
+Where.Last: 8 calls=8
+Where.Select.ElementAt: 4 calls=5
+OrderBy.First: 1 calls=8
+OrderBy.Last: 1 calls=8
+OrderBy.ElementAt: 4 calls=8
+OrderBy.Skip.Take: [3,4,5] calls=8
+OrderBy.Count: 8 calls=0
+OrderBy.ThenBy: [3,6,1,4,7,2,5,8] calls=16
+Reverse.First: 8 calls=1
+Distinct.Count: 8 calls=8
+Concat.Count: 16 calls=0
+Append.Count: 9 calls=8
+SelectMany.Count: 8 calls=8
+Cast.Count: 8 calls=0
+ToDictionary: 8 calls=8
+Zip.Count: 8 calls=8
+-- collections
+ICollection Count: 3 calls=0 log=Count
+ICollection Count pred: 2 calls=0 log=GetEnumerator
+ICollection Contains: True calls=0 log=Contains
+ICollection ToArray: 3 calls=0 log=Count|CopyTo
+ICollection ToList: 3 calls=0 log=Count|CopyTo
+ICollection Any: True calls=0 log=Count
+ICollection Select.ToList: 2 calls=0 log=GetEnumerator
+ICollection Concat.ToArray: 2 calls=0 log=Count|Count|CopyTo|CopyTo
+ICollection ElementAt: 2 calls=0 log=GetEnumerator
+ICollection Reverse: 3 calls=0 log=GetEnumerator
+ICollection Skip: 2 calls=0 log=GetEnumerator
+ICollection SequenceEqual: False calls=0 log=Count|Count
+ICollection DefaultIfEmpty: 7 calls=0 log=GetEnumerator
+ICollection Last: 3 calls=0 log=GetEnumerator
+-- laziness
+Where lazy: 0 calls=0
+Take stops: [1,2] calls=0 log=yield 1|yield 2
+TakeWhile stops: [1] calls=0 log=yield 1|yield 2
+First stops: 6 calls=0 log=yield 5|yield 6
+Any stops: True calls=0 log=yield 5
+All stops: False calls=0 log=yield 5
+Contains stops: True calls=0 log=yield 5|yield 6
+ElementAt stops: 6 calls=0 log=yield 5|yield 6
+Single scans: 5 calls=0 log=yield 5|yield 6|yield 7|end
+Zip stops: [10] calls=0 log=yield 1|yield 9|yield 2|end
+SequenceEqual stops: False calls=0 log=yield 1|yield 1|yield 2|yield 5
+GroupBy lazy: 0 calls=0
+Distinct streams: 1 calls=0 log=yield 1
+Union streams: 1 calls=0 log=yield 1
+Intersect buffers second: 2 calls=0 log=yield 2|yield 3|end|yield 1|yield 2
+Except buffers second: 2 calls=0 log=yield 1|end|yield 1|yield 2
+Join buffers inner: 1 calls=0 log=yield 1|yield 2|yield 1|end
+Reverse buffers: 3 calls=0 log=yield 1|yield 2|yield 3|end
+Skip enumerates: 3 calls=0 log=yield 1|yield 2|yield 3
+-- stability
+0a 0e 0i 0m 0q 0u 0y 0c 1d 1h 1l 1p 1t 1x 1b 2c 2g 2k 2o 2s 2w 2a 3b 3f 3j 3n 3r 3v 3z 3d
+3b 3f 3j 3n 3r 3v 3z 3d 2c 2g 2k 2o 2s 2w 2a 1d 1h 1l 1p 1t 1x 1b 0a 0e 0i 0m 0q 0u 0y 0c
+2c 2g 2k 2o 2s 2w 2a 0a 0e 0i 0m 0q 0u 0y 0c 3b 3f 3j 3n 3r 3v 3z 3d 1d 1h 1l 1p 1t 1x 1b
+1l 1p 1t 1x 1b 2c 2g 2k
+0a 3d 3b 1h
+0 comparisons=199
+50 comparisons=1601

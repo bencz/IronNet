@@ -1,0 +1,13 @@
+False True 2 True
+ab
+ab
+ab
+ab
+True True True True True
+True True False
+A B True
+System.ArgumentException: Delegates must be of the same type.
+System.ArgumentException: Delegates must be of the same type.
+1
+ab True
+h1h2

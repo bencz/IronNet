@@ -8,7 +8,7 @@ class GCTest
         
         // Get initial memory
         long initialMem = GC.GetTotalMemory(false);
-        Console.WriteLine("Initial memory: " + initialMem + " bytes");
+        Console.WriteLine("Initial memory is non-negative: " + (initialMem >= 0));
         
         // Allocate some objects
         Console.WriteLine("Allocating objects...");
@@ -19,14 +19,14 @@ class GCTest
         }
         
         long afterAlloc = GC.GetTotalMemory(false);
-        Console.WriteLine("After allocation: " + afterAlloc + " bytes");
+        Console.WriteLine("Memory after allocation is non-negative: " + (afterAlloc >= 0));
         
         // Force GC
         Console.WriteLine("Forcing GC collection...");
         GC.Collect();
         
         long afterGC = GC.GetTotalMemory(false);
-        Console.WriteLine("After GC: " + afterGC + " bytes");
+        Console.WriteLine("Memory after GC is non-negative: " + (afterGC >= 0));
         
         Console.WriteLine("=== GC Test Complete ===");
     }

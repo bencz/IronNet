@@ -206,6 +206,23 @@ static const char *get_component_short_name(iron_log_component_t comp)
     return "????";
 }
 
+/* The name of a source file without its directory; __FILE__ may use either separator, whatever the host. */
+static const char *file_base_name(const char *path)
+{
+    const char *name = path;
+    const char *cursor;
+
+    if (!path) {
+        return NULL;
+    }
+    for (cursor = path; *cursor; cursor++) {
+        if (*cursor == '/' || *cursor == '\\') {
+            name = cursor + 1;
+        }
+    }
+    return name;
+}
+
 void iron_debug_log(iron_log_level_t level,
                     iron_log_component_t comp,
                     const char *file,
@@ -217,6 +234,7 @@ void iron_debug_log(iron_log_level_t level,
     char timestamp[16];
     
     if (!iron_debug_should_log(level, comp)) return;
+    file = file_base_name(file);
     
     /* Custom handler takes precedence */
     if (g_debug_config.custom_handler) {

@@ -1,0 +1,35 @@
+=== LINQ Test ===
+Total products: 8
+Test 1: Sum of all prices
+Total: $3040
+Test 2: Where - expensive products (price > 200)
+  Laptop: $1200
+  Phone: $800
+  Tablet: $500
+  Desk: $300
+Test 3: Select - product names
+  Laptop
+  Phone
+  Tablet
+  Chair
+  Desk
+  Lamp
+  Book
+  Notebook
+Test 4: Count products
+Count: 8
+Test 5: First product
+First: Laptop
+Test 6: Any expensive product (> 1000)?
+Has expensive: True
+Test 7: All products have price > 0?
+All positive: True
+Test 8: Sum of electronics prices
+Electronics total: $2500
+Test 9: Names of cheap products (< 100)
+  Lamp
+  Book
+  Notebook
+Test 10: ToList
+Expensive list count: 2
+=== LINQ Test Complete ===

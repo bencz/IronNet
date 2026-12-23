@@ -1,0 +1,7 @@
+value: 7
+next is null: True
+round trip: 7
+field type is generic: True
+field type argument: Int32
+self: True, nested self: True
+wrapper: 3

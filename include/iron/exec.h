@@ -8,7 +8,7 @@
  * - IL interpreter loop
  * - Exception handling
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_EXEC_H
@@ -18,20 +18,28 @@
 #include "types.h"
 #include "forward.h"
 #include "memory.h"
-#include "vtable.h"
 #include "runtime.h"
 #include "opcodes.h"
 #include "gc.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * Evaluation Stack
  * ============================================================================ */
 
-#define IRON_DEFAULT_EVAL_STACK_SIZE 1024
+/* Evaluation stack slots per thread, shared by all of its frames. */
+#define IRON_EVAL_STACK_CAPACITY 16384
+
+/* The longest array .NET creates (System.Array.MaxLength, 2,147,483,591 on .NET 10); a longer one raises
+ * OutOfMemoryException "Array dimensions exceeded supported range.". */
+#define IRON_ARRAY_MAX_LENGTH 0x7FFFFFC7u
+
+/* Instructions an interpreter loop runs before handing the execution lock to a waiting thread. Each hand-over costs a
+ * wake-up and a few microseconds: with two busy threads, 256 made the pair 5.8 times slower than one thread and 4096
+ * 2.3 times (Release, x86-64), with hand-over latency still well under a millisecond. */
+#define IRON_EXECUTION_QUANTUM 4096u
+
+/* Native stack kept free below the deepest managed call, for the native work a call does before the next check. */
+#define IRON_NATIVE_STACK_RESERVE (256u * 1024u)
 
 /* Evaluation stack */
 typedef struct iron_eval_stack {
@@ -41,6 +49,14 @@ typedef struct iron_eval_stack {
 } iron_eval_stack_t;
 
 /* Stack operations */
+/* Ends the process after printing message on stderr, for conditions .NET does not let managed code recover from
+ * (stack overflow, a corrupt evaluation stack). */
+IRON_API _Noreturn void iron_fail_fast(const char *message);
+
+/* Ends the process for an exception that escaped a thread, as .NET does: "Unhandled exception. " and the exception's
+ * ToString() on stderr, then an abort. */
+IRON_API _Noreturn void iron_exec_fail_unhandled(iron_thread_context_t *thread, iron_exception_t *exception);
+
 IRON_API void iron_stack_init(iron_eval_stack_t *stack, iron_allocator_t *alloc,
                                iron_u32 capacity);
 IRON_API void iron_stack_destroy(iron_eval_stack_t *stack, iron_allocator_t *alloc);
@@ -48,7 +64,6 @@ IRON_API void iron_stack_push(iron_eval_stack_t *stack, iron_stack_value_t value
 IRON_API iron_stack_value_t iron_stack_pop(iron_eval_stack_t *stack);
 IRON_API iron_stack_value_t *iron_stack_peek(iron_eval_stack_t *stack, iron_u32 depth);
 IRON_API void iron_stack_dup(iron_eval_stack_t *stack);
-IRON_API void iron_stack_clear(iron_eval_stack_t *stack);
 
 /* Push helpers */
 IRON_API void iron_stack_push_i32(iron_eval_stack_t *stack, iron_i32 value);
@@ -92,6 +107,15 @@ typedef struct iron_finally_continuation {
     iron_u32 leave_target;
 } iron_finally_continuation_t;
 
+/* A catch handler that is executing; rethrow raises its exception again. Catch handlers of one frame nest lexically,
+ * so the innermost one is the head of the list. */
+typedef struct iron_active_catch {
+    struct iron_active_catch *previous;
+    iron_exception_t *exception;
+    iron_u32 handler_offset;
+    iron_u32 handler_length;
+} iron_active_catch_t;
+
 /* Stack frame */
 struct iron_stack_frame {
     /* Method being executed */
@@ -101,6 +125,7 @@ struct iron_stack_frame {
     const iron_u8 *code;
     iron_u32 code_size;
     iron_u32 ip;  /* Instruction pointer (offset) */
+    iron_u32 instruction_ip;  /* offset of the instruction executing or last executed: exception dispatch searches from it */
     
     /* Arguments and locals */
     iron_stack_value_t *args;
@@ -117,6 +142,7 @@ struct iron_stack_frame {
     iron_u32 exception_filter_try_length;
     iron_exception_t *filter_exception;
     iron_finally_continuation_t *finally_continuation;
+    iron_active_catch_t *active_catch;
     
     /* Flags and prefixes */
     iron_u32 flags;
@@ -125,6 +151,7 @@ struct iron_stack_frame {
     iron_bool volatile_prefix;              /* For volatile. prefix */
     iron_bool tail_prefix;                  /* For tail. prefix */
     iron_bool readonly_prefix;              /* For readonly. prefix */
+    iron_bool prefix_pending;               /* a prefix ran: its state is cleared after the next instruction */
 
     /* Native memory allocated by localloc is valid until this frame returns. */
     iron_arena_mark_t arena_mark;
@@ -140,12 +167,7 @@ struct iron_stack_frame {
  * Exception Handling
  * ============================================================================ */
 
-/* Exception object (managed) */
-struct iron_exception {
-    void *message;           /* System.String */
-    void *inner_exception;   /* System.Exception */
-    void *stack_trace;       /* System.String */
-};
+/* iron_exception_t is a managed System.Exception object; its fields are reached through its type's field table. */
 
 /* Exception state */
 typedef struct iron_exception_state {
@@ -170,7 +192,6 @@ typedef enum iron_thread_state {
 
 /* Thread context */
 struct iron_thread_context {
-    iron_object_t base;
     iron_exec_context_t *exec_ctx;
     iron_allocator_t *allocator;
     
@@ -182,7 +203,7 @@ struct iron_thread_context {
     /* Call stack */
     iron_stack_frame_t *current_frame;
     iron_u32 frame_count;
-    iron_u32 max_stack_depth;
+    uintptr_t native_stack_limit; /* calls below this address overflow; 0 until computed, 1 when unknown */
     
     /* Evaluation stack */
     iron_eval_stack_t eval_stack;
@@ -208,6 +229,7 @@ struct iron_thread_context {
     iron_bool start_has_parameter;
     iron_bool native_joined;
     iron_bool owns_execution_lock;
+    iron_runtime_type_t *waiting_for_type_init;  /* a type another thread is initializing, while this one waits */
     
     /* Arena for frame allocations */
     iron_arena_t frame_arena;
@@ -235,7 +257,6 @@ IRON_API iron_result_t iron_thread_ctx_join(iron_thread_context_t *thread,
 
 /* Execution context - global interpreter state */
 struct iron_exec_context {
-    iron_object_t base;
     iron_allocator_t *allocator;
     
     /* Domain */
@@ -253,12 +274,18 @@ struct iron_exec_context {
     void *thread_tls;
     void *thread_lock;
     void *execution_lock;
+    volatile iron_i32 execution_waiters;    /* threads blocked on execution_lock (atomic, seq_cst) */
+    volatile iron_i32 execution_turns;      /* times execution_lock was acquired (atomic, seq_cst) */
     
     /* Current thread (use iron_exec_get_current_thread) */
     iron_thread_context_t *current_thread;
     
     /* Internal call table */
     iron_hashmap_t internal_calls;
+
+    /* Interned strings (ldstr literals, String.Intern): string object -> the GC handle that keeps it alive, keyed by
+     * content. Accessed under the execution lock. */
+    iron_hashmap_t interned_strings;
     void *resolved_internal_methods;
     
     /* GC - uses iron_gc_t from gc.h */
@@ -275,14 +302,27 @@ struct iron_exec_context {
     void *debug_user_data;
 };
 
-/* Execution context API */
+/* Settings of an execution context; IRON_EXEC_DEFAULT_CONFIG holds the defaults. */
+typedef struct iron_exec_config {
+    iron_gc_config_t gc;
+} iron_exec_config_t;
+
+#define IRON_EXEC_DEFAULT_CONFIG { IRON_GC_DEFAULT_CONFIG }
+
+/* Execution context API; a NULL config selects IRON_EXEC_DEFAULT_CONFIG. */
 IRON_API iron_result_t iron_exec_create(iron_exec_context_t **out_ctx,
-                                         iron_domain_t *domain);
+                                         iron_domain_t *domain,
+                                         const iron_exec_config_t *config);
 IRON_API void iron_exec_destroy(iron_exec_context_t *ctx);
 IRON_API iron_thread_context_t *iron_exec_get_current_thread(iron_exec_context_t *ctx);
 IRON_API iron_thread_context_t *iron_exec_find_managed_thread(iron_exec_context_t *ctx, void *managed_thread);
 IRON_API iron_bool iron_exec_enter_execution(iron_exec_context_t *ctx);
 IRON_API void iron_exec_leave_execution(iron_exec_context_t *ctx, iron_bool acquired);
+/* The same for a thread the caller already holds, without the thread-local lookup (the interpreter loop). */
+IRON_API iron_bool iron_exec_enter_execution_as(iron_thread_context_t *thread);
+IRON_API void iron_exec_leave_execution_as(iron_thread_context_t *thread, iron_bool acquired);
+/* Hands the execution lock to a waiting thread, if any, and takes it back after that thread has had its turn. */
+IRON_API void iron_exec_yield_execution(iron_thread_context_t *thread);
 IRON_API iron_bool iron_exec_suspend_execution(iron_exec_context_t *ctx);
 IRON_API void iron_exec_resume_execution(iron_exec_context_t *ctx, iron_bool suspended);
 
@@ -295,11 +335,28 @@ typedef enum iron_interp_result {
     IRON_INTERP_OK,
     IRON_INTERP_RETURN,
     IRON_INTERP_EXCEPTION,
-    IRON_INTERP_CALL,
-    IRON_INTERP_BRANCH,
     IRON_INTERP_BREAK,
     IRON_INTERP_ERROR
 } iron_interp_result_t;
+
+/* What the IronIR front end found in a method body (src/runtime/ir/ir_check.c; docs/design/ironir.md, section 3). */
+typedef enum iron_ir_check_status {
+    IRON_IR_CHECK_OK,
+    IRON_IR_CHECK_INVALID,      /* invalid IL: the translator raises InvalidProgramException */
+    IRON_IR_CHECK_UNRESOLVED,   /* a token does not resolve: the translator raises its resolution exception */
+    IRON_IR_CHECK_NO_MEMORY
+} iron_ir_check_status_t;
+
+typedef struct iron_ir_check_result {
+    iron_ir_check_status_t status;
+    iron_u32 il_offset;         /* the instruction (or clause) the finding is about */
+    iron_token_t token;         /* the token that did not resolve, for IRON_IR_CHECK_UNRESOLVED */
+    const char *reason;         /* a static description, NULL when OK */
+} iron_ir_check_result_t;
+
+/* Decodes, validates and type-checks the IL body of method as the IronIR translator will, resolving its tokens in
+ * the method's generic context; runs under the execution lock of the calling thread. Generates no code. */
+IRON_API iron_ir_check_result_t iron_ir_check_method(iron_thread_context_t *thread, iron_runtime_method_t *method);
 
 /* Execute a method */
 IRON_API iron_result_t iron_exec_method(iron_exec_context_t *ctx,
@@ -313,13 +370,26 @@ IRON_API iron_result_t iron_exec_invoke_delegate(iron_thread_context_t *thread,
                                                   iron_bool has_parameter,
                                                   iron_stack_value_t *result);
 
-/* Execute a single instruction */
-IRON_API iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread);
+/* Executes up to budget instructions of the current frame; stops early at a call return, an exception, a finally entry
+ * or when the thread no longer holds the execution lock. IRON_INTERP_OK means the frame continues. */
+IRON_API iron_interp_result_t iron_exec_instructions(iron_thread_context_t *thread, iron_u32 budget);
+
+static inline iron_interp_result_t iron_exec_instruction(iron_thread_context_t *thread)
+{
+    return iron_exec_instructions(thread, 1);
+}
 
 /* Enter a finally/fault or discard continuations exited by exception dispatch. */
 IRON_API iron_bool iron_exec_enter_finally(iron_thread_context_t *thread, iron_u32 handler_index,
                                            iron_u32 leave_offset, iron_u32 leave_target, iron_exception_t *exception);
 IRON_API void iron_exec_discard_finally(iron_thread_context_t *thread, iron_u32 target_offset);
+
+/* Records that the current frame enters the catch handler of clause for exception, after ending the catch handlers
+ * whose range does not contain that handler; IRON_FALSE when the record cannot be allocated. */
+IRON_API iron_bool iron_exec_enter_catch(iron_thread_context_t *thread, const iron_exception_clause_t *clause, iron_exception_t *exception);
+
+/* Ends the current frame's catch handlers whose range does not contain offset (all of them for UINT32_MAX). */
+IRON_API void iron_exec_end_catches(iron_thread_context_t *thread, iron_u32 offset);
 
 /* Execute until return or exception */
 IRON_API iron_result_t iron_exec_run(iron_thread_context_t *thread);
@@ -385,6 +455,12 @@ IRON_API void *iron_gc_alloc_mdarray(iron_exec_context_t *ctx,
                                       const iron_i32 *lower_bounds,
                                       iron_u32 rank);
 
+/* The interned string with the characters of string: string itself when none was interned yet (it is then interned
+ * and kept alive for the life of the context), or string when interning cannot allocate. */
+IRON_API void *iron_exec_intern_string(iron_exec_context_t *ctx, void *string);
+/* The interned string with the characters of string, or NULL (String.IsInterned). */
+IRON_API void *iron_exec_find_interned_string(iron_exec_context_t *ctx, void *string);
+
 /* Allocate string */
 IRON_API void *iron_gc_alloc_string(iron_exec_context_t *ctx,
                                      const iron_u16 *chars,
@@ -406,11 +482,20 @@ IRON_API void *iron_gc_unbox(void *obj, iron_runtime_type_t *type);
 
 /* Throw exception */
 IRON_API void iron_throw(iron_thread_context_t *thread, iron_exception_t *ex);
+/* Throws InvalidCastException with .NET's message for a cast of an object of type source to type target ("Unable to
+ * cast object of type 'X' to type 'Y'."); without both types, the generic message. */
+IRON_API void iron_throw_cast_failure(iron_thread_context_t *thread, const iron_runtime_type_t *source, const iron_runtime_type_t *target);
+/* Wraps the exception the type initializer of type raised (the thread's current exception) in a new
+ * System.TypeInitializationException(type's full name, inner); NULL when it cannot be created. */
+IRON_API iron_exception_t *iron_exec_wrap_type_initializer_failure(iron_thread_context_t *thread, iron_runtime_type_t *type);
 
-/* Throw new exception of type */
-IRON_API void iron_throw_new(iron_thread_context_t *thread,
-                              iron_runtime_type_t *type,
-                              const char *message);
+/* Throws a new exception of the named corlib type with message; IRON_FALSE when it cannot be created. */
+IRON_API iron_bool iron_throw_new(iron_thread_context_t *thread, const char *type_name, const char *message);
+/* The same for an exception type already resolved (a well-known corlib type); IRON_FALSE when it cannot be created. */
+IRON_API iron_bool iron_throw_new_type(iron_thread_context_t *thread, iron_runtime_type_t *type, const char *message);
+
+/* Throws OutOfMemoryException and clears the GC's allocation failure; IRON_INTERP_ERROR when it cannot be created. */
+IRON_API iron_interp_result_t iron_throw_out_of_memory(iron_thread_context_t *thread);
 
 /* Throw common exceptions */
 IRON_API void iron_throw_null_reference(iron_thread_context_t *thread);
@@ -429,14 +514,6 @@ IRON_API iron_bool iron_find_exception_handler(iron_thread_context_t *thread,
 /* ============================================================================
  * Internal Call Registration
  * ============================================================================ */
-
-/* Internal call signature */
-typedef iron_result_t (*iron_internal_call_fn)(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result
-);
 
 /* Internal call entry */
 typedef struct iron_internal_call {
@@ -459,6 +536,13 @@ IRON_API iron_result_t iron_register_internal_calls(iron_exec_context_t *ctx,
                                                      iron_u32 count);
 
 /* Lookup internal call */
+/* Writes the registration key of an InternalCall method, "Namespace.Type::Method(ParamType,...)"; IRON_FALSE when its
+ * signature cannot be decoded or the key does not fit. */
+IRON_API iron_bool iron_internal_call_key(iron_runtime_method_t *method, char *key, iron_size key_size);
+
+/* Bytes enough for any key iron_internal_call_key writes for the corlib. */
+#define IRON_INTERNAL_CALL_KEY_SIZE 1024
+
 IRON_API iron_internal_call_fn iron_lookup_internal_call(iron_exec_context_t *ctx,
                                                           iron_runtime_method_t *method);
 
@@ -469,6 +553,8 @@ IRON_API iron_internal_call_fn iron_lookup_internal_call(iron_exec_context_t *ct
 /* Monitor (object lock) */
 IRON_API iron_result_t iron_monitor_enter(iron_exec_context_t *ctx, void *obj);
 IRON_API iron_result_t iron_monitor_exit(iron_exec_context_t *ctx, void *obj);
+/* Whether the current thread holds obj's monitor; an object that was never locked has no monitor and none is created. */
+IRON_API iron_result_t iron_monitor_is_entered(iron_exec_context_t *ctx, void *obj, iron_bool *entered);
 IRON_API iron_result_t iron_monitor_try_enter(iron_exec_context_t *ctx, void *obj,
                                                iron_u32 timeout_ms, iron_bool *acquired);
 IRON_API iron_result_t iron_monitor_wait(iron_exec_context_t *ctx, void *obj,
@@ -476,9 +562,5 @@ IRON_API iron_result_t iron_monitor_wait(iron_exec_context_t *ctx, void *obj,
 IRON_API iron_result_t iron_monitor_pulse(iron_exec_context_t *ctx, void *obj);
 IRON_API iron_result_t iron_monitor_pulse_all(iron_exec_context_t *ctx, void *obj);
 IRON_API void iron_monitor_destroy_object(iron_exec_context_t *ctx, void *obj);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_EXEC_H */

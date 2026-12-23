@@ -1,189 +1,233 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Collections/Generic/Queue.cs
+
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
 namespace System.Collections.Generic
 {
-    /// <summary>
-    /// Represents a first-in, first-out collection of objects.
-    /// </summary>
-    public class Queue<T> : IEnumerable<T>, ICollection
+    public class Queue<T> : IEnumerable<T>,
+        ICollection,
+        IReadOnlyCollection<T>
     {
-        private const int DefaultCapacity = 4;
-
         private T[] _array;
-        private int _head;
-        private int _tail;
-        private int _size;
+        private int _head;       // The index from which to dequeue if the queue isn't empty.
+        private int _tail;       // The index at which to enqueue if the queue isn't full.
+        private int _size;       // Number of elements.
         private int _version;
 
+        // Creates a queue with room for capacity objects. The default initial
+        // capacity and grow factor are used.
         public Queue()
         {
-            _array = new T[0];
+            _array = Array.Empty<T>();
         }
 
+        // Creates a queue with room for capacity objects. The default grow factor
+        // is used.
         public Queue(int capacity)
         {
-            if (capacity < 0)
-            {
-                throw new ArgumentOutOfRangeException("capacity");
-            }
-
+            ArgumentOutOfRangeException.ThrowIfNegative(capacity);
             _array = new T[capacity];
         }
 
+        // Fills a Queue with the elements of an ICollection.  Uses the enumerator
+        // to get each of the elements.
         public Queue(IEnumerable<T> collection)
         {
-            if (collection == null)
-            {
-                throw new ArgumentNullException("collection");
-            }
+            ArgumentNullException.ThrowIfNull(collection);
 
-            _array = new T[0];
-            foreach (T item in collection)
-            {
-                Enqueue(item);
-            }
+            _array = EnumerableHelpers.ToArray(collection, out _size);
+            if (_size != _array.Length) _tail = _size;
         }
 
         public int Count => _size;
+
+        public int Capacity => _array.Length;
+
         bool ICollection.IsSynchronized => false;
+
         object ICollection.SyncRoot => this;
 
+        // Removes all Objects from the queue.
         public void Clear()
         {
-            if (_size == 0)
+            if (_size != 0)
             {
-                return;
-            }
+                if (_head < _tail)
+                {
+                    Array.Clear(_array, _head, _size);
+                }
+                else
+                {
+                    Array.Clear(_array, _head, _array.Length - _head);
+                    Array.Clear(_array, 0, _tail);
+                }
 
-            if (_head < _tail)
-            {
-                Array.Clear(_array, _head, _size);
-            }
-            else
-            {
-                Array.Clear(_array, _head, _array.Length - _head);
-                Array.Clear(_array, 0, _tail);
+                _size = 0;
             }
 
             _head = 0;
             _tail = 0;
-            _size = 0;
             _version++;
         }
 
-        public bool Contains(T item)
-        {
-            EqualityComparer<T> comparer = EqualityComparer<T>.Default;
-            int index = _head;
-            for (int i = 0; i < _size; i++)
-            {
-                if (comparer.Equals(_array[index], item))
-                {
-                    return true;
-                }
-
-                index = MoveNext(index);
-            }
-
-            return false;
-        }
-
+        // CopyTo copies a collection into an Array, starting at a particular
+        // index into the array.
         public void CopyTo(T[] array, int arrayIndex)
         {
-            ValidateCopyTo(array, arrayIndex);
-            if (_size == 0)
+            ArgumentNullException.ThrowIfNull(array);
+
+            if (arrayIndex < 0 || arrayIndex > array.Length)
             {
-                return;
+                ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.arrayIndex, ExceptionResource.ArgumentOutOfRange_IndexMustBeLessOrEqual);
             }
 
-            int firstPart = _array.Length - _head;
-            if (firstPart > _size)
+            if (array.Length - arrayIndex < _size)
             {
-                firstPart = _size;
+                ThrowHelper.ThrowArgumentException(ExceptionResource.Argument_InvalidOffLen);
             }
 
+            int numToCopy = _size;
+            if (numToCopy == 0) return;
+
+            int firstPart = Math.Min(_array.Length - _head, numToCopy);
             Array.Copy(_array, _head, array, arrayIndex, firstPart);
-            int secondPart = _size - firstPart;
-            if (secondPart > 0)
+            numToCopy -= firstPart;
+            if (numToCopy > 0)
             {
-                Array.Copy(_array, 0, array, arrayIndex + firstPart, secondPart);
+                Array.Copy(_array, 0, array, arrayIndex + _array.Length - _head, numToCopy);
             }
         }
 
         void ICollection.CopyTo(Array array, int index)
         {
-            if (array == null)
+            ArgumentNullException.ThrowIfNull(array);
+
+            if (array.Rank != 1)
             {
-                throw new ArgumentNullException("array");
+                ThrowHelper.ThrowArgumentException(ExceptionResource.Arg_RankMultiDimNotSupported, ExceptionArgument.array);
             }
 
-            if (index < 0 || index > array.Length || array.Length - index < _size)
+            if (array.GetLowerBound(0) != 0)
             {
-                throw new ArgumentException("The destination array is not large enough.");
+                ThrowHelper.ThrowArgumentException(ExceptionResource.Arg_NonZeroLowerBound, ExceptionArgument.array);
             }
 
-            int sourceIndex = _head;
-            for (int i = 0; i < _size; i++)
+            int arrayLen = array.Length;
+            if (index < 0 || index > arrayLen)
             {
-                array.SetValue(_array[sourceIndex], index + i);
-                sourceIndex = MoveNext(sourceIndex);
+                ThrowHelper.ThrowArgumentOutOfRange_IndexMustBeLessOrEqualException();
+            }
+
+            if (arrayLen - index < _size)
+            {
+                ThrowHelper.ThrowArgumentException(ExceptionResource.Argument_InvalidOffLen);
+            }
+
+            int numToCopy = _size;
+            if (numToCopy == 0) return;
+
+            try
+            {
+                int firstPart = (_array.Length - _head < numToCopy) ? _array.Length - _head : numToCopy;
+                Array.Copy(_array, _head, array, index, firstPart);
+                numToCopy -= firstPart;
+
+                if (numToCopy > 0)
+                {
+                    Array.Copy(_array, 0, array, index + _array.Length - _head, numToCopy);
+                }
+            }
+            catch (ArrayTypeMismatchException)
+            {
+                ThrowHelper.ThrowArgumentException_Argument_IncompatibleArrayType();
             }
         }
 
-        public T Dequeue()
+        // Adds item to the tail of the queue.
+        public void Enqueue(T item)
         {
-            if (_size == 0)
+            if (_size == _array.Length)
             {
-                throw new InvalidOperationException("Queue empty.");
+                Grow(_size + 1);
             }
 
-            T removed = _array[_head];
-            _array[_head] = default(T);
-            _head = MoveNext(_head);
+            _array[_tail] = item;
+            MoveNext(ref _tail);
+            _size++;
+            _version++;
+        }
+
+        // GetEnumerator returns an IEnumerator over this Queue.  This
+        // Enumerator will support removing.
+        public Enumerator GetEnumerator() => new Enumerator(this);
+
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() =>
+            Count == 0 ? SZGenericArrayEnumerator<T>.Empty :
+            GetEnumerator();
+
+        IEnumerator IEnumerable.GetEnumerator() => ((IEnumerable<T>)this).GetEnumerator();
+
+        // Removes the object at the head of the queue and returns it. If the queue
+        // is empty, this method throws an
+        // InvalidOperationException.
+        public T Dequeue()
+        {
+            int head = _head;
+            T[] array = _array;
+
+            if (_size == 0)
+            {
+                ThrowForEmptyQueue();
+            }
+
+            T removed = array[head];
+            array[head] = default;
+            MoveNext(ref _head);
             _size--;
             _version++;
             return removed;
         }
 
-        public void Enqueue(T item)
+        public bool TryDequeue(out T result)
         {
-            if (_size == _array.Length)
+            int head = _head;
+            T[] array = _array;
+
+            if (_size == 0)
             {
-                int newCapacity = _array.Length == 0 ? DefaultCapacity : _array.Length * 2;
-                SetCapacity(newCapacity);
+                result = default;
+                return false;
             }
 
-            _array[_tail] = item;
-            _tail = MoveNext(_tail);
-            _size++;
+            result = array[head];
+            array[head] = default;
+            MoveNext(ref _head);
+            _size--;
             _version++;
+            return true;
         }
 
+        // Returns the object at the head of the queue. The object remains in the
+        // queue. If the queue is empty, this method throws an
+        // InvalidOperationException.
         public T Peek()
         {
             if (_size == 0)
             {
-                throw new InvalidOperationException("Queue empty.");
+                ThrowForEmptyQueue();
             }
 
             return _array[_head];
-        }
-
-        public bool TryDequeue(out T result)
-        {
-            if (_size == 0)
-            {
-                result = default(T);
-                return false;
-            }
-
-            result = Dequeue();
-            return true;
         }
 
         public bool TryPeek(out T result)
         {
             if (_size == 0)
             {
-                result = default(T);
+                result = default;
                 return false;
             }
 
@@ -191,11 +235,95 @@ namespace System.Collections.Generic
             return true;
         }
 
+        // Returns true if the queue contains at least one object equal to item.
+        // Equality is determined using EqualityComparer<T>.Default.Equals().
+        public bool Contains(T item)
+        {
+            if (_size == 0)
+            {
+                return false;
+            }
+
+            if (_head < _tail)
+            {
+                return Array.IndexOf(_array, item, _head, _size) >= 0;
+            }
+
+            // We've wrapped around. Check both partitions, the least recently enqueued first.
+            return
+                Array.IndexOf(_array, item, _head, _array.Length - _head) >= 0 ||
+                Array.IndexOf(_array, item, 0, _tail) >= 0;
+        }
+
+        // Iterates over the objects in the queue, returning an array of the
+        // objects in the Queue, or an empty array if the queue is empty.
+        // The order of elements in the array is first in to last in, the same
+        // order produced by successive calls to Dequeue.
         public T[] ToArray()
         {
-            T[] result = new T[_size];
-            CopyTo(result, 0);
-            return result;
+            if (_size == 0)
+            {
+                return Array.Empty<T>();
+            }
+
+            T[] arr = new T[_size];
+
+            if (_head < _tail)
+            {
+                Array.Copy(_array, _head, arr, 0, _size);
+            }
+            else
+            {
+                Array.Copy(_array, _head, arr, 0, _array.Length - _head);
+                Array.Copy(_array, 0, arr, _array.Length - _head, _tail);
+            }
+
+            return arr;
+        }
+
+        // PRIVATE Grows or shrinks the buffer to hold capacity objects. Capacity
+        // must be >= _size.
+        private void SetCapacity(int capacity)
+        {
+            Debug.Assert(capacity >= _size);
+            T[] newarray = new T[capacity];
+            if (_size > 0)
+            {
+                if (_head < _tail)
+                {
+                    Array.Copy(_array, _head, newarray, 0, _size);
+                }
+                else
+                {
+                    Array.Copy(_array, _head, newarray, 0, _array.Length - _head);
+                    Array.Copy(_array, 0, newarray, _array.Length - _head, _tail);
+                }
+            }
+
+            _array = newarray;
+            _head = 0;
+            _tail = (_size == capacity) ? 0 : _size;
+            _version++;
+        }
+
+        // Increments the index wrapping it if necessary.
+        private void MoveNext(ref int index)
+        {
+            // It is tempting to use the remainder operator here but it is actually much slower
+            // than a simple comparison and a rarely taken branch.
+            // JIT produces better code than with ternary operator ?:
+            int tmp = index + 1;
+            if (tmp == _array.Length)
+            {
+                tmp = 0;
+            }
+            index = tmp;
+        }
+
+        private void ThrowForEmptyQueue()
+        {
+            Debug.Assert(_size == 0);
+            throw new InvalidOperationException(SR.InvalidOperation_EmptyQueue);
         }
 
         public void TrimExcess()
@@ -204,142 +332,132 @@ namespace System.Collections.Generic
             if (_size < threshold)
             {
                 SetCapacity(_size);
-                _version++;
             }
         }
 
-        public Enumerator GetEnumerator()
+        public void TrimExcess(int capacity)
         {
-            return new Enumerator(this);
+            ArgumentOutOfRangeException.ThrowIfNegative(capacity);
+            ArgumentOutOfRangeException.ThrowIfLessThan(capacity, _size);
+
+            if (capacity == _array.Length)
+                return;
+
+            SetCapacity(capacity);
         }
 
-        IEnumerator<T> IEnumerable<T>.GetEnumerator()
+        public int EnsureCapacity(int capacity)
         {
-            return GetEnumerator();
-        }
+            ArgumentOutOfRangeException.ThrowIfNegative(capacity);
 
-        IEnumerator IEnumerable.GetEnumerator()
-        {
-            return GetEnumerator();
-        }
-
-        private int MoveNext(int index)
-        {
-            index++;
-            if (index == _array.Length)
+            if (_array.Length < capacity)
             {
-                return 0;
+                Grow(capacity);
             }
 
-            return index;
+            return _array.Length;
         }
 
-        private void SetCapacity(int capacity)
+        private void Grow(int capacity)
         {
-            T[] newArray = new T[capacity];
-            if (_size > 0)
-            {
-                CopyTo(newArray, 0);
-            }
+            Debug.Assert(_array.Length < capacity);
 
-            _array = newArray;
-            _head = 0;
-            _tail = _size == capacity ? 0 : _size;
+            const int GrowFactor = 2;
+            const int MinimumGrow = 4;
+
+            int newcapacity = GrowFactor * _array.Length;
+
+            // Allow the list to grow to maximum possible capacity (~2G elements) before encountering overflow.
+            // Note that this check works even when _items.Length overflowed thanks to the (uint) cast
+            if ((uint)newcapacity > Array.MaxLength) newcapacity = Array.MaxLength;
+
+            // Ensure minimum growth is respected.
+            newcapacity = Math.Max(newcapacity, _array.Length + MinimumGrow);
+
+            // If the computed capacity is still less than specified, set to the original argument.
+            // Capacities exceeding Array.MaxLength will be surfaced as OutOfMemoryException by Array.Resize.
+            if (newcapacity < capacity) newcapacity = capacity;
+
+            SetCapacity(newcapacity);
         }
 
-        private void ValidateCopyTo(T[] array, int arrayIndex)
-        {
-            if (array == null)
-            {
-                throw new ArgumentNullException("array");
-            }
-
-            if (arrayIndex < 0)
-            {
-                throw new ArgumentOutOfRangeException("arrayIndex");
-            }
-
-            if (arrayIndex > array.Length || array.Length - arrayIndex < _size)
-            {
-                throw new ArgumentException("The destination array is not large enough.");
-            }
-        }
-
-        public struct Enumerator : IEnumerator<T>
+        // Implements an enumerator for a Queue.  The enumerator uses the
+        // internal version number of the list to ensure that no modifications are
+        // made to the list while an enumeration is in progress.
+        public struct Enumerator : IEnumerator<T>,
+            IEnumerator
         {
             private readonly Queue<T> _queue;
             private readonly int _version;
-            private int _index;
-            private T _current;
+            private int _i;
+            private T _currentElement;
 
             internal Enumerator(Queue<T> queue)
             {
                 _queue = queue;
                 _version = queue._version;
-                _index = -1;
-                _current = default(T);
-            }
-
-            public T Current
-            {
-                get
-                {
-                    if (_index < 0 || _index >= _queue._size)
-                    {
-                        throw new InvalidOperationException("Enumeration has not started or has already finished.");
-                    }
-
-                    return _current;
-                }
-            }
-
-            object IEnumerator.Current => Current;
-
-            public bool MoveNext()
-            {
-                EnsureUnmodified();
-                if (_index == -2)
-                {
-                    return false;
-                }
-
-                if (_index + 1 >= _queue._size)
-                {
-                    _index = -2;
-                    _current = default(T);
-                    return false;
-                }
-
-                _index++;
-                int arrayIndex = _queue._head + _index;
-                if (arrayIndex >= _queue._array.Length)
-                {
-                    arrayIndex -= _queue._array.Length;
-                }
-
-                _current = _queue._array[arrayIndex];
-                return true;
-            }
-
-            public void Reset()
-            {
-                EnsureUnmodified();
-                _index = -1;
-                _current = default(T);
+                _i = -1;
+                _currentElement = default;
             }
 
             public void Dispose()
             {
-                _index = -2;
-                _current = default(T);
+                _i = -2;
+                _currentElement = default;
             }
 
-            private void EnsureUnmodified()
+            public bool MoveNext()
             {
                 if (_version != _queue._version)
                 {
-                    throw new InvalidOperationException("Collection was modified during enumeration.");
+                    ThrowHelper.ThrowInvalidOperationException_InvalidOperation_EnumFailedVersion();
                 }
+
+                Queue<T> q = _queue;
+                int size = q._size;
+
+                int offset = _i + 1;
+                if ((uint)offset < (uint)size)
+                {
+                    _i = offset;
+
+                    T[] array = q._array;
+                    int index = q._head + offset;
+                    if ((uint)index < (uint)array.Length)
+                    {
+                        _currentElement = array[index];
+                    }
+                    else
+                    {
+                        // The index has wrapped around the end of the array. Shift the index and then
+                        // get the current element. It is tempting to dedup this dereferencing with that
+                        // in the if block above, but the if block above avoids a bounds check for the
+                        // accesses that are in that portion, whereas these still incur it.
+                        index -= array.Length;
+                        _currentElement = array[index];
+                    }
+
+                    return true;
+                }
+
+                _i = -2;
+                _currentElement = default;
+                return false;
+            }
+
+            public T Current => _currentElement;
+
+            object IEnumerator.Current => Current;
+
+            void IEnumerator.Reset()
+            {
+                if (_version != _queue._version)
+                {
+                    ThrowHelper.ThrowInvalidOperationException_InvalidOperation_EnumFailedVersion();
+                }
+
+                _i = -1;
+                _currentElement = default;
             }
         }
     }

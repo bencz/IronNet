@@ -1,0 +1,9 @@
+System.Int32[] System.Int32[*] System.String[,] System.Int32[,,]
+True False True True
+1 1 2 True System.Int32
+Int32[*] System.Int32[*] Int32[][*]
+IndexOutOfRangeException: Index was outside the bounds of the array.
+IndexOutOfRangeException: Index was outside the bounds of the array.
+System.Collections.Generic.Dictionary`2[System.String,System.Int32]
+True
+Int32,String:4,x

@@ -1,0 +1,8 @@
+inner finally
+outer finally
+callee catches before throw;: InvalidOperationException A
+nested catch before throw;: ArgumentException outer exception
+filter sees filtered
+throw; in a filtered catch: IndexOutOfRangeException filtered
+throw; of an exception raised inside a catch: OverflowException second
+same object after throw;: True

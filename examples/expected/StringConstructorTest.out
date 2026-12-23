@@ -1,0 +1,18 @@
+0
+0
+ArgumentOutOfRangeException: count ('-1') must be a non-negative value. (Parameter 'count')
+Actual value was -1.
+ArgumentOutOfRangeException: startIndex ('1') must be less than or equal to '-2'. (Parameter 'startIndex')
+Actual value was 1.
+65 66 69
+xy y 0
+0 0 0
+ArgumentOutOfRangeException: Pointer startIndex and length do not refer to a valid string. (Parameter 'ptr')
+ArgumentOutOfRangeException: startIndex ('-1') must be a non-negative value. (Parameter 'startIndex')
+Actual value was -1.
+ArgumentOutOfRangeException: length ('-1') must be a non-negative value. (Parameter 'length')
+Actual value was -1.
+ArgumentNullException: Value cannot be null. (Parameter 'value')
+ArgumentOutOfRangeException: startIndex ('-1') must be a non-negative value. (Parameter 'startIndex')
+Actual value was -1.
+True True

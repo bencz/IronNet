@@ -100,6 +100,9 @@ static const coded_index_info_t g_coded_index_info[] = {
  * Internal Helpers
  * ============================================================================ */
 
+static void verify_sorted_tables(iron_metadata_t *meta);
+static iron_result_t verify_lists(const iron_metadata_t *meta);
+
 static iron_u8 compute_coded_index_size(const iron_metadata_t *meta,
                                          iron_coded_index_t type)
 {
@@ -454,11 +457,10 @@ static iron_result_t parse_tables_stream(iron_metadata_t *meta)
             iron_size table_size;
 
             meta->tables[i].row_size = compute_row_size(meta, (iron_table_id_t)i);
-            if (meta->tables[i].row_size == 0 || (iron_size)meta->tables[i].row_count > (iron_size)-1 / meta->tables[i].row_size) {
+            if (meta->tables[i].row_size == 0 || !iron_size_mul_add(meta->tables[i].row_count, meta->tables[i].row_size, 0, &table_size)) {
                 return IRON_ERROR(IRON_ERR_INVALID_TABLE, "Invalid metadata table row size");
             }
 
-            table_size = (iron_size)meta->tables[i].row_count * meta->tables[i].row_size;
             if (table_size > (iron_size)(stream_end - row_data)) {
                 return IRON_ERROR(IRON_ERR_INVALID_TABLE, "Metadata table exceeds the tables stream");
             }
@@ -499,16 +501,10 @@ iron_result_t iron_metadata_init(iron_metadata_t *meta,
     meta->image = image;
     
     /* Get metadata root */
-    metadata_ptr = iron_pe_rva_to_ptr(image, image->cli_header.metadata.virtual_address);
-    if (!metadata_ptr) {
+    if (!iron_pe_rva_to_span(image, image->cli_header.metadata.virtual_address, &metadata_ptr, &metadata_available)) {
         return IRON_ERROR(IRON_ERR_INVALID_METADATA, "Cannot locate metadata");
     }
 
-    if (metadata_ptr < image->data || metadata_ptr >= image->data + image->data_size) {
-        return IRON_ERROR(IRON_ERR_INVALID_METADATA, "Metadata pointer is outside the PE image");
-    }
-
-    metadata_available = (iron_size)((image->data + image->data_size) - metadata_ptr);
     if (image->cli_header.metadata.size < 20 || image->cli_header.metadata.size > metadata_available) {
         return IRON_ERROR(IRON_ERR_INVALID_METADATA, "Metadata directory is truncated");
     }
@@ -562,10 +558,28 @@ iron_result_t iron_metadata_init(iron_metadata_t *meta,
         return result;
     }
     
+    /* II.24.2.3: a #Strings heap starts with the empty string. */
+    if (meta->streams[IRON_STREAM_STRINGS].data &&
+        (meta->streams[IRON_STREAM_STRINGS].size == 0 || meta->streams[IRON_STREAM_STRINGS].data[0] != 0)) {
+        return IRON_ERROR(IRON_ERR_INVALID_METADATA, "The #Strings heap does not start with the empty string");
+    }
+
     /* Parse tables stream */
     result = parse_tables_stream(meta);
     if (!IRON_RESULT_OK(result)) {
         return result;
+    }
+
+    verify_sorted_tables(meta);
+    result = verify_lists(meta);
+    if (!IRON_RESULT_OK(result)) {
+        return result;
+    }
+
+    /* Type definitions and references have names (II.22.37, II.22.38), so they need a #Strings heap. */
+    if (!meta->streams[IRON_STREAM_STRINGS].data &&
+        (meta->tables[IRON_TABLE_TYPE_DEF].row_count != 0 || meta->tables[IRON_TABLE_TYPE_REF].row_count != 0)) {
+        return IRON_ERROR(IRON_ERR_INVALID_METADATA, "The metadata has type rows but no #Strings heap");
     }
     
     return IRON_SUCCESS;
@@ -643,8 +657,8 @@ iron_result_t iron_metadata_get_user_string(const iron_metadata_t *meta,
                                              const iron_u16 **out_str,
                                              iron_u32 *out_len)
 {
-    const iron_u8 *data;
-    iron_u32 blob_len;
+    const iron_u8 *data = NULL;
+    iron_u32 blob_len = 0;
     iron_result_t result;
     
     if (!meta || !out_str || !out_len) {
@@ -674,9 +688,8 @@ const iron_u8 *iron_metadata_get_guid(const iron_metadata_t *meta, iron_u32 inde
     if (!meta || !meta->streams[IRON_STREAM_GUID].data) return NULL;
     if (index == 0) return NULL; /* GUID indices are 1-based */
     index--; /* Convert to 0-based */
-    if ((iron_size)index > (iron_size)-1 / 16) return NULL;
-    offset = (iron_size)index * 16;
-    if (offset > meta->streams[IRON_STREAM_GUID].size || meta->streams[IRON_STREAM_GUID].size - offset < 16) return NULL;
+    if (!iron_size_mul_add(index, IRON_METADATA_GUID_SIZE, 0, &offset)) return NULL;
+    if (offset > meta->streams[IRON_STREAM_GUID].size || meta->streams[IRON_STREAM_GUID].size - offset < IRON_METADATA_GUID_SIZE) return NULL;
     return meta->streams[IRON_STREAM_GUID].data + offset;
 }
 
@@ -718,6 +731,264 @@ iron_token_t iron_metadata_decode_coded(const iron_metadata_t *meta,
     if (table == 0xFF) return IRON_TOKEN_NIL;
     
     return IRON_MAKE_TOKEN(table, index);
+}
+
+iron_bool iron_metadata_encode_coded(const iron_metadata_t *meta, iron_coded_index_t type, iron_token_t token, iron_u32 *coded)
+{
+    const coded_index_info_t *info;
+    iron_u32 tag;
+    iron_u32 index;
+
+    if (!meta || !coded || type >= IRON_CODED_COUNT) {
+        return IRON_FALSE;
+    }
+    info = &g_coded_index_info[type];
+    index = IRON_TOKEN_INDEX(token);
+    if (index > (UINT32_MAX >> info->tag_bits)) {
+        return IRON_FALSE;
+    }
+    for (tag = 0; tag < info->table_count; tag++) {
+        if (info->tables[tag] != 0xFF && info->tables[tag] == (iron_table_id_t)IRON_TOKEN_TABLE(token)) {
+            *coded = (index << info->tag_bits) | tag;
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* Offset and size of the primary-key column of the sorted tables (II.22) the runtime searches: ClassLayout, Constant,
+ * CustomAttribute, FieldRVA, GenericParam, GenericParamConstraint, InterfaceImpl, MethodImpl, MethodSemantics and
+ * NestedClass. IRON_FALSE for any other table, which iron_metadata_key_rows then scans whole. */
+static iron_bool sorted_table_key_column(const iron_metadata_t *meta, iron_table_id_t table, iron_u32 *offset, iron_u32 *size)
+{
+    switch (table) {
+        case IRON_TABLE_CLASS_LAYOUT:
+            *offset = 6;
+            *size = meta->table_index_sizes[IRON_TABLE_TYPE_DEF];
+            return IRON_TRUE;
+        case IRON_TABLE_CONSTANT:
+            *offset = 2;
+            *size = meta->coded_index_sizes[IRON_CODED_HAS_CONSTANT];
+            return IRON_TRUE;
+        case IRON_TABLE_CUSTOM_ATTRIBUTE:
+            *offset = 0;
+            *size = meta->coded_index_sizes[IRON_CODED_HAS_CUSTOM_ATTRIBUTE];
+            return IRON_TRUE;
+        case IRON_TABLE_FIELD_RVA:
+            *offset = 4;
+            *size = meta->table_index_sizes[IRON_TABLE_FIELD];
+            return IRON_TRUE;
+        case IRON_TABLE_GENERIC_PARAM:
+            *offset = 4;
+            *size = meta->coded_index_sizes[IRON_CODED_TYPE_OR_METHOD_DEF];
+            return IRON_TRUE;
+        case IRON_TABLE_GENERIC_PARAM_CONSTRAINT:
+            *offset = 0;
+            *size = meta->table_index_sizes[IRON_TABLE_GENERIC_PARAM];
+            return IRON_TRUE;
+        case IRON_TABLE_INTERFACE_IMPL:
+            *offset = 0;
+            *size = meta->table_index_sizes[IRON_TABLE_TYPE_DEF];
+            return IRON_TRUE;
+        case IRON_TABLE_METHOD_IMPL:
+            *offset = 0;
+            *size = meta->table_index_sizes[IRON_TABLE_TYPE_DEF];
+            return IRON_TRUE;
+        case IRON_TABLE_METHOD_SEMANTICS:
+            *offset = 2 + meta->table_index_sizes[IRON_TABLE_METHOD_DEF];
+            *size = meta->coded_index_sizes[IRON_CODED_HAS_SEMANTICS];
+            return IRON_TRUE;
+        case IRON_TABLE_NESTED_CLASS:
+            *offset = 0;
+            *size = meta->table_index_sizes[IRON_TABLE_TYPE_DEF];
+            return IRON_TRUE;
+        default:
+            return IRON_FALSE;
+    }
+}
+
+static iron_u32 sorted_table_key(const iron_metadata_t *meta, iron_table_id_t table, iron_u32 row, iron_u32 offset, iron_u32 size)
+{
+    const iron_u8 *data = meta->tables[table].data + (iron_size)(row - 1) * meta->tables[table].row_size + offset;
+
+    return size == 2 ? iron_read_u16_le(data) : iron_read_u32_le(data);
+}
+
+/* Owner table, child table and offset of a list column. */
+static void list_column(const iron_metadata_t *meta, iron_metadata_list_t list, iron_table_id_t *owner, iron_table_id_t *child, iron_u32 *offset)
+{
+    iron_u32 string_size = meta->string_index_large ? 4u : 2u;
+    iron_u32 blob_size = meta->blob_index_large ? 4u : 2u;
+
+    switch (list) {
+        case IRON_METADATA_LIST_TYPE_FIELDS:
+            *owner = IRON_TABLE_TYPE_DEF;
+            *child = IRON_TABLE_FIELD;
+            *offset = 4 + 2 * string_size + meta->coded_index_sizes[IRON_CODED_TYPE_DEF_OR_REF];
+            break;
+        case IRON_METADATA_LIST_TYPE_METHODS:
+            *owner = IRON_TABLE_TYPE_DEF;
+            *child = IRON_TABLE_METHOD_DEF;
+            *offset = 4 + 2 * string_size + meta->coded_index_sizes[IRON_CODED_TYPE_DEF_OR_REF] + meta->table_index_sizes[IRON_TABLE_FIELD];
+            break;
+        case IRON_METADATA_LIST_METHOD_PARAMS:
+            *owner = IRON_TABLE_METHOD_DEF;
+            *child = IRON_TABLE_PARAM;
+            *offset = 4 + 2 + 2 + string_size + blob_size;
+            break;
+        case IRON_METADATA_LIST_PROPERTY_MAP:
+            *owner = IRON_TABLE_PROPERTY_MAP;
+            *child = IRON_TABLE_PROPERTY;
+            *offset = meta->table_index_sizes[IRON_TABLE_TYPE_DEF];
+            break;
+        default:
+            *owner = IRON_TABLE_EVENT_MAP;
+            *child = IRON_TABLE_EVENT;
+            *offset = meta->table_index_sizes[IRON_TABLE_TYPE_DEF];
+            break;
+    }
+}
+
+static iron_u32 list_start(const iron_metadata_t *meta, iron_table_id_t owner, iron_table_id_t child, iron_u32 offset, iron_u32 row)
+{
+    const iron_u8 *data = meta->tables[owner].data + (iron_size)(row - 1) * meta->tables[owner].row_size + offset;
+
+    return meta->table_index_sizes[child] == 2 ? iron_read_u16_le(data) : iron_read_u32_le(data);
+}
+
+static iron_result_t verify_lists(const iron_metadata_t *meta)
+{
+    iron_u32 list;
+
+    for (list = 0; list < IRON_METADATA_LIST_COUNT; list++) {
+        iron_table_id_t owner;
+        iron_table_id_t child;
+        iron_u32 offset;
+        iron_u32 row;
+        iron_u32 previous = 1;
+
+        list_column(meta, (iron_metadata_list_t)list, &owner, &child, &offset);
+        if (meta->tables[owner].row_count == 0) {
+            continue;
+        }
+        if (!meta->tables[owner].data || offset + meta->table_index_sizes[child] > meta->tables[owner].row_size) {
+            return IRON_ERROR(IRON_ERR_INVALID_METADATA, "A list column lies outside its table row");
+        }
+        for (row = 1; row <= meta->tables[owner].row_count; row++) {
+            iron_u32 start = list_start(meta, owner, child, offset, row);
+
+            if (start < previous || start > meta->tables[child].row_count + 1) {
+                return IRON_ERROR(IRON_ERR_INVALID_METADATA, "A list column decreases or points past its child table");
+            }
+            previous = start;
+        }
+    }
+    return IRON_SUCCESS;
+}
+
+iron_u32 iron_metadata_list_owner(const iron_metadata_t *meta, iron_metadata_list_t list, iron_u32 row)
+{
+    iron_table_id_t owner;
+    iron_table_id_t child;
+    iron_u32 offset;
+    iron_u32 owner_count;
+    iron_u32 low;
+    iron_u32 high;
+
+    if (!meta || list >= IRON_METADATA_LIST_COUNT || row == 0) {
+        return 0;
+    }
+    list_column(meta, list, &owner, &child, &offset);
+    owner_count = meta->tables[owner].row_count;
+    if (row > meta->tables[child].row_count || owner_count == 0 || !meta->tables[owner].data ||
+        offset + meta->table_index_sizes[child] > meta->tables[owner].row_size) {
+        return 0;
+    }
+
+    /* The first owner whose list starts after row; the one before it owns row. */
+    low = 1;
+    high = owner_count + 1;
+    while (low < high) {
+        iron_u32 middle = low + (high - low) / 2;
+
+        if (list_start(meta, owner, child, offset, middle) <= row) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low > 1 ? low - 1 : 0;
+}
+
+/* Records which sorted-by-key tables the image really keeps sorted, so lookups can trust a binary search. */
+static void verify_sorted_tables(iron_metadata_t *meta)
+{
+    iron_u32 table;
+
+    meta->verified_sorted_tables = 0;
+    for (table = 0; table < IRON_TABLE_COUNT; table++) {
+        iron_u32 offset;
+        iron_u32 size;
+        iron_u32 row;
+        iron_u32 previous = 0;
+
+        if (!sorted_table_key_column(meta, (iron_table_id_t)table, &offset, &size) || !meta->tables[table].data ||
+            offset + size > meta->tables[table].row_size) {
+            continue;
+        }
+        for (row = 1; row <= meta->tables[table].row_count; row++) {
+            iron_u32 key = sorted_table_key(meta, (iron_table_id_t)table, row, offset, size);
+
+            if (key < previous) {
+                break;
+            }
+            previous = key;
+        }
+        if (row > meta->tables[table].row_count) {
+            meta->verified_sorted_tables |= (iron_u64)1 << table;
+        }
+    }
+}
+
+void iron_metadata_key_rows(const iron_metadata_t *meta, iron_table_id_t table, iron_u32 key, iron_u32 *first, iron_u32 *last)
+{
+    iron_u32 offset;
+    iron_u32 size;
+    iron_u32 low;
+    iron_u32 high;
+
+    *first = 1;
+    *last = meta && table < IRON_TABLE_COUNT ? meta->tables[table].row_count + 1 : 1;
+    if (!meta || table >= IRON_TABLE_COUNT || (meta->verified_sorted_tables & ((iron_u64)1 << table)) == 0 ||
+        !sorted_table_key_column(meta, table, &offset, &size)) {
+        return;
+    }
+
+    /* Lower bound: the first row whose key is >= key. */
+    low = 1;
+    high = meta->tables[table].row_count + 1;
+    while (low < high) {
+        iron_u32 middle = low + (high - low) / 2;
+
+        if (sorted_table_key(meta, table, middle, offset, size) < key) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    *first = low;
+    /* Upper bound: the first row whose key is > key. */
+    high = meta->tables[table].row_count + 1;
+    while (low < high) {
+        iron_u32 middle = low + (high - low) / 2;
+
+        if (sorted_table_key(meta, table, middle, offset, size) <= key) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    *last = low;
 }
 
 /* ============================================================================
@@ -1135,6 +1406,7 @@ iron_result_t iron_sig_read_compressed_u32(iron_sig_reader_t *reader, iron_u32 *
 {
     iron_u8 b;
     
+    *out = 0;
     if (reader->pos >= reader->size) {
         return IRON_ERROR(IRON_ERR_INVALID_SIGNATURE, "Unexpected end of signature");
     }
@@ -1255,12 +1527,91 @@ iron_bool iron_sig_has_more(const iron_sig_reader_t *reader)
  * Method Body Parsing
  * ============================================================================ */
 
+/* Distance from rva + offset to the next 4-byte boundary in RVA space, where method data sections start (II.25.4.5). */
+static iron_size method_section_padding(iron_u32 rva, iron_size offset)
+{
+    return (iron_size)((4u - ((rva + (iron_u32)(offset & 3u)) & 3u)) & 3u);
+}
+
+static iron_bool clause_lies_in_code(const iron_exception_clause_t *clause, iron_u32 code_size)
+{
+    if (!iron_range_fits(code_size, clause->try_offset, clause->try_length) ||
+        !iron_range_fits(code_size, clause->handler_offset, clause->handler_length)) {
+        return IRON_FALSE;
+    }
+    return (clause->flags & IRON_EX_CLAUSE_FILTER) == 0 || clause->u.filter_offset < code_size;
+}
+
+/* Walks the method data sections that start at offset of a method of size available bytes at rva. Counts the
+ * exception clauses into *count; when clauses is not NULL, also decodes them into it. */
+static iron_result_t walk_method_sections(const iron_u8 *method, iron_size available, iron_u32 rva, iron_size offset,
+                                          iron_u32 code_size, iron_exception_clause_t *clauses, iron_u32 *count)
+{
+    iron_u8 kind;
+
+    *count = 0;
+    do {
+        iron_size data_size;
+        iron_size clause_size;
+        iron_size clause_offset;
+
+        offset += method_section_padding(rva, offset);
+        if (!iron_range_fits(available, offset, IRON_METHOD_SECT_HEADER_SIZE)) {
+            return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Method data section extends past its image section");
+        }
+        kind = method[offset];
+        if (kind & IRON_METHOD_SECT_FAT_FORMAT) {
+            data_size = (iron_size)method[offset + 1] | ((iron_size)method[offset + 2] << 8) | ((iron_size)method[offset + 3] << 16);
+            clause_size = IRON_METHOD_FAT_CLAUSE_SIZE;
+        } else {
+            data_size = method[offset + 1];
+            clause_size = IRON_METHOD_SMALL_CLAUSE_SIZE;
+        }
+        if (data_size < IRON_METHOD_SECT_HEADER_SIZE || !iron_range_fits(available, offset, data_size)) {
+            return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Invalid method data section size");
+        }
+
+        if (kind & IRON_METHOD_SECT_EH_TABLE) {
+            for (clause_offset = IRON_METHOD_SECT_HEADER_SIZE; clause_size <= data_size - clause_offset; clause_offset += clause_size) {
+                if (clauses) {
+                    const iron_u8 *data = method + offset + clause_offset;
+                    iron_exception_clause_t *clause = &clauses[*count];
+
+                    if (kind & IRON_METHOD_SECT_FAT_FORMAT) {
+                        clause->flags = iron_read_u32_le(data);
+                        clause->try_offset = iron_read_u32_le(data + 4);
+                        clause->try_length = iron_read_u32_le(data + 8);
+                        clause->handler_offset = iron_read_u32_le(data + 12);
+                        clause->handler_length = iron_read_u32_le(data + 16);
+                        clause->u.class_token = iron_read_u32_le(data + 20);
+                    } else {
+                        clause->flags = iron_read_u16_le(data);
+                        clause->try_offset = iron_read_u16_le(data + 2);
+                        clause->try_length = data[4];
+                        clause->handler_offset = iron_read_u16_le(data + 5);
+                        clause->handler_length = data[7];
+                        clause->u.class_token = iron_read_u32_le(data + 8);
+                    }
+                    if (!clause_lies_in_code(clause, code_size)) {
+                        return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Exception clause lies outside the method body");
+                    }
+                }
+                (*count)++;
+            }
+        }
+        offset += data_size;
+    } while (kind & IRON_METHOD_SECT_MORE_SECTS);
+
+    return IRON_SUCCESS;
+}
+
 iron_result_t iron_parse_method_body(const iron_pe_image_t *image,
                                       iron_u32 rva,
                                       iron_method_body_t *body,
                                       iron_allocator_t *alloc)
 {
     const iron_u8 *ptr;
+    iron_size available;
     iron_u8 header_byte;
     
     if (!image || !body) {
@@ -1273,15 +1624,13 @@ iron_result_t iron_parse_method_body(const iron_pe_image_t *image,
         return IRON_SUCCESS; /* Abstract/extern method */
     }
     
-    ptr = iron_pe_rva_to_ptr(image, rva);
-    if (!ptr) {
+    if (!iron_pe_rva_to_span(image, rva, &ptr, &available)) {
         return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Invalid method RVA");
     }
     
     header_byte = *ptr;
     
     if ((header_byte & 0x03) == IRON_METHOD_TINY_FORMAT) {
-        /* Tiny format: 1 byte header */
         body->is_fat = IRON_FALSE;
         body->max_stack = 8;
         body->code_size = header_byte >> 2;
@@ -1290,83 +1639,53 @@ iron_result_t iron_parse_method_body(const iron_pe_image_t *image,
         body->code = ptr + 1;
         body->exception_count = 0;
         body->exceptions = NULL;
+        if (!iron_range_fits(available, 1, body->code_size)) {
+            return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Method body extends past its image section");
+        }
     } else if ((header_byte & 0x03) == IRON_METHOD_FAT_FORMAT) {
-        /* Fat format: 12 byte header */
         iron_u16 flags_size;
-        iron_u32 header_size;
+        iron_size header_size;
+        iron_u32 clause_count;
+        iron_size clauses_size;
+        iron_result_t result;
         
+        if (available < IRON_METHOD_FAT_HEADER_SIZE) {
+            return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Truncated fat method header");
+        }
         body->is_fat = IRON_TRUE;
         
         flags_size = iron_read_u16_le(ptr);
-        header_size = (flags_size >> 12) * 4;
+        header_size = (iron_size)(flags_size >> 12) * 4;
         
         body->init_locals = (flags_size & IRON_METHOD_INIT_LOCALS) != 0;
         body->max_stack = iron_read_u16_le(ptr + 2);
         body->code_size = iron_read_u32_le(ptr + 4);
         body->local_var_sig_token = iron_read_u32_le(ptr + 8);
+        if (header_size < IRON_METHOD_FAT_HEADER_SIZE || !iron_range_fits(available, header_size, body->code_size)) {
+            return IRON_ERROR(IRON_ERR_INVALID_PROGRAM, "Invalid fat method header or code size");
+        }
         body->code = ptr + header_size;
         
-        /* Check for exception handlers */
         if (flags_size & IRON_METHOD_MORE_SECTS) {
-            const iron_u8 *sect_ptr = body->code + body->code_size;
-            iron_u8 sect_flags;
-            iron_u32 sect_size;
-            iron_u32 clause_count;
-            iron_u32 i;
-            
-            /* Align to 4 bytes */
-            sect_ptr = (const iron_u8 *)(((iron_size)sect_ptr + 3) & ~3);
-            
-            sect_flags = *sect_ptr;
-            
-            if (sect_flags & IRON_EX_CLAUSE_FAT) {
-                /* Fat exception section */
-                sect_size = iron_read_u32_le(sect_ptr) >> 8;
-                clause_count = (sect_size - 4) / 24;
-                sect_ptr += 4;
-                
-                body->exception_count = clause_count;
-                body->exceptions = (iron_exception_clause_t *)iron_alloc(
-                    alloc ? alloc : iron_system_allocator(),
-                    clause_count * sizeof(iron_exception_clause_t));
-                
-                if (!body->exceptions) {
-                    return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate exceptions");
-                }
-                
-                for (i = 0; i < clause_count; i++) {
-                    body->exceptions[i].flags = iron_read_u32_le(sect_ptr);
-                    body->exceptions[i].try_offset = iron_read_u32_le(sect_ptr + 4);
-                    body->exceptions[i].try_length = iron_read_u32_le(sect_ptr + 8);
-                    body->exceptions[i].handler_offset = iron_read_u32_le(sect_ptr + 12);
-                    body->exceptions[i].handler_length = iron_read_u32_le(sect_ptr + 16);
-                    body->exceptions[i].u.class_token = iron_read_u32_le(sect_ptr + 20);
-                    sect_ptr += 24;
-                }
-            } else {
-                /* Small exception section */
-                sect_size = sect_ptr[1];
-                clause_count = (sect_size - 4) / 12;
-                sect_ptr += 4;
-                
-                body->exception_count = clause_count;
-                body->exceptions = (iron_exception_clause_t *)iron_alloc(
-                    alloc ? alloc : iron_system_allocator(),
-                    clause_count * sizeof(iron_exception_clause_t));
-                
-                if (!body->exceptions) {
-                    return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate exceptions");
-                }
-                
-                for (i = 0; i < clause_count; i++) {
-                    body->exceptions[i].flags = iron_read_u16_le(sect_ptr);
-                    body->exceptions[i].try_offset = iron_read_u16_le(sect_ptr + 2);
-                    body->exceptions[i].try_length = sect_ptr[4];
-                    body->exceptions[i].handler_offset = iron_read_u16_le(sect_ptr + 5);
-                    body->exceptions[i].handler_length = sect_ptr[7];
-                    body->exceptions[i].u.class_token = iron_read_u32_le(sect_ptr + 8);
-                    sect_ptr += 12;
-                }
+            result = walk_method_sections(ptr, available, rva, header_size + body->code_size, body->code_size, NULL, &clause_count);
+            if (!IRON_RESULT_OK(result)) {
+                return result;
+            }
+            if (clause_count == 0) {
+                return IRON_SUCCESS;
+            }
+            if (!iron_size_mul_add(clause_count, sizeof(iron_exception_clause_t), 0, &clauses_size)) {
+                return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Exception table is too large");
+            }
+            body->exceptions = (iron_exception_clause_t *)iron_alloc(alloc ? alloc : iron_system_allocator(), clauses_size);
+            if (!body->exceptions) {
+                return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate exceptions");
+            }
+            body->exception_count = clause_count;
+            result = walk_method_sections(ptr, available, rva, header_size + body->code_size, body->code_size, body->exceptions, &clause_count);
+            if (!IRON_RESULT_OK(result)) {
+                iron_free_method_body(body, alloc);
+                return result;
             }
         }
     } else {

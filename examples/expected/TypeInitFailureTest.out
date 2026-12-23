@@ -1,0 +1,5 @@
+System.TypeInitializationException
+Broken
+The type initializer for 'Broken' threw an exception.
+System.InvalidOperationException: initializer failed
+same exception: True

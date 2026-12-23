@@ -1,0 +1,101 @@
+Color: Red,Green,Blue | Red=0,Green=1,Blue=2 | Int32 | Color[]
+Sparse: Zero,Alias,High,Low | Zero=0,Zero=0,High=1099511627776,Low=-5 | Int64 | Sparse[]
+Access: None,Read,Write,ReadWrite,Execute,All | None=0,Read=1,Write=2,ReadWrite=3,Execute=4,All=7 | Byte | Access[]
+Bits: A,B,Top | A=1,B=2,Top=9223372036854775808 | UInt64 | Bits[]
+NoZero: One,Two | One=1,Two=2 | Int32 | NoZero[]
+Small: Pos,Neg | Pos=1,Neg=-1 | SByte | Small[]
+Wide: Y,X | Y=1,X=65535 | UInt16 | Wide[]
+Unsigned: Min,Max | Min=0,Max=4294967295 | UInt32 | Unsigned[]
+Shorty: P,M | P=300,M=-300 | Int16 | Shorty[]
+Empty:  |  | Int32 | Empty[]
+Pos,Neg P,M SByte[] 2
+Green | G=Green D=1 X=00000001 x=00000001 F=Green | Int32 1 True [Green] 1 Green
+7 | G=7 D=7 X=00000007 x=00000007 F=7 | Int32 7 False [] 7 7
+Low | G=Low D=-5 X=FFFFFFFFFFFFFFFB x=FFFFFFFFFFFFFFFB F=Low | Int64 4 True [Low] -5 Low
+Zero | G=Zero D=0 X=0000000000000000 x=0000000000000000 F=Zero | Int64 0 True [Zero] 0 Zero
+High | G=High D=1099511627776 X=0000010000000000 x=0000010000000000 F=High | Int64 256 True [High] 1099511627776 High
+ReadWrite | G=ReadWrite D=3 X=03 x=03 F=ReadWrite | Byte 3 True [ReadWrite] 3 ReadWrite
+Read, Execute | G=Read, Execute D=5 X=05 x=05 F=Read, Execute | Byte 5 False [] 5 Read, Execute
+8 | G=8 D=8 X=08 x=08 F=8 | Byte 8 False [] 8 8
+9 | G=9 D=9 X=09 x=09 F=9 | Byte 9 False [] 9 9
+None | G=None D=0 X=00 x=00 F=None | Byte 0 True [None] 0 None
+A, Top | G=A, Top D=9223372036854775809 X=8000000000000001 x=8000000000000001 F=A, Top | UInt64 -2147483647 False [] 9223372036854775809 A, Top
+4 | G=4 D=4 X=0000000000000004 x=0000000000000004 F=4 | UInt64 4 False [] 4 4
+0 | G=0 D=0 X=00000000 x=00000000 F=0 | Int32 0 False [] 0 0
+One, Two | G=One, Two D=3 X=00000003 x=00000003 F=One, Two | Int32 3 False [] 3 One, Two
+Neg | G=Neg D=-1 X=FF x=FF F=Neg | SByte -1 True [Neg] -1 Neg
+-128 | G=-128 D=-128 X=80 x=80 F=-128 | SByte -128 False [] -128 -128
+X | G=X D=65535 X=FFFF x=FFFF F=X | UInt16 65535 True [X] 65535 X
+Max | G=Max D=4294967295 X=FFFFFFFF x=FFFFFFFF F=Max | UInt32 -1 True [Max] 4294967295 Max
+M | G=M D=-300 X=FED4 x=FED4 F=M | Int16 -300 True [M] -300 M
+format bad: FormatException: Format string can be only "G", "g", "X", "x", "F", "f", "D" or "d".
+format long: FormatException: Format string can be only "G", "g", "X", "x", "F", "f", "D" or "d".
+Blue Blue
+Parse Color 'Green': Color Green
+Parse Color 'green': ArgumentException: Requested value 'green' was not found.
+Parse Color ' Blue ': Color Blue
+Parse Color '1': Color Green
+Parse Color '-1': Color -1
+Parse Color '7': Color 7
+Parse Color 'Red, Blue': Color Blue
+Parse Color 'Red,': ArgumentException: Requested value 'Red,' was not found.
+Parse Color 'Purple': ArgumentException: Requested value 'Purple' was not found.
+Parse Color '': ArgumentException: Must specify valid information for parsing in the string. (Parameter 'value')
+Parse Color '  ': ArgumentException: Must specify valid information for parsing in the string. (Parameter 'value')
+Parse Color '+2': Color Blue
+Parse Color '0x1': ArgumentException: Requested value '0x1' was not found.
+Parse Color '2147483648': OverflowException: Value was either too large or too small for an Int32.
+Parse Color 'Read, Write': ArgumentException: Requested value 'Read, Write' was not found.
+Parse Color 'Write,Execute': ArgumentException: Requested value 'Write,Execute' was not found.
+Parse Color '9': Color 9
+Parse Color 'Read | Write': ArgumentException: Requested value 'Read | Write' was not found.
+Parse Color '5Read': ArgumentException: Requested value '5Read' was not found.
+Parse ignoreCase: Color Blue
+Parse flags: Access All
+Parse byte overflow: OverflowException: Value was either too large or too small for an unsigned byte.
+Parse sbyte overflow: OverflowException: Value was either too large or too small for a signed byte.
+Parse ulong: Bits 18446744073709551615
+Parse uint negative: OverflowException: Value was either too large or too small for a UInt32.
+Parse long negative: Sparse Low
+Parse null: ArgumentNullException: Value cannot be null. (Parameter 'value')
+Parse not enum: ArgumentException: Type provided must be an Enum. (Parameter 'enumType')
+Parse generic: Shorty P
+True Blue False Red True Blue False Red False False
+True ReadWrite False True
+TryParse not enum: ArgumentException: Type provided must be an Enum. (Parameter 'TEnum')
+IsDefined string: Boolean True
+IsDefined int: Boolean True
+IsDefined long for int: ArgumentException: Enum underlying type and the object must be same type or object must be a String. Type passed in was 'System.Int64'; the enum underlying type was 'System.Int32'.
+IsDefined other enum: ArgumentException: Object must be the same type as the enum. The type passed in was 'EnumMembersTest+Access'; the enum type was 'EnumMembersTest+Color'.
+IsDefined double: InvalidOperationException: Unknown enum type.
+IsDefined generic: Boolean True
+GetName long: String Blue
+GetName out of range: null
+GetName string: ArgumentException: The value passed in must be an enum base or an underlying type for an enum, such as an Int32. (Parameter 'value')
+GetName generic: String Y
+GetNames not enum: ArgumentException: Type provided must be an Enum. (Parameter 'enumType')
+GetValues null: ArgumentNullException: Value cannot be null. (Parameter 'enumType')
+ToObject int: Color Blue
+ToObject long trunc: Access Write
+ToObject ulong: Bits 18446744073709551615
+ToObject sbyte: Unsigned Max
+ToObject object short: Shorty M
+ToObject object bool: Color Green
+ToObject object enum: Color Blue
+ToObject object string: ArgumentException: The value passed in must be an enum base or an underlying type for an enum, such as an Int32. (Parameter 'value')
+ToObject not enum: ArgumentException: Type provided must be an Enum. (Parameter 'enumType')
+True False True True
+HasFlag other: ArgumentException: The argument type, 'EnumMembersTest+Color', is not the same as the enum type 'EnumMembersTest+Access'.
+HasFlag null: ArgumentNullException: Value cannot be null. (Parameter 'flag')
+-2 1 -1 1 True False False True
+CompareTo other: ArgumentException: Object must be the same type as the enum. The type passed in was 'EnumMembersTest+Access'; the enum type was 'EnumMembersTest+Color'.
+Format underlying: String ReadWrite
+Format wrong underlying: ArgumentException: Enum underlying type and the object must be same type or object. Type passed in was 'System.Int32'; the enum underlying type was 'System.Byte'.
+Format other enum: ArgumentException: Object must be the same type as the enum. The type passed in was 'EnumMembersTest+Color'; the enum type was 'EnumMembersTest+Access'.
+Format empty: FormatException: Format string can be only "G", "g", "X", "x", "F", "f", "D" or "d".
+Format x: String FED4
+2 ReadWrite -1 -300 65535 UInt32 1099511627776
+Convert to DateTime: InvalidCastException: Invalid cast from 'Enum' to 'DateTime'.
+Convert overflow: OverflowException: Value was either too large or too small for an unsigned byte.
+3 False 2
+Neg,Pos -2

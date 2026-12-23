@@ -1,0 +1,6 @@
+main 1,5
+after await 1,5
+run 1,5
+thread 1,5 main still 1,5
+continuation 2,5
+captured at creation 3,5 now 1.5

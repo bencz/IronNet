@@ -2,7 +2,7 @@
  * IronNet CLR Interpreter
  * opcodes.h - Complete CIL opcode definitions (ECMA-335 Partition III)
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_OPCODES_H
@@ -10,10 +10,6 @@
 
 #include "platform.h"
 #include "types.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * Opcode Operand Types
@@ -419,9 +415,5 @@ IRON_API iron_bool iron_opcode_is_branch(iron_opcode_t opcode);
 
 /* Check if opcode is prefix */
 IRON_API iron_bool iron_opcode_is_prefix(iron_opcode_t opcode);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_OPCODES_H */

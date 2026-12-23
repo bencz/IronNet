@@ -1,0 +1,11 @@
+System.ArrayTypeMismatchException: Attempted to access an element as a type incompatible with the array.
+fits
+[RuntimeDetails.Plain] The type initializer for 'RuntimeDetails.Plain' threw an exception. inner: initializer
+[Nested] The type initializer for 'Nested' threw an exception. inner: initializer
+[RuntimeDetails.Generic`1] The type initializer for 'RuntimeDetails.Generic`1' threw an exception. inner: initializer
+[Inner] The type initializer for 'Inner' threw an exception. inner: initializer
+[GenericNested`1] The type initializer for 'GenericNested`1' threw an exception. inner: initializer
+[GlobalType] The type initializer for 'GlobalType' threw an exception. inner: initializer
+[RuntimeDetails.Generic`1] The type initializer for 'RuntimeDetails.Generic`1' threw an exception. inner: initializer
+System.InvalidCastException: Unable to cast object of type 'System.String' to type 'System.Nullable`1[System.Int32]'.
+5

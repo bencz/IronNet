@@ -1,295 +1,378 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Collections/src/System/Collections/Generic/Stack.cs
+
+/*=============================================================================
+**
+**
+** Purpose: An array implementation of a generic stack.
+**
+**
+=============================================================================*/
+
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
 namespace System.Collections.Generic
 {
-    /// <summary>
-    /// Represents a last-in, first-out collection of objects.
-    /// </summary>
-    public class Stack<T> : IEnumerable<T>, ICollection
-    {
-        private const int DefaultCapacity = 4;
+    // A simple stack of objects.  Internally it is implemented as an array,
+    // so Push can be O(n).  Pop is O(1).
 
-        private T[] _array;
-        private int _size;
-        private int _version;
+    [System.Runtime.CompilerServices.TypeForwardedFrom("System, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089")]
+    public class Stack<T> : IEnumerable<T>,
+        System.Collections.ICollection,
+        IReadOnlyCollection<T>
+    {
+        private T[] _array; // Storage for stack elements. Do not rename (binary serialization)
+        private int _size; // Number of items in the stack. Do not rename (binary serialization)
+        private int _version; // Used to keep enumerator in sync w/ collection. Do not rename (binary serialization)
+
+        private const int DefaultCapacity = 4;
 
         public Stack()
         {
-            _array = new T[0];
+            _array = Array.Empty<T>();
         }
 
+        // Create a stack with a specific initial capacity.  The initial capacity
+        // must be a non-negative number.
         public Stack(int capacity)
         {
-            if (capacity < 0)
-            {
-                throw new ArgumentOutOfRangeException("capacity");
-            }
-
+            ArgumentOutOfRangeException.ThrowIfNegative(capacity);
             _array = new T[capacity];
         }
 
+        // Fills a Stack with the contents of a particular collection.  The items are
+        // pushed onto the stack in the same order they are read by the enumerator.
         public Stack(IEnumerable<T> collection)
         {
-            if (collection == null)
-            {
-                throw new ArgumentNullException("collection");
-            }
+            ArgumentNullException.ThrowIfNull(collection);
 
-            _array = new T[0];
-            foreach (T item in collection)
-            {
-                Push(item);
-            }
+            _array = EnumerableHelpers.ToArray(collection, out _size);
         }
 
         public int Count => _size;
+
+        public int Capacity => _array.Length;
+
         bool ICollection.IsSynchronized => false;
+
         object ICollection.SyncRoot => this;
 
+        // Removes all Objects from the Stack.
         public void Clear()
         {
-            if (_size == 0)
-            {
-                return;
-            }
-
-            Array.Clear(_array, 0, _size);
+            Array.Clear(_array, 0, _size); // Don't need to doc this but we clear the elements so that the gc can reclaim the references.
             _size = 0;
             _version++;
         }
 
         public bool Contains(T item)
         {
-            EqualityComparer<T> comparer = EqualityComparer<T>.Default;
-            for (int i = _size - 1; i >= 0; i--)
-            {
-                if (comparer.Equals(_array[i], item))
-                {
-                    return true;
-                }
-            }
+            // Compare items using the default equality comparer
 
-            return false;
+            // PERF: Internally Array.LastIndexOf calls
+            // EqualityComparer<T>.Default.LastIndexOf, which
+            // is specialized for different types. This
+            // boosts performance since instead of making a
+            // virtual method call each iteration of the loop,
+            // via EqualityComparer<T>.Default.Equals, we
+            // only make one virtual call to EqualityComparer.LastIndexOf.
+
+            return _size != 0 && Array.LastIndexOf(_array, item, _size - 1) != -1;
         }
 
+        // Copies the stack into an array.
         public void CopyTo(T[] array, int arrayIndex)
         {
-            ValidateCopyTo(array, arrayIndex);
-            for (int i = 0; i < _size; i++)
+            ArgumentNullException.ThrowIfNull(array);
+
+            if (arrayIndex < 0 || arrayIndex > array.Length)
             {
-                array[arrayIndex + i] = _array[_size - i - 1];
+                throw new ArgumentOutOfRangeException(nameof(arrayIndex), arrayIndex, SR.ArgumentOutOfRange_IndexMustBeLessOrEqual);
+            }
+
+            if (array.Length - arrayIndex < _size)
+            {
+                throw new ArgumentException(SR.Argument_InvalidOffLen);
+            }
+
+            Debug.Assert(array != _array);
+            int srcIndex = 0;
+            int dstIndex = arrayIndex + _size;
+            while (srcIndex < _size)
+            {
+                array[--dstIndex] = _array[srcIndex++];
             }
         }
 
-        void ICollection.CopyTo(Array array, int index)
+        void ICollection.CopyTo(Array array, int arrayIndex)
         {
-            if (array == null)
+            ArgumentNullException.ThrowIfNull(array);
+
+            if (array.Rank != 1)
             {
-                throw new ArgumentNullException("array");
+                throw new ArgumentException(SR.Arg_RankMultiDimNotSupported, nameof(array));
             }
 
-            if (index < 0 || index > array.Length || array.Length - index < _size)
+            if (array.GetLowerBound(0) != 0)
             {
-                throw new ArgumentException("The destination array is not large enough.");
+                throw new ArgumentException(SR.Arg_NonZeroLowerBound, nameof(array));
             }
 
-            for (int i = 0; i < _size; i++)
+            if (arrayIndex < 0 || arrayIndex > array.Length)
             {
-                array.SetValue(_array[_size - i - 1], index + i);
+                throw new ArgumentOutOfRangeException(nameof(arrayIndex), arrayIndex, SR.ArgumentOutOfRange_IndexMustBeLessOrEqual);
+            }
+
+            if (array.Length - arrayIndex < _size)
+            {
+                throw new ArgumentException(SR.Argument_InvalidOffLen);
+            }
+
+            try
+            {
+                Array.Copy(_array, 0, array, arrayIndex, _size);
+                Array.Reverse(array, arrayIndex, _size);
+            }
+            catch (ArrayTypeMismatchException)
+            {
+                throw new ArgumentException(SR.Argument_IncompatibleArrayType, nameof(array));
             }
         }
 
-        public T Peek()
-        {
-            if (_size == 0)
-            {
-                throw new InvalidOperationException("Stack empty.");
-            }
+        // Returns an IEnumerator for this Stack.
+        public Enumerator GetEnumerator() => new Enumerator(this);
 
-            return _array[_size - 1];
-        }
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() =>
+            Count == 0 ? EnumerableHelpers.GetEmptyEnumerator<T>() :
+            GetEnumerator();
 
-        public T Pop()
-        {
-            if (_size == 0)
-            {
-                throw new InvalidOperationException("Stack empty.");
-            }
-
-            _size--;
-            T removed = _array[_size];
-            _array[_size] = default(T);
-            _version++;
-            return removed;
-        }
-
-        public void Push(T item)
-        {
-            if (_size == _array.Length)
-            {
-                int capacity = _array.Length == 0 ? DefaultCapacity : _array.Length * 2;
-                T[] newArray = new T[capacity];
-                Array.Copy(_array, 0, newArray, 0, _size);
-                _array = newArray;
-            }
-
-            _array[_size] = item;
-            _size++;
-            _version++;
-        }
-
-        public bool TryPeek(out T result)
-        {
-            if (_size == 0)
-            {
-                result = default(T);
-                return false;
-            }
-
-            result = _array[_size - 1];
-            return true;
-        }
-
-        public bool TryPop(out T result)
-        {
-            if (_size == 0)
-            {
-                result = default(T);
-                return false;
-            }
-
-            result = Pop();
-            return true;
-        }
-
-        public T[] ToArray()
-        {
-            T[] result = new T[_size];
-            CopyTo(result, 0);
-            return result;
-        }
+        IEnumerator IEnumerable.GetEnumerator() => ((IEnumerable<T>)this).GetEnumerator();
 
         public void TrimExcess()
         {
             int threshold = (int)(_array.Length * 0.9);
             if (_size < threshold)
             {
-                T[] newArray = new T[_size];
-                Array.Copy(_array, 0, newArray, 0, _size);
-                _array = newArray;
+                Array.Resize(ref _array, _size);
+            }
+        }
+
+        public void TrimExcess(int capacity)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(capacity);
+            ArgumentOutOfRangeException.ThrowIfLessThan(capacity, _size);
+
+            if (capacity == _array.Length)
+                return;
+
+            Array.Resize(ref _array, capacity);
+        }
+
+        // Returns the top object on the stack without removing it.  If the stack
+        // is empty, Peek throws an InvalidOperationException.
+        public T Peek()
+        {
+            int size = _size - 1;
+            T[] array = _array;
+
+            if ((uint)size >= (uint)array.Length)
+            {
+                ThrowForEmptyStack();
+            }
+
+            return array[size];
+        }
+
+        public bool TryPeek(out T result)
+        {
+            int size = _size - 1;
+            T[] array = _array;
+
+            if ((uint)size >= (uint)array.Length)
+            {
+                result = default;
+                return false;
+            }
+            result = array[size];
+            return true;
+        }
+
+        // Pops an item from the top of the stack.  If the stack is empty, Pop
+        // throws an InvalidOperationException.
+        public T Pop()
+        {
+            int size = _size - 1;
+            T[] array = _array;
+
+            // if (_size == 0) is equivalent to if (size == -1), and this case
+            // is covered with (uint)size, thus allowing bounds check elimination
+            // https://github.com/dotnet/coreclr/pull/9773
+            if ((uint)size >= (uint)array.Length)
+            {
+                ThrowForEmptyStack();
+            }
+
+            _version++;
+            _size = size;
+            T item = array[size];
+            array[size] = default;     // Free memory quicker.
+            return item;
+        }
+
+        public bool TryPop(out T result)
+        {
+            int size = _size - 1;
+            T[] array = _array;
+
+            if ((uint)size >= (uint)array.Length)
+            {
+                result = default;
+                return false;
+            }
+
+            _version++;
+            _size = size;
+            result = array[size];
+            array[size] = default;
+            return true;
+        }
+
+        // Pushes an item to the top of the stack.
+        public void Push(T item)
+        {
+            int size = _size;
+            T[] array = _array;
+
+            if ((uint)size < (uint)array.Length)
+            {
+                array[size] = item;
                 _version++;
+                _size = size + 1;
             }
-        }
-
-        public Enumerator GetEnumerator()
-        {
-            return new Enumerator(this);
-        }
-
-        IEnumerator<T> IEnumerable<T>.GetEnumerator()
-        {
-            return GetEnumerator();
-        }
-
-        IEnumerator IEnumerable.GetEnumerator()
-        {
-            return GetEnumerator();
-        }
-
-        private void ValidateCopyTo(T[] array, int arrayIndex)
-        {
-            if (array == null)
+            else
             {
-                throw new ArgumentNullException("array");
-            }
-
-            if (arrayIndex < 0)
-            {
-                throw new ArgumentOutOfRangeException("arrayIndex");
-            }
-
-            if (arrayIndex > array.Length || array.Length - arrayIndex < _size)
-            {
-                throw new ArgumentException("The destination array is not large enough.");
+                PushWithResize(item);
             }
         }
 
-        public struct Enumerator : IEnumerator<T>
+        // Non-inline from Stack.Push to improve its code quality as uncommon path
+        private void PushWithResize(T item)
+        {
+            Debug.Assert(_size == _array.Length);
+            Grow(_size + 1);
+            _array[_size] = item;
+            _version++;
+            _size++;
+        }
+
+        public int EnsureCapacity(int capacity)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(capacity);
+
+            if (_array.Length < capacity)
+            {
+                Grow(capacity);
+            }
+
+            return _array.Length;
+        }
+
+        private void Grow(int capacity)
+        {
+            Debug.Assert(_array.Length < capacity);
+
+            int newcapacity = _array.Length == 0 ? DefaultCapacity : 2 * _array.Length;
+
+            // Allow the list to grow to maximum possible capacity (~2G elements) before encountering overflow.
+            // Note that this check works even when _items.Length overflowed thanks to the (uint) cast.
+            if ((uint)newcapacity > Array.MaxLength) newcapacity = Array.MaxLength;
+
+            // If computed capacity is still less than specified, set to the original argument.
+            // Capacities exceeding Array.MaxLength will be surfaced as OutOfMemoryException by Array.Resize.
+            if (newcapacity < capacity) newcapacity = capacity;
+
+            Array.Resize(ref _array, newcapacity);
+        }
+
+        // Copies the Stack to an array, in the same order Pop would return the items.
+        public T[] ToArray()
+        {
+            if (_size == 0)
+                return Array.Empty<T>();
+
+            T[] objArray = new T[_size];
+            int i = 0;
+            while (i < _size)
+            {
+                objArray[i] = _array[_size - i - 1];
+                i++;
+            }
+            return objArray;
+        }
+
+        private void ThrowForEmptyStack()
+        {
+            Debug.Assert(_size == 0);
+            throw new InvalidOperationException(SR.InvalidOperation_EmptyStack);
+        }
+
+        public struct Enumerator : IEnumerator<T>, System.Collections.IEnumerator
         {
             private readonly Stack<T> _stack;
             private readonly int _version;
             private int _index;
-            private T _current;
+            private T _currentElement;
 
             internal Enumerator(Stack<T> stack)
             {
                 _stack = stack;
                 _version = stack._version;
-                _index = -2;
-                _current = default(T);
+                _index = stack.Count;
+                _currentElement = default;
             }
 
-            public T Current
-            {
-                get
-                {
-                    if (_index == -2 || _index == -1)
-                    {
-                        throw new InvalidOperationException("Enumeration has not started or has already finished.");
-                    }
-
-                    return _current;
-                }
-            }
-
-            object IEnumerator.Current => Current;
+            public void Dispose() => _index = -1;
 
             public bool MoveNext()
             {
-                EnsureUnmodified();
-                if (_index == -1)
+                if (_version != _stack._version)
                 {
-                    return false;
+                    ThrowInvalidVersion();
                 }
 
-                if (_index == -2)
+                T[] array = _stack._array;
+                int index = _index - 1;
+                if ((uint)index < (uint)array.Length)
                 {
-                    _index = _stack._size - 1;
-                }
-                else
-                {
-                    _index--;
-                }
-
-                if (_index >= 0)
-                {
-                    _current = _stack._array[_index];
+                    Debug.Assert(index < _stack.Count);
+                    _currentElement = array[index];
+                    _index = index;
                     return true;
                 }
 
+                _currentElement = default;
                 _index = -1;
-                _current = default(T);
                 return false;
             }
 
-            public void Reset()
-            {
-                EnsureUnmodified();
-                _index = -2;
-                _current = default(T);
-            }
+            public T Current => _currentElement;
 
-            public void Dispose()
-            {
-                _index = -1;
-                _current = default(T);
-            }
+            object System.Collections.IEnumerator.Current => Current;
 
-            private void EnsureUnmodified()
+            void IEnumerator.Reset()
             {
                 if (_version != _stack._version)
                 {
-                    throw new InvalidOperationException("Collection was modified during enumeration.");
+                    ThrowInvalidVersion();
                 }
+
+                _index = _stack.Count;
+                _currentElement = default;
             }
+
+            private static void ThrowInvalidVersion() => throw new InvalidOperationException(SR.InvalidOperation_EnumFailedVersion_Collections);
         }
     }
 }

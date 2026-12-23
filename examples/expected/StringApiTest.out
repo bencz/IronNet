@@ -1,0 +1,148 @@
+indexer: [o]
+foreach sum: [1096]
+indexer out of range: System.IndexOutOfRangeException: Index was outside the bounds of the array.
+Substring(7): [World]
+Substring(0,5): [Hello]
+Substring(13): System.ArgumentOutOfRangeException: startIndex cannot be larger than length of string. (Parameter 'startIndex')
+  param=startIndex
+Substring(-1): System.ArgumentOutOfRangeException: startIndex ('-1') must be a non-negative value. (Parameter 'startIndex')
+Actual value was -1.
+  param=startIndex
+Substring(3,20): System.ArgumentOutOfRangeException: Index and length must refer to a location within the string. (Parameter 'length')
+  param=length
+Substring(3,-2): System.ArgumentOutOfRangeException: length ('-2') must be a non-negative value. (Parameter 'length')
+Actual value was -2.
+  param=length
+IndexOf('o'): [4]
+IndexOf('o',5): [8]
+IndexOf('o',5,2): [-1]
+IndexOf('o',13): System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than or equal to the size of the collection. (Parameter 'startIndex')
+  param=startIndex
+IndexOf('o',5,10): System.ArgumentOutOfRangeException: Count must be positive and count must refer to a location within the string/array/collection. (Parameter 'count')
+  param=count
+LastIndexOf('o'): [8]
+LastIndexOf('o',5): [4]
+LastIndexOf('o',12): System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'startIndex')
+  param=startIndex
+IndexOf("World", Ordinal): [7]
+IndexOf("world", OrdinalIgnoreCase): [7]
+IndexOf("", Ordinal): [0]
+IndexOf("l", 5, Ordinal): [10]
+LastIndexOf("l", Ordinal): [10]
+LastIndexOf("", Ordinal): [12]
+LastIndexOf("LL", OrdinalIgnoreCase): [2]
+IndexOf(null, Ordinal): System.ArgumentNullException: Value cannot be null. (Parameter 'value')
+  param=value
+IndexOf(x, (StringComparison)9): System.ArgumentException: The string comparison type passed in is currently not supported. (Parameter 'comparisonType')
+  param=comparisonType
+IndexOfAny: [5]
+IndexOfAny(start): [10]
+LastIndexOfAny: [10]
+LastIndexOfAny(range): [3]
+Contains(World): [True]
+Contains(world): [False]
+Contains('W'): [True]
+Contains(null): System.ArgumentNullException: Value cannot be null. (Parameter 'value')
+  param=value
+StartsWith(Hell, Ordinal): [True]
+StartsWith(hell, OrdinalIgnoreCase): [True]
+EndsWith(rld, Ordinal): [True]
+EndsWith('d'): [True]
+StartsWith('H'): [True]
+Equals(OrdinalIgnoreCase): [True]
+CompareOrdinal(a,c): [-2]
+CompareOrdinal(abcd,ab): [2]
+CompareOrdinal(range): [-1]
+Compare(Ordinal): [1]
+Compare(OrdinalIgnoreCase): [-2]
+Compare(null,a): [-1]
+ToUpperInvariant: [STRAßE ÀÉÎ Ǆ]
+ToLowerInvariant: [àéî İ ǆ]
+Trim: [a b]
+TrimStart: [axx]
+TrimEnd: [xxa]
+Trim(chars): [a]
+PadLeft: [007]
+PadRight: [7  |]
+PadLeft(-1): System.ArgumentOutOfRangeException: totalWidth ('-1') must be a non-negative value. (Parameter 'totalWidth')
+Actual value was -1.
+  param=totalWidth
+Insert: [Hello!!!, World]
+Insert(99): System.ArgumentOutOfRangeException: startIndex ('99') must be less than or equal to '12'. (Parameter 'startIndex')
+Actual value was 99.
+  param=startIndex
+Remove(5): [Hello]
+Remove(5,2): [HelloWorld]
+Remove(5,20): System.ArgumentOutOfRangeException: count ('20') must be less than or equal to '7'. (Parameter 'count')
+Actual value was 20.
+  param=count
+Replace(char): [HeLLo, WorLd]
+Replace(string): [He[l][l]o, Wor[l]d]
+Replace(string, null): [Heo, Word]
+Replace(empty): System.ArgumentException: The value cannot be an empty string. (Parameter 'oldValue')
+  param=oldValue
+Replace(OrdinalIgnoreCase): [Hello, There]
+Split(','): [4:a|b||c]
+Split(',', RemoveEmpty): [3:a|b|c]
+Split(count 2): [2:a|b,,c]
+Split(whitespace): [6:|a||b|c|]
+Split(string): [3:a|b|c]
+Split(trim): [3:a|b|c]
+Split(strings): [5:a|b|c||d]
+Split(count 0): [0:]
+Split(count -1): System.ArgumentOutOfRangeException: count ('-1') must be a non-negative value. (Parameter 'count')
+Actual value was -1.
+  param=count
+Join: [a, , c]
+Join(objects): [1--x]
+Join(range): [b+c]
+Join(enumerable): [x/y]
+Join<T>: [1;2;3]
+Join(char): [p|q]
+Concat(4): [abcd]
+Concat(objects): [1zc]
+Concat(enumerable): [mn]
+Concat(same): [True]
+Format: [a-  7-b  |a]
+Format(braces): [{5}]
+Format(bad): System.FormatException: Input string was not in a correct format. Failure to parse near offset 2. Format item ends prematurely.
+Format(index): System.FormatException: Index (zero based) must be greater than or equal to zero and less than the size of the argument list.
+Format(closing): System.FormatException: Input string was not in a correct format. Failure to parse near offset 2. Unexpected closing brace without a corresponding opening brace.
+Format(null format): System.ArgumentNullException: Value cannot be null. (Parameter 'format')
+  param=format
+ToCharArray: [bcd]
+ToCharArray(bad): System.ArgumentOutOfRangeException: startIndex ('1') must be less than or equal to '-6'. (Parameter 'startIndex')
+Actual value was 1.
+  param=startIndex
+CopyTo: [ell]
+IsNullOrWhiteSpace: [True]
+char.IsLetter('é'): [True]
+char.IsUpper('Ä'): [True]
+char.ToUpper('é'): [É]
+char.IsWhiteSpace(nbsp): [True]
+char.IsDigit('٣'): [True]
+char.GetNumericValue('½'): [0.5]
+char.GetUnicodeCategory('$'): [CurrencySymbol]
+char.IsPunctuation('!'): [True]
+char.IsSymbol('+'): [True]
+ConvertFromUtf32: [2]
+ConvertToUtf32: [128512]
+ConvertToUtf32(bad): System.ArgumentException: Found a low surrogate char without a preceding high surrogate at index: 0. The input may not be in this encoding, or may not contain valid Unicode (UTF-16) characters. (Parameter 's')
+  param=s
+char.Parse(xy): System.FormatException: String must be exactly one character long.
+sb: [abc1xxxpqTrueel]
+sb2: [[aBC1yyypqTrueel]]
+sb3: [[C1yyypqTrueel] len=15]
+sb4: [[C100]
+sb5: [<]
+sb indexer get: System.IndexOutOfRangeException: Index was outside the bounds of the array.
+sb indexer set: System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+  param=index
+sb Remove bad: System.ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than or equal to the size of the collection. (Parameter 'length')
+  param=length
+sb ToString(1,2): [C1]
+sb AppendFormat: [5|t]
+sb Insert count: [axyxyxyb]
+sb capacity: System.ArgumentOutOfRangeException: Capacity exceeds maximum capacity. (Parameter 'capacity')
+  param=capacity
+sb Equals: [True]

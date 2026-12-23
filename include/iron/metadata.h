@@ -4,7 +4,7 @@
  * 
  * Handles reading metadata streams, tables, and signatures
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_METADATA_H
@@ -14,10 +14,6 @@
 #include "types.h"
 #include "memory.h"
 #include "pe.h"
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * Metadata Header (ECMA-335 II.24.2.1)
@@ -434,6 +430,7 @@ typedef struct iron_metadata {
     iron_bool guid_index_large;
     iron_bool blob_index_large;
     iron_u8 coded_index_sizes[IRON_CODED_COUNT];
+    iron_u64 verified_sorted_tables;        /* tables sorted by their primary key, checked at load */
     iron_u8 table_index_sizes[IRON_TABLE_COUNT];
 } iron_metadata_t;
 
@@ -458,6 +455,9 @@ IRON_API iron_result_t iron_metadata_get_user_string(const iron_metadata_t *meta
                                                       iron_u32 index,
                                                       const iron_u16 **out_str,
                                                       iron_u32 *out_len);
+
+/* Size of one #GUID heap entry (ECMA-335 II.24.2.5). */
+#define IRON_METADATA_GUID_SIZE 16u
 
 /* Get GUID from #GUID heap */
 IRON_API const iron_u8 *iron_metadata_get_guid(const iron_metadata_t *meta,
@@ -489,9 +489,37 @@ IRON_API iron_token_t iron_metadata_decode_coded(const iron_metadata_t *meta,
                                                   iron_coded_index_t type,
                                                   iron_u32 coded);
 
+/* The list columns of II.22: each owner row starts a contiguous run of child rows, so a column never decreases and
+ * stays within 1 .. child rows + 1. iron_metadata_init rejects an image that breaks either rule. */
+typedef enum iron_metadata_list {
+    IRON_METADATA_LIST_TYPE_FIELDS,       /* TypeDef.FieldList (II.22.37) */
+    IRON_METADATA_LIST_TYPE_METHODS,      /* TypeDef.MethodList (II.22.37) */
+    IRON_METADATA_LIST_METHOD_PARAMS,     /* MethodDef.ParamList (II.22.26) */
+    IRON_METADATA_LIST_PROPERTY_MAP,      /* PropertyMap.PropertyList (II.22.35) */
+    IRON_METADATA_LIST_EVENT_MAP,         /* EventMap.EventList (II.22.12) */
+    IRON_METADATA_LIST_COUNT
+} iron_metadata_list_t;
+
+/* The owner row whose run contains child row (the last owner whose list starts at or before it; a binary search), or
+ * 0 when none does. */
+IRON_API iron_u32 iron_metadata_list_owner(const iron_metadata_t *meta, iron_metadata_list_t list, iron_u32 row);
+
+/* The coded index (II.24.2.6) of token, or IRON_FALSE when its table is not part of that coded index. */
+IRON_API iron_bool iron_metadata_encode_coded(const iron_metadata_t *meta, iron_coded_index_t type, iron_token_t token, iron_u32 *coded);
+
+/* The rows [*first, *last) that can hold key in the primary-key column of a sorted table (II.22) the runtime searches
+ * (GenericParam by Owner, MethodSemantics by Association, NestedClass, InterfaceImpl, ...): exactly the rows with that
+ * key when the image keeps the table sorted, every row otherwise or for a table not covered. Callers still check the
+ * key of each row. */
+IRON_API void iron_metadata_key_rows(const iron_metadata_t *meta, iron_table_id_t table, iron_u32 key, iron_u32 *first, iron_u32 *last);
+
 /* ============================================================================
  * Signature Parsing
  * ============================================================================ */
+
+/* Deepest nesting of type signatures the runtime decodes (II.23.2.12); a deeper signature is rejected as invalid, so a
+ * hostile blob cannot exhaust the native stack of the recursive decoders. */
+#define IRON_SIGNATURE_MAX_DEPTH 128u
 
 /* Signature reader state */
 typedef struct iron_sig_reader {
@@ -546,9 +574,22 @@ typedef enum iron_exception_flags {
     IRON_EX_CLAUSE_EXCEPTION = 0x0000,
     IRON_EX_CLAUSE_FILTER    = 0x0001,
     IRON_EX_CLAUSE_FINALLY   = 0x0002,
-    IRON_EX_CLAUSE_FAULT     = 0x0004,
-    IRON_EX_CLAUSE_FAT       = 0x0040
+    IRON_EX_CLAUSE_FAULT     = 0x0004
 } iron_exception_flags_t;
+
+/* Kind byte of a method data section (II.25.4.5) */
+typedef enum iron_method_section_kind {
+    IRON_METHOD_SECT_EH_TABLE     = 0x01,
+    IRON_METHOD_SECT_OPT_IL_TABLE = 0x02,
+    IRON_METHOD_SECT_FAT_FORMAT   = 0x40,
+    IRON_METHOD_SECT_MORE_SECTS   = 0x80
+} iron_method_section_kind_t;
+
+/* Sizes in bytes of the method header and data section structures (II.25.4.3, II.25.4.5, II.25.4.6) */
+#define IRON_METHOD_FAT_HEADER_SIZE      12u
+#define IRON_METHOD_SECT_HEADER_SIZE     4u
+#define IRON_METHOD_SMALL_CLAUSE_SIZE    12u
+#define IRON_METHOD_FAT_CLAUSE_SIZE      24u
 
 /* Exception clause */
 typedef struct iron_exception_clause {
@@ -586,9 +627,5 @@ IRON_API iron_result_t iron_parse_method_body(const iron_pe_image_t *image,
 /* Free method body */
 IRON_API void iron_free_method_body(iron_method_body_t *body,
                                      iron_allocator_t *alloc);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_METADATA_H */

@@ -18,6 +18,48 @@ namespace System
         /// </summary>
         public static void Collect(int generation)
         {
+            Collect(generation, GCCollectionMode.Default);
+        }
+
+        public static void Collect(int generation, GCCollectionMode mode)
+        {
+            Collect(generation, mode, true);
+        }
+
+        public static void Collect(int generation, GCCollectionMode mode, bool blocking)
+        {
+            bool aggressive = generation == MaxGeneration && mode == GCCollectionMode.Aggressive;
+            Collect(generation, mode, blocking, aggressive);
+        }
+
+        // The argument checks of .NET (src/coreclr/System.Private.CoreLib/src/System/GC.CoreCLR.cs, v10.0.0). The
+        // collector has one generation and always collects, blocking and in full: an optimized or non-blocking request
+        // lets .NET choose, and a full blocking collection is one of its choices.
+        public static void Collect(int generation, GCCollectionMode mode, bool blocking, bool compacting)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(generation);
+
+            if ((mode < GCCollectionMode.Default) || (mode > GCCollectionMode.Aggressive))
+            {
+                throw new ArgumentOutOfRangeException(nameof(mode), SR.ArgumentOutOfRange_Enum);
+            }
+
+            if (mode == GCCollectionMode.Aggressive)
+            {
+                if (generation != MaxGeneration)
+                {
+                    throw new ArgumentException(SR.Argument_AggressiveGCRequiresMaxGeneration, nameof(generation));
+                }
+                if (!blocking)
+                {
+                    throw new ArgumentException(SR.Argument_AggressiveGCRequiresBlocking, nameof(blocking));
+                }
+                if (!compacting)
+                {
+                    throw new ArgumentException(SR.Argument_AggressiveGCRequiresCompacting, nameof(compacting));
+                }
+            }
+
             Collect();
         }
 
@@ -38,6 +80,14 @@ namespace System
         /// </summary>
         [MethodImpl(MethodImplOptions.InternalCall)]
         public static extern void ReRegisterForFinalize(object obj);
+
+        /// <summary>
+        /// Suspends the current thread until the thread that is processing the queue of finalizers has emptied that queue
+        /// </summary>
+        public static void WaitForPendingFinalizers()
+        {
+            // The collector runs every finalizer before the collection that found it returns, so none is ever pending.
+        }
 
         /// <summary>
         /// References the specified object, preventing garbage collection until after this method returns

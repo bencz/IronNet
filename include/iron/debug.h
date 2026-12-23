@@ -8,7 +8,7 @@
  * - Runtime enable/disable
  * - File and line information
  * 
- * Strict C99 compatible
+ * C11, with compiler-specific code behind portability wrappers
  */
 
 #ifndef IRON_DEBUG_H
@@ -18,10 +18,6 @@
 #include "types.h"
 #include <stdio.h>
 #include <stdarg.h>
-
-#ifdef __cplusplus
-extern "C" {
-#endif
 
 /* ============================================================================
  * Log Levels
@@ -131,18 +127,11 @@ IRON_API void iron_debug_log(iron_log_level_t level,
  * Convenience Macros
  * ============================================================================ */
 
-/* Get just the filename from path */
-#if defined(_WIN32) || defined(_WIN64)
-    #define IRON_FILENAME (strrchr(__FILE__, '\\') ? strrchr(__FILE__, '\\') + 1 : __FILE__)
-#else
-    #define IRON_FILENAME (strrchr(__FILE__, '/') ? strrchr(__FILE__, '/') + 1 : __FILE__)
-#endif
-
 /* Log macros with component */
 #define IRON_LOG(level, comp, ...) \
     do { \
         if (iron_debug_should_log(level, comp)) { \
-            iron_debug_log(level, comp, IRON_FILENAME, __LINE__, __VA_ARGS__); \
+            iron_debug_log(level, comp, __FILE__, __LINE__, __VA_ARGS__); \
         } \
     } while(0)
 
@@ -247,9 +236,5 @@ IRON_API iron_u32 iron_debug_parse_components(const char *str);
 /* Hex dump utility */
 IRON_API void iron_debug_hex_dump(const void *data, iron_size size,
                                    iron_u32 bytes_per_line);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif /* IRON_DEBUG_H */

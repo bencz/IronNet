@@ -20,6 +20,11 @@ typedef struct iron_array_payload {
     iron_size alignment_padding;
 } iron_array_payload_t;
 
+/* Object payloads and array elements start 8-aligned on every target, so int64 and double fields meet the alignment
+ * of the 64-bit atomics (the backing allocator returns at least 8-aligned memory). */
+_Static_assert(sizeof(iron_gc_header_t) % 8 == 0, "object payloads must start 8-aligned");
+_Static_assert(sizeof(iron_array_payload_t) % 8 == 0, "array elements must start 8-aligned");
+
 static iron_u32 *array_lengths(iron_array_payload_t *array)
 {
     return (iron_u32 *)(array + 1);
@@ -71,6 +76,8 @@ iron_result_t iron_gc_init(iron_gc_t *gc, iron_exec_context_t *ctx,
     gc->handles = NULL;
     gc->collection_in_progress = IRON_FALSE;
     gc->collection_generation = 0;
+    gc->next_collection_heap = gc->config.threshold;
+    iron_hashmap_init(&gc->live_objects, gc->allocator, sizeof(void *), sizeof(iron_u8), iron_hash_ptr, iron_ptr_eq);
     
     return IRON_SUCCESS;
 }
@@ -109,6 +116,7 @@ void iron_gc_shutdown(iron_gc_t *gc)
     }
     
     IRON_DEBUG_GC("GC shutdown released %u objects", freed_objects);
+    iron_hashmap_destroy(&gc->live_objects);
     memset(gc, 0, sizeof(iron_gc_t));
 }
 
@@ -116,7 +124,7 @@ void iron_gc_shutdown(iron_gc_t *gc)
  * Object Allocation
  * ============================================================================ */
 
-void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size)
+static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size)
 {
     iron_gc_header_t *header;
     iron_size total_size;
@@ -127,9 +135,13 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
     if (type && type->kind != IRON_KIND_ARRAY && type->kind != IRON_KIND_POINTER && type->kind != IRON_KIND_BYREF && type->kind != IRON_KIND_FNPTR) {
         iron_result_t layout_result;
 
-        layout_result = iron_type_compute_layout(type);
-        if (!IRON_RESULT_OK(layout_result)) {
-            return NULL;
+        /* The layout of a loaded type is final (layout.c); one computed while a base or field type still loaded is
+         * computed again until it is. */
+        if (!type->layout_computed || type->load_level != IRON_LOAD_COMPLETE) {
+            layout_result = iron_type_compute_layout(type);
+            if (!IRON_RESULT_OK(layout_result)) {
+                return NULL;
+            }
         }
         if (size < type->instance_size) {
             size = type->instance_size;
@@ -140,7 +152,6 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
         return NULL;
     }
 
-    /* Check if we need to collect */
     iron_gc_collect_if_needed(gc);
 
     total_size = sizeof(iron_gc_header_t) + size;
@@ -149,6 +160,7 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
         iron_gc_collect(gc);
         if (total_size > gc->config.max_heap_size || gc->stats.current_heap_size > gc->config.max_heap_size - total_size) {
             IRON_ERROR_GC("Managed heap limit reached while allocating %lu bytes", (unsigned long)total_size);
+            gc->allocation_failed = IRON_TRUE;
             return NULL;
         }
     }
@@ -156,6 +168,7 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
     header = (iron_gc_header_t *)iron_alloc(gc->allocator, total_size);
     if (!header) {
         IRON_ERROR_GC("Failed to allocate %lu bytes", (unsigned long)total_size);
+        gc->allocation_failed = IRON_TRUE;
         return NULL;
     }
     
@@ -163,8 +176,20 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
     header->type = type;
     header->size = size;
     header->flags = 0;
-    header->mark = 0;
+    /* An object born while a collection runs (a finalizer allocating) is already marked, so the sweep keeps it. */
+    header->mark = gc->collection_in_progress ? gc->collection_generation : 0;
     
+    obj = (void *)(header + 1);
+    {
+        iron_u8 present = 1;
+
+        if (!iron_hashmap_set(&gc->live_objects, &obj, &present)) {
+            iron_free(gc->allocator, header, total_size);
+            gc->allocation_failed = IRON_TRUE;
+            return NULL;
+        }
+    }
+
     /* Add to object list */
     header->next = gc->all_objects;
     gc->all_objects = header;
@@ -178,8 +203,6 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
         gc->stats.peak_heap_size = gc->stats.current_heap_size;
     }
     
-    obj = (void *)(header + 1);
-    
     IRON_TRACE_GC("ALLOC %s size=%lu ptr=%p heap=%lu", 
                   type ? type->name : "<raw>",
                   (unsigned long)size, obj,
@@ -187,6 +210,31 @@ void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size s
     
     return obj;
 }
+
+void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size)
+{
+    return gc_alloc_object(gc, type, size);
+}
+
+void *iron_gc_alloc_copy(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size, const void *source)
+{
+    iron_gc_copy_source_t copy;
+    void *obj;
+
+    if (!gc) {
+        return NULL;
+    }
+    copy.previous = gc->copy_sources;
+    copy.source = source;
+    gc->copy_sources = &copy;
+    obj = gc_alloc_object(gc, type, size);
+    gc->copy_sources = copy.previous;
+    if (obj && source) {
+        memmove(obj, source, size);
+    }
+    return obj;
+}
+
 
 void *iron_gc_alloc_array_raw(iron_gc_t *gc, iron_runtime_type_t *element_type,
                               iron_size element_size, iron_u32 length)
@@ -222,11 +270,10 @@ void *iron_gc_alloc_mdarray_raw(iron_gc_t *gc,
         return NULL;
     }
 
-    if ((iron_size)rank > (((iron_size)-1) - sizeof(iron_array_payload_t)) / (sizeof(iron_u32) + sizeof(iron_i32))) {
+    if (!iron_size_mul_add(rank, sizeof(iron_u32) + sizeof(iron_i32), 0, &bounds_size) || bounds_size > SIZE_MAX - sizeof(iron_array_payload_t)) {
         return NULL;
     }
 
-    bounds_size = (iron_size)rank * (sizeof(iron_u32) + sizeof(iron_i32));
     element_count = 1;
     for (dimension = 0; dimension < rank; dimension++) {
         iron_i32 lower_bound;
@@ -236,17 +283,14 @@ void *iron_gc_alloc_mdarray_raw(iron_gc_t *gc,
             (lengths[dimension] > 0 && (iron_i64)lower_bound + (iron_i64)lengths[dimension] - 1 > INT_MAX)) {
             return NULL;
         }
-        if (lengths[dimension] != 0 && (element_count > (iron_size)0xFFFFFFFFU / lengths[dimension] || element_count > ((iron_size)-1) / lengths[dimension])) {
+        if (!iron_size_mul_add(element_count, lengths[dimension], 0, &element_count) || element_count > UINT32_MAX) {
             return NULL;
         }
-        element_count *= lengths[dimension];
     }
 
-    if (element_count > (((iron_size)-1) - sizeof(iron_array_payload_t) - bounds_size) / element_size) {
+    if (!iron_size_mul_add(element_count, element_size, sizeof(iron_array_payload_t) + bounds_size, &array_size)) {
         return NULL;
     }
-
-    array_size = sizeof(iron_array_payload_t) + bounds_size + element_size * element_count;
 
     IRON_TRACE_GC("ALLOC_ARRAY type=%s elem_size=%lu length=%lu rank=%u total=%lu",
                   element_type ? element_type->name : "<raw>",
@@ -360,12 +404,7 @@ iron_bool iron_array_get_element_offset(const void *array, const iron_i32 *indic
         flattened_index = flattened_index * lengths[dimension] + (iron_size)relative_index;
     }
 
-    if (flattened_index > ((iron_size)-1) / payload->element_size) {
-        return IRON_FALSE;
-    }
-
-    *offset = flattened_index * payload->element_size;
-    return IRON_TRUE;
+    return iron_size_mul_add(flattened_index, payload->element_size, 0, offset);
 }
 
 iron_size iron_array_get_element_size(const void *array)
@@ -420,21 +459,34 @@ const void *iron_array_get_const_data(const void *array)
  * Mark Phase
  * ============================================================================ */
 
+/* The header of object when it is a live managed object; NULL for anything else (type descriptors, native memory). */
 static iron_gc_header_t *gc_find_object_header(const iron_gc_t *gc, const void *object)
 {
-    iron_gc_header_t *header;
-
-    if (!gc || !object) {
+    if (!gc || !object || !iron_hashmap_get(&gc->live_objects, &object, NULL)) {
         return NULL;
     }
+    return IRON_GC_HEADER(object);
+}
 
-    for (header = gc->all_objects; header; header = header->next) {
-        if (IRON_GC_OBJECT(header) == object) {
-            return header;
-        }
+/* Whether address lies in the size bytes of the object at start. One past the end counts only when the caller knows
+ * the owner (include_end): an end pointer (a loop bound, an empty tail span) still belongs to the object it was derived
+ * from, while an address found by search could as well be the start of the object that follows. */
+static iron_bool gc_address_in_object(uintptr_t start, iron_size size, uintptr_t address, iron_bool include_end)
+{
+    if (address < start) {
+        return IRON_FALSE;
     }
+    return include_end ? address - start <= size : address - start < size || address == start;
+}
 
-    return NULL;
+void *iron_gc_object_containing(const iron_gc_t *gc, void *owner, const void *address)
+{
+    iron_gc_header_t *header = gc_find_object_header(gc, owner);
+
+    if (!header || !address || !gc_address_in_object((uintptr_t)owner, header->size, (uintptr_t)address, IRON_TRUE)) {
+        return NULL;
+    }
+    return owner;
 }
 
 void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *address)
@@ -448,19 +500,7 @@ void *iron_gc_find_containing_object(const iron_gc_t *gc, const void *address)
 
     candidate = (uintptr_t)address;
     for (header = gc->all_objects; header; header = header->next) {
-        uintptr_t object_start;
-        uintptr_t object_end;
-
-        object_start = (uintptr_t)IRON_GC_OBJECT(header);
-        if (candidate == object_start) {
-            return IRON_GC_OBJECT(header);
-        }
-        if (header->size > (iron_size)(UINTPTR_MAX - object_start)) {
-            continue;
-        }
-
-        object_end = object_start + (uintptr_t)header->size;
-        if (candidate >= object_start && candidate < object_end) {
+        if (gc_address_in_object((uintptr_t)IRON_GC_OBJECT(header), header->size, candidate, IRON_FALSE)) {
             return IRON_GC_OBJECT(header);
         }
     }
@@ -483,7 +523,11 @@ static void gc_mark_stack_value(iron_gc_t *gc, const iron_stack_value_t *value)
             object = value->value.obj;
             break;
         case IRON_VAL_PTR:
-            object = iron_gc_find_containing_object(gc, value->value.ptr);
+            /* The recorded owner avoids walking every object; an address without one may still be managed. */
+            object = iron_gc_object_containing(gc, value->value.interior.owner, value->value.interior.ptr);
+            if (!object) {
+                object = iron_gc_find_containing_object(gc, value->value.ptr);
+            }
             break;
         case IRON_VAL_BYREF:
             object = iron_gc_find_containing_object(gc, value->value.byref.ptr);
@@ -515,7 +559,7 @@ static void gc_mark_value_fields(iron_gc_t *gc, void *storage, iron_runtime_type
             void *field_storage;
 
             field = current_type->fields[field_index];
-            if (!field || (field->attrs & 0x0010) != 0) {
+            if (!field || (field->attrs & IRON_FIELD_STATIC) != 0) {
                 continue;
             }
 
@@ -531,6 +575,47 @@ static void gc_mark_value_fields(iron_gc_t *gc, void *storage, iron_runtime_type
             }
         }
     }
+}
+
+/* Whether an instance of type (or a value of a value type) can hold a managed reference; worked out once per type, so
+ * the collector never walks the fields or elements of objects and arrays that hold only data. */
+static iron_bool gc_type_has_references(iron_runtime_type_t *type)
+{
+    iron_runtime_type_t *current;
+    iron_u32 index;
+    iron_bool found = IRON_FALSE;
+
+    if (!type) {
+        return IRON_FALSE;
+    }
+    if (type->gc_reference_state != 0) {
+        return type->gc_reference_state == 2;
+    }
+
+    if (type->kind == IRON_KIND_ARRAY) {
+        found = type->element && (iron_type_is_managed_reference(type->element) ||
+                                  ((type->element->kind == IRON_KIND_VALUETYPE || type->element->kind == IRON_KIND_ENUM) &&
+                                   gc_type_has_references(type->element)));
+    } else {
+        for (current = type; current && !found; current = current->base_type) {
+            for (index = 0; index < current->field_count && !found; index++) {
+                iron_runtime_field_t *field = current->fields[index];
+
+                if (!field || (field->attrs & IRON_FIELD_STATIC) != 0) {
+                    continue;
+                }
+                if (field->field_type) {
+                    found = iron_type_is_managed_reference(field->field_type) ||
+                            ((field->field_type->kind == IRON_KIND_VALUETYPE || field->field_type->kind == IRON_KIND_ENUM) &&
+                             field->field_type != type && gc_type_has_references(field->field_type));
+                } else {
+                    found = iron_element_type_is_reference(field->element_type);
+                }
+            }
+        }
+    }
+    type->gc_reference_state = found ? 2 : 1;
+    return found;
 }
 
 void iron_gc_mark(iron_gc_t *gc, void *obj)
@@ -558,7 +643,7 @@ void iron_gc_mark(iron_gc_t *gc, void *obj)
     
     /* Scan reference fields */
     type = header->type;
-    if (!type) return;
+    if (!type || !gc_type_has_references(type)) return;
     
     if (type->kind == IRON_KIND_ARRAY && type->element) {
         iron_u32 length;
@@ -589,27 +674,6 @@ void iron_gc_mark(iron_gc_t *gc, void *obj)
     gc_mark_value_fields(gc, obj, type);
 }
 
-void iron_gc_mark_range(iron_gc_t *gc, void **start, void **end)
-{
-    void **ptr;
-    
-    for (ptr = start; ptr < end; ptr++) {
-        /* Conservative marking - check if this looks like a valid object pointer */
-        void *potential_obj = *ptr;
-        iron_gc_header_t *obj;
-        
-        if (!potential_obj) continue;
-        
-        /* Walk object list to verify this is a valid object */
-        for (obj = gc->all_objects; obj; obj = obj->next) {
-            if ((void *)(obj + 1) == potential_obj) {
-                iron_gc_mark(gc, potential_obj);
-                break;
-            }
-        }
-    }
-}
-
 /* ============================================================================
  * Sweep Phase
  * ============================================================================ */
@@ -637,6 +701,7 @@ static void gc_sweep(iron_gc_t *gc)
             gc->stats.object_count--;
 
             iron_monitor_destroy_object(gc->exec_ctx, dead_obj);
+            (void)iron_hashmap_remove(&gc->live_objects, &dead_obj);
             iron_free(gc->allocator, dead, freed_size);
         } else {
             /* Object is alive - keep it */
@@ -675,6 +740,7 @@ static void gc_mark_thread_roots(iron_gc_t *gc, iron_thread_context_t *thread)
 
     for (frame = thread->current_frame; frame; frame = frame->prev) {
         iron_finally_continuation_t *continuation;
+        iron_active_catch_t *active_catch;
 
         IRON_TRACE_GC("MARK_ROOTS: frame method=%s args=%u locals=%u",
                       frame->method ? frame->method->name : "?",
@@ -685,12 +751,45 @@ static void gc_mark_thread_roots(iron_gc_t *gc, iron_thread_context_t *thread)
         for (continuation = frame->finally_continuation; continuation; continuation = continuation->previous) {
             iron_gc_mark(gc, continuation->exception);
         }
+        for (active_catch = frame->active_catch; active_catch; active_catch = active_catch->previous) {
+            iron_gc_mark(gc, active_catch->exception);
+        }
 
         for (index = 0; frame->args && index < frame->arg_count; index++) {
             gc_mark_stack_value(gc, &frame->args[index]);
         }
         for (index = 0; frame->locals && index < frame->local_count; index++) {
             gc_mark_stack_value(gc, &frame->locals[index]);
+        }
+    }
+}
+
+static void gc_mark_type_statics(iron_gc_t *gc, iron_runtime_type_t *type)
+{
+    iron_u32 f;
+
+    if (!type || !type->static_data) {
+        return;
+    }
+
+    for (f = 0; f < type->field_count; f++) {
+        iron_runtime_field_t *field = type->fields[f];
+        iron_u8 *storage;
+
+        if (!field || (field->attrs & IRON_FIELD_STATIC) == 0) {
+            continue;
+        }
+
+        storage = (iron_u8 *)type->static_data + field->offset;
+        if ((field->field_type && iron_type_is_managed_reference(field->field_type)) ||
+            (!field->field_type && iron_element_type_is_reference(field->element_type))) {
+            void *reference;
+
+            /* A packed type (ClassLayout.PackingSize < pointer size) may leave the reference misaligned. */
+            memcpy(&reference, storage, sizeof(reference));
+            iron_gc_mark(gc, reference);
+        } else if (field->field_type && (field->field_type->kind == IRON_KIND_VALUETYPE || field->field_type->kind == IRON_KIND_ENUM)) {
+            gc_mark_value_fields(gc, storage, field->field_type);
         }
     }
 }
@@ -703,6 +802,16 @@ static void gc_mark_roots(iron_gc_t *gc)
     IRON_TRACE_GC("MARK_ROOTS: thread_count=%u main_thread=%p", 
                  ctx->thread_count, (void*)ctx->main_thread);
     
+    {
+        iron_gc_copy_source_t *copy;
+
+        /* One walk of the object list per pending copy and collection; an address outside the heap (statics, native
+         * memory) has its own roots. */
+        for (copy = gc->copy_sources; copy; copy = copy->previous) {
+            iron_gc_mark(gc, iron_gc_find_containing_object(gc, copy->source));
+        }
+    }
+
     /* Mark from main thread first because it may not be present in the worker array. */
     gc_mark_thread_roots(gc, ctx->main_thread);
     
@@ -742,25 +851,21 @@ static void gc_mark_roots(iron_gc_t *gc)
             }
             
             for (t = 0; t < assembly->module->type_count; t++) {
-                iron_runtime_type_t *type = assembly->module->types[t];
-                iron_u32 f;
-                
-                if (!type || !type->static_data) continue;
-                
-                for (f = 0; f < type->field_count; f++) {
-                    iron_runtime_field_t *field = type->fields[f];
-                    
-                    if (!field) continue;
-                    if (!(field->attrs & 0x0010)) continue; /* Not static */
-                    
-                    if ((field->field_type && iron_type_is_managed_reference(field->field_type)) ||
-                        (!field->field_type && iron_element_type_is_reference(field->element_type))) {
-                        void **field_ptr = (void **)((char *)type->static_data + field->offset);
-                        iron_gc_mark(gc, *field_ptr);
-                    } else if (field->field_type && (field->field_type->kind == IRON_KIND_VALUETYPE || field->field_type->kind == IRON_KIND_ENUM)) {
-                        gc_mark_value_fields(gc, (iron_u8 *)type->static_data + field->offset, field->field_type);
-                    }
-                }
+                gc_mark_type_statics(gc, assembly->module->types[t]);
+            }
+        }
+
+        /* Generic instantiations own their statics and are reachable only through the table of constructed types. */
+        for (i = 0; i < ctx->domain->constructed_types.capacity; i++) {
+            const void *value = iron_hashmap_slot_value(&ctx->domain->constructed_types, i);
+            iron_runtime_type_t *type;
+
+            if (!value) {
+                continue;
+            }
+            memcpy(&type, value, sizeof(type));
+            if (type && type->is_generic_instance) {
+                gc_mark_type_statics(gc, type);
             }
         }
     }
@@ -793,7 +898,7 @@ static iron_runtime_method_t *gc_find_finalizer(iron_runtime_type_t *type)
 {
     iron_u32 method_index;
 
-    if (!type || !type->methods || (type->full_name && strcmp(type->full_name, "System.Object") == 0)) {
+    if (!type || !type->methods || iron_type_is_well_known(type, IRON_WELL_KNOWN_OBJECT)) {
         return NULL;
     }
 
@@ -801,7 +906,7 @@ static iron_runtime_method_t *gc_find_finalizer(iron_runtime_type_t *type)
         iron_runtime_method_t *method;
 
         method = type->methods[method_index];
-        if (method && method->name && strcmp(method->name, "Finalize") == 0 && (method->attrs & 0x0010) == 0 && method->param_count == 0) {
+        if (method && method->name && strcmp(method->name, "Finalize") == 0 && (method->attrs & IRON_METHOD_STATIC) == 0 && method->param_count == 0) {
             return method;
         }
     }
@@ -895,6 +1000,16 @@ void iron_gc_collect(iron_gc_t *gc)
     
     gc->stats.collection_count++;
     gc->collection_in_progress = IRON_FALSE;
+    /* The next collection waits until the heap has doubled past what survived (stress mode, threshold 0, keeps
+     * collecting before every allocation). */
+    if (gc->config.threshold == 0) {
+        gc->next_collection_heap = 0;
+    } else {
+        gc->next_collection_heap = gc->stats.current_heap_size > SIZE_MAX / 2 ? SIZE_MAX : gc->stats.current_heap_size * 2;
+        if (gc->next_collection_heap < gc->config.threshold) {
+            gc->next_collection_heap = gc->config.threshold;
+        }
+    }
     
     IRON_DEBUG_GC("=== GC COLLECTION #%u END ===", gc->stats.collection_count);
     IRON_DEBUG_GC("Freed: %lu bytes, %u objects", 
@@ -909,10 +1024,10 @@ void iron_gc_collect_if_needed(iron_gc_t *gc)
 {
     if (!gc) return;
     
-    if (gc->stats.current_heap_size >= gc->config.threshold) {
-        IRON_TRACE_GC("COLLECT_NEEDED heap=%lu threshold=%lu",
+    if (gc->stats.current_heap_size >= gc->next_collection_heap) {
+        IRON_TRACE_GC("COLLECT_NEEDED heap=%lu next=%lu",
                      (unsigned long)gc->stats.current_heap_size,
-                     (unsigned long)gc->config.threshold);
+                     (unsigned long)gc->next_collection_heap);
         iron_gc_collect(gc);
     }
 }

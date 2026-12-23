@@ -11,28 +11,6 @@
  * System.Math Internal Calls
  * ============================================================================ */
 
-iron_result_t icall_Math_Abs_Int32(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
-{
-    (void)ctx;
-    
-    if (arg_count < 1 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Math.Abs requires value");
-    }
-    
-    if (args[0].value.i32 == INT32_MIN) {
-        return IRON_ERROR(IRON_ERR_ARITHMETIC_OVERFLOW, "Negating the minimum Int32 value causes an overflow");
-    }
-
-    result->type = IRON_VAL_I32;
-    result->value.i32 = (args[0].value.i32 < 0) ? -args[0].value.i32 : args[0].value.i32;
-    
-    return IRON_SUCCESS;
-}
-
 iron_result_t icall_Math_Abs_Double(
     iron_exec_context_t *ctx,
     iron_stack_value_t *args,
@@ -271,40 +249,64 @@ iron_result_t icall_Math_Round(
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_Math_Min_Int32(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+
+/* The remaining libm functions of System.Math: each takes and returns doubles, the C library computes them. */
+static iron_result_t double_function_result(iron_stack_value_t *args, iron_u32 arg_count, iron_u32 required, iron_stack_value_t *result,
+                                            double value)
 {
-    (void)ctx;
-    
-    if (arg_count < 2 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Math.Min requires two values");
+    (void)args;
+    if (arg_count < required || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "System.Math function requires its arguments and a result slot");
     }
-    
-    result->type = IRON_VAL_I32;
-    result->value.i32 = (args[0].value.i32 < args[1].value.i32) ? 
-                        args[0].value.i32 : args[1].value.i32;
-    
+    result->type = IRON_VAL_F64;
+    result->value.f64 = value;
     return IRON_SUCCESS;
 }
 
-iron_result_t icall_Math_Max_Int32(
-    iron_exec_context_t *ctx,
-    iron_stack_value_t *args,
-    iron_u32 arg_count,
-    iron_stack_value_t *result)
+iron_result_t icall_Math_Asin(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     (void)ctx;
-    
-    if (arg_count < 2 || !result) {
-        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Math.Max requires two values");
-    }
-    
-    result->type = IRON_VAL_I32;
-    result->value.i32 = (args[0].value.i32 > args[1].value.i32) ? 
-                        args[0].value.i32 : args[1].value.i32;
-    
-    return IRON_SUCCESS;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? asin(args[0].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Acos(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? acos(args[0].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Atan(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? atan(args[0].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Atan2(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 2, result, arg_count >= 2 ? atan2(args[0].value.f64, args[1].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Sinh(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? sinh(args[0].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Cosh(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? cosh(args[0].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Tanh(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? tanh(args[0].value.f64) : 0.0);
+}
+
+iron_result_t icall_Math_Truncate(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    (void)ctx;
+    return double_function_result(args, arg_count, 1, result, arg_count >= 1 ? trunc(args[0].value.f64) : 0.0);
 }

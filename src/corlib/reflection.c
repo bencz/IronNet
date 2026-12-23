@@ -187,7 +187,7 @@ static void *get_managed_assembly(iron_exec_context_t *ctx, iron_assembly_t *ass
         return assembly->managed_object;
     }
 
-    managed_type = iron_domain_find_type(ctx->domain, "System.Reflection.RuntimeAssembly");
+    managed_type = iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_RUNTIME_ASSEMBLY);
     if (!managed_type || !IRON_RESULT_OK(iron_type_compute_layout(managed_type))) {
         return NULL;
     }
@@ -405,7 +405,7 @@ iron_result_t icall_RuntimeAssembly_GetTypes(iron_exec_context_t *ctx, iron_stac
         }
     }
 
-    array = iron_gc_alloc_array(ctx, ctx->domain->type_type, output_count);
+    array = iron_gc_alloc_array(ctx, iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_TYPE), output_count);
     if (!array) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflected Type array");
     }
@@ -498,17 +498,17 @@ static void *reflection_descriptor_from_object(void *managed_object)
     return descriptor;
 }
 
-static void *create_reflection_object(iron_exec_context_t *ctx, const char *managed_type_name, void *descriptor)
+static void *create_reflection_object(iron_exec_context_t *ctx, iron_well_known_type_t managed_type_id, void *descriptor)
 {
     iron_runtime_type_t *managed_type;
     iron_runtime_field_t *handle_field;
     void *managed_object;
 
-    if (!ctx || !managed_type_name || !descriptor) {
+    if (!ctx || !descriptor) {
         return NULL;
     }
 
-    managed_type = iron_domain_find_type(ctx->domain, managed_type_name);
+    managed_type = iron_domain_well_known_type(ctx->domain, managed_type_id);
     if (!managed_type || !IRON_RESULT_OK(iron_type_compute_layout(managed_type))) {
         return NULL;
     }
@@ -529,30 +529,30 @@ static void *create_reflection_object(iron_exec_context_t *ctx, const char *mana
 
 void *iron_reflection_create_method_info(iron_exec_context_t *ctx, iron_runtime_method_t *method)
 {
-    const char *managed_type_name;
+    iron_well_known_type_t managed_type_id;
 
-    managed_type_name = method && method->kind == IRON_METHOD_CONSTRUCTOR ? "System.Reflection.RuntimeConstructorInfo" : "System.Reflection.RuntimeMethodInfo";
-    return create_reflection_object(ctx, managed_type_name, method);
+    managed_type_id = method && method->kind == IRON_METHOD_CONSTRUCTOR ? IRON_WELL_KNOWN_RUNTIME_CONSTRUCTOR_INFO : IRON_WELL_KNOWN_RUNTIME_METHOD_INFO;
+    return create_reflection_object(ctx, managed_type_id, method);
 }
 
 static void *create_field_info(iron_exec_context_t *ctx, iron_runtime_field_t *field)
 {
-    return create_reflection_object(ctx, "System.Reflection.RuntimeFieldInfo", field);
+    return create_reflection_object(ctx, IRON_WELL_KNOWN_RUNTIME_FIELD_INFO, field);
 }
 
 static void *create_property_info(iron_exec_context_t *ctx, iron_runtime_property_t *property)
 {
-    return create_reflection_object(ctx, "System.Reflection.RuntimePropertyInfo", property);
+    return create_reflection_object(ctx, IRON_WELL_KNOWN_RUNTIME_PROPERTY_INFO, property);
 }
 
 static void *create_event_info(iron_exec_context_t *ctx, iron_runtime_event_t *event)
 {
-    return create_reflection_object(ctx, "System.Reflection.RuntimeEventInfo", event);
+    return create_reflection_object(ctx, IRON_WELL_KNOWN_RUNTIME_EVENT_INFO, event);
 }
 
 static void *create_parameter_info(iron_exec_context_t *ctx, iron_runtime_param_t *parameter)
 {
-    return create_reflection_object(ctx, "System.Reflection.RuntimeParameterInfo", parameter);
+    return create_reflection_object(ctx, IRON_WELL_KNOWN_RUNTIME_PARAMETER_INFO, parameter);
 }
 
 static void set_reference_array_element(void *array, iron_u32 index, void *value)
@@ -562,6 +562,72 @@ static void set_reference_array_element(void *array, iron_u32 index, void *value
     elements = (void **)iron_array_get_data(array);
     elements[index] = value;
     iron_gc_write_barrier(array, &elements[index], value);
+}
+
+/* Creates the reflection object for members[index]; members is the builder's typed array. */
+typedef void *(*reflection_wrapper_factory_t)(iron_exec_context_t *ctx, const void *members, iron_u32 index);
+
+static void *method_info_at(iron_exec_context_t *ctx, const void *members, iron_u32 index)
+{
+    return iron_reflection_create_method_info(ctx, ((iron_runtime_method_t *const *)members)[index]);
+}
+
+static void *field_info_at(iron_exec_context_t *ctx, const void *members, iron_u32 index)
+{
+    return create_field_info(ctx, ((iron_runtime_field_t *const *)members)[index]);
+}
+
+static void *property_info_at(iron_exec_context_t *ctx, const void *members, iron_u32 index)
+{
+    return create_property_info(ctx, ((iron_runtime_property_t *const *)members)[index]);
+}
+
+static void *event_info_at(iron_exec_context_t *ctx, const void *members, iron_u32 index)
+{
+    return create_event_info(ctx, ((iron_runtime_event_t *const *)members)[index]);
+}
+
+static void *parameter_info_at(iron_exec_context_t *ctx, const void *members, iron_u32 index)
+{
+    return create_parameter_info(ctx, ((iron_runtime_param_t *const *)members)[index]);
+}
+
+/* Builds a managed array holding one reflection object per member. Every wrapper allocation can collect, so the array
+ * stays rooted by a handle until it is returned to managed code. */
+static iron_result_t create_reflection_array(iron_exec_context_t *ctx,
+                                             iron_well_known_type_t element_type_id,
+                                             const void *members,
+                                             iron_u32 count,
+                                             reflection_wrapper_factory_t factory,
+                                             void **out_array)
+{
+    iron_runtime_type_t *element_type;
+    iron_gc_handle_t *array_handle;
+    void *array;
+    iron_u32 index;
+
+    *out_array = NULL;
+    element_type = iron_domain_well_known_type(ctx->domain, element_type_id);
+    array = element_type ? iron_gc_alloc_array(ctx, element_type, count) : NULL;
+    array_handle = array ? iron_gc_handle_alloc(&ctx->gc, array, IRON_GC_HANDLE_NORMAL) : NULL;
+    if (!array_handle) {
+        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflection array");
+    }
+
+    for (index = 0; index < count; index++) {
+        void *wrapper;
+
+        wrapper = factory(ctx, members, index);
+        if (!wrapper) {
+            iron_gc_handle_free(&ctx->gc, array_handle);
+            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflection object");
+        }
+        set_reference_array_element(array, index, wrapper);
+    }
+
+    iron_gc_handle_free(&ctx->gc, array_handle);
+    *out_array = array;
+    return IRON_SUCCESS;
 }
 
 static iron_bool member_visibility_matches(iron_u16 attributes, iron_u32 binding_flags)
@@ -634,7 +700,7 @@ static iron_result_t collect_methods(iron_exec_context_t *ctx,
 {
     iron_runtime_type_t *current;
     iron_runtime_method_t **methods;
-    iron_runtime_type_t *array_element_type;
+    iron_result_t build_result;
     iron_u32 maximum_count;
     iron_u32 method_count;
     iron_u32 method_index;
@@ -677,30 +743,12 @@ static iron_result_t collect_methods(iron_exec_context_t *ctx,
         inherited = IRON_TRUE;
     }
 
-    array_element_type = iron_domain_find_type(ctx->domain, constructors ? "System.Reflection.ConstructorInfo" : "System.Reflection.MethodInfo");
-    array = array_element_type ? iron_gc_alloc_array(ctx, array_element_type, method_count) : NULL;
-    if (!array) {
-        if (methods) {
-            iron_free(ctx->allocator, methods, (iron_size)maximum_count * sizeof(iron_runtime_method_t *));
-        }
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflection method array");
-    }
-
-    for (method_index = 0; method_index < method_count; method_index++) {
-        void *method_info;
-
-        method_info = iron_reflection_create_method_info(ctx, methods[method_index]);
-        if (!method_info) {
-            if (methods) {
-                iron_free(ctx->allocator, methods, (iron_size)maximum_count * sizeof(iron_runtime_method_t *));
-            }
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflected method object");
-        }
-        set_reference_array_element(array, method_index, method_info);
-    }
-
+    build_result = create_reflection_array(ctx, constructors ? IRON_WELL_KNOWN_CONSTRUCTOR_INFO : IRON_WELL_KNOWN_METHOD_INFO, methods, method_count, method_info_at, &array);
     if (methods) {
         iron_free(ctx->allocator, methods, (iron_size)maximum_count * sizeof(iron_runtime_method_t *));
+    }
+    if (!IRON_RESULT_OK(build_result)) {
+        return build_result;
     }
     result->type = IRON_VAL_OBJ;
     result->value.obj = array;
@@ -754,7 +802,7 @@ iron_result_t icall_Type_GetFields(iron_exec_context_t *ctx, iron_stack_value_t 
     iron_runtime_type_t *type;
     iron_runtime_type_t *current;
     iron_runtime_field_t **fields;
-    iron_runtime_type_t *array_element_type;
+    iron_result_t build_result;
     iron_u32 binding_flags;
     iron_u32 maximum_count;
     iron_u32 field_count;
@@ -801,30 +849,12 @@ iron_result_t icall_Type_GetFields(iron_exec_context_t *ctx, iron_stack_value_t 
         inherited = IRON_TRUE;
     }
 
-    array_element_type = iron_domain_find_type(ctx->domain, "System.Reflection.FieldInfo");
-    array = array_element_type ? iron_gc_alloc_array(ctx, array_element_type, field_count) : NULL;
-    if (!array) {
-        if (fields) {
-            iron_free(ctx->allocator, fields, (iron_size)maximum_count * sizeof(iron_runtime_field_t *));
-        }
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflection field array");
-    }
-
-    for (field_index = 0; field_index < field_count; field_index++) {
-        void *field_info;
-
-        field_info = create_field_info(ctx, fields[field_index]);
-        if (!field_info) {
-            if (fields) {
-                iron_free(ctx->allocator, fields, (iron_size)maximum_count * sizeof(iron_runtime_field_t *));
-            }
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflected field object");
-        }
-        set_reference_array_element(array, field_index, field_info);
-    }
-
+    build_result = create_reflection_array(ctx, IRON_WELL_KNOWN_FIELD_INFO, fields, field_count, field_info_at, &array);
     if (fields) {
         iron_free(ctx->allocator, fields, (iron_size)maximum_count * sizeof(iron_runtime_field_t *));
+    }
+    if (!IRON_RESULT_OK(build_result)) {
+        return build_result;
     }
     result->type = IRON_VAL_OBJ;
     result->value.obj = array;
@@ -884,7 +914,7 @@ iron_result_t icall_Type_GetProperties(iron_exec_context_t *ctx, iron_stack_valu
     iron_runtime_type_t *type;
     iron_runtime_type_t *current;
     iron_runtime_property_t **properties;
-    iron_runtime_type_t *array_element_type;
+    iron_result_t build_result;
     iron_u32 binding_flags;
     iron_u32 maximum_count;
     iron_u32 property_count;
@@ -930,30 +960,12 @@ iron_result_t icall_Type_GetProperties(iron_exec_context_t *ctx, iron_stack_valu
         inherited = IRON_TRUE;
     }
 
-    array_element_type = iron_domain_find_type(ctx->domain, "System.Reflection.PropertyInfo");
-    array = array_element_type ? iron_gc_alloc_array(ctx, array_element_type, property_count) : NULL;
-    if (!array) {
-        if (properties) {
-            iron_free(ctx->allocator, properties, (iron_size)maximum_count * sizeof(iron_runtime_property_t *));
-        }
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflection property array");
-    }
-
-    for (property_index = 0; property_index < property_count; property_index++) {
-        void *property_info;
-
-        property_info = create_property_info(ctx, properties[property_index]);
-        if (!property_info) {
-            if (properties) {
-                iron_free(ctx->allocator, properties, (iron_size)maximum_count * sizeof(iron_runtime_property_t *));
-            }
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflected property object");
-        }
-        set_reference_array_element(array, property_index, property_info);
-    }
-
+    build_result = create_reflection_array(ctx, IRON_WELL_KNOWN_PROPERTY_INFO, properties, property_count, property_info_at, &array);
     if (properties) {
         iron_free(ctx->allocator, properties, (iron_size)maximum_count * sizeof(iron_runtime_property_t *));
+    }
+    if (!IRON_RESULT_OK(build_result)) {
+        return build_result;
     }
     result->type = IRON_VAL_OBJ;
     result->value.obj = array;
@@ -996,7 +1008,7 @@ iron_result_t icall_Type_GetEvents(iron_exec_context_t *ctx, iron_stack_value_t 
     iron_runtime_type_t *type;
     iron_runtime_type_t *current;
     iron_runtime_event_t **events;
-    iron_runtime_type_t *array_element_type;
+    iron_result_t build_result;
     iron_u32 binding_flags;
     iron_u32 maximum_count;
     iron_u32 event_count;
@@ -1041,30 +1053,12 @@ iron_result_t icall_Type_GetEvents(iron_exec_context_t *ctx, iron_stack_value_t 
         inherited = IRON_TRUE;
     }
 
-    array_element_type = iron_domain_find_type(ctx->domain, "System.Reflection.EventInfo");
-    array = array_element_type ? iron_gc_alloc_array(ctx, array_element_type, event_count) : NULL;
-    if (!array) {
-        if (events) {
-            iron_free(ctx->allocator, events, (iron_size)maximum_count * sizeof(iron_runtime_event_t *));
-        }
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflection event array");
-    }
-
-    for (event_index = 0; event_index < event_count; event_index++) {
-        void *event_info;
-
-        event_info = create_event_info(ctx, events[event_index]);
-        if (!event_info) {
-            if (events) {
-                iron_free(ctx->allocator, events, (iron_size)maximum_count * sizeof(iron_runtime_event_t *));
-            }
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflected event object");
-        }
-        set_reference_array_element(array, event_index, event_info);
-    }
-
+    build_result = create_reflection_array(ctx, IRON_WELL_KNOWN_EVENT_INFO, events, event_count, event_info_at, &array);
     if (events) {
         iron_free(ctx->allocator, events, (iron_size)maximum_count * sizeof(iron_runtime_event_t *));
+    }
+    if (!IRON_RESULT_OK(build_result)) {
+        return build_result;
     }
     result->type = IRON_VAL_OBJ;
     result->value.obj = array;
@@ -1100,7 +1094,7 @@ iron_result_t icall_Type_GetNestedTypes(iron_exec_context_t *ctx, iron_stack_val
         }
     }
 
-    array = iron_gc_alloc_array(ctx, ctx->domain->type_type, nested_count);
+    array = iron_gc_alloc_array(ctx, iron_domain_well_known_type(ctx->domain, IRON_WELL_KNOWN_TYPE), nested_count);
     if (!array) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the nested Type array");
     }
@@ -1380,10 +1374,9 @@ iron_result_t icall_RuntimeMethodInfo_MakeGenericMethod(iron_exec_context_t *ctx
 iron_result_t icall_RuntimeMethodInfo_GetParameters(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_runtime_method_t *method;
-    iron_runtime_type_t *parameter_info_type;
+    iron_result_t build_result;
     iron_result_t load_result;
     void *array;
-    iron_u32 parameter_index;
 
     method = get_method_info_argument(args, arg_count);
     if (!method || !result) {
@@ -1394,20 +1387,9 @@ iron_result_t icall_RuntimeMethodInfo_GetParameters(iron_exec_context_t *ctx, ir
         return load_result;
     }
 
-    parameter_info_type = iron_domain_find_type(ctx->domain, "System.Reflection.ParameterInfo");
-    array = parameter_info_type ? iron_gc_alloc_array(ctx, parameter_info_type, method->param_count) : NULL;
-    if (!array) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflected parameter array");
-    }
-
-    for (parameter_index = 0; parameter_index < method->param_count; parameter_index++) {
-        void *parameter_info;
-
-        parameter_info = create_parameter_info(ctx, method->params[parameter_index]);
-        if (!parameter_info) {
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a reflected parameter object");
-        }
-        set_reference_array_element(array, parameter_index, parameter_info);
+    build_result = create_reflection_array(ctx, IRON_WELL_KNOWN_PARAMETER_INFO, method->params, method->param_count, parameter_info_at, &array);
+    if (!IRON_RESULT_OK(build_result)) {
+        return build_result;
     }
 
     result->type = IRON_VAL_OBJ;
@@ -1474,12 +1456,8 @@ static void free_reflection_invoke_buffers(iron_exec_context_t *ctx,
 
     if (byref_storage) {
         for (parameter_index = 0; parameter_index < parameter_count; parameter_index++) {
-            if (byref_storage[parameter_index]) {
-                if (byref_handles && byref_handles[parameter_index]) {
-                    iron_gc_handle_free(&ctx->gc, byref_handles[parameter_index]);
-                } else {
-                    iron_free(ctx->allocator, byref_storage[parameter_index], iron_type_storage_size(byref_types[parameter_index]));
-                }
+            if (byref_handles && byref_handles[parameter_index]) {
+                iron_gc_handle_free(&ctx->gc, byref_handles[parameter_index]);
             }
         }
         iron_free(ctx->allocator, byref_storage, (iron_size)parameter_count * sizeof(void *));
@@ -1495,7 +1473,18 @@ static void free_reflection_invoke_buffers(iron_exec_context_t *ctx,
     }
 }
 
-iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+/* Keeps a managed value alive while native code allocates: the caller's evaluation stack is a GC root, and
+ * icall_RuntimeMethodInfo_Invoke drops everything pushed here when the invocation ends. */
+static void root_invoke_temporary(iron_thread_context_t *thread, const iron_stack_value_t *value)
+{
+    iron_stack_push(&thread->eval_stack, *value);
+}
+
+static iron_result_t invoke_reflected_method(iron_exec_context_t *ctx,
+                                             iron_thread_context_t *thread,
+                                             iron_stack_value_t *args,
+                                             iron_u32 arg_count,
+                                             iron_stack_value_t *result)
 {
     iron_runtime_method_t *method;
     iron_runtime_method_t *implementation;
@@ -1543,10 +1532,16 @@ iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stac
     is_static = (method->attrs & IRON_METHOD_STATIC) != 0;
     is_constructor = method->kind == IRON_METHOD_CONSTRUCTOR || (method->name && strcmp(method->name, ".ctor") == 0);
     if (is_constructor && !target) {
+        iron_stack_value_t target_value;
+
         target = iron_gc_alloc_object(&ctx->gc, method->declaring_type, method->declaring_type->instance_size);
         if (!target) {
             return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the reflected constructor target");
         }
+        memset(&target_value, 0, sizeof(target_value));
+        target_value.type = IRON_VAL_OBJ;
+        target_value.value.obj = target;
+        root_invoke_temporary(thread, &target_value);
     }
     if (!is_static) {
         if (!target) {
@@ -1619,13 +1614,18 @@ iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stac
                 }
                 byref_storage[parameter_index] = &byref_handles[parameter_index]->target;
             } else {
-                byref_storage[parameter_index] = iron_alloc(ctx->allocator, storage_size);
-                if (!byref_storage[parameter_index]) {
+                void *box;
+
+                /* A GC object, not native memory: the callee may store references into the value. */
+                root_invoke_temporary(thread, &initial_value);
+                box = iron_gc_alloc_object(&ctx->gc, parameter_type->element, storage_size);
+                byref_handles[parameter_index] = box ? iron_gc_handle_alloc(&ctx->gc, box, IRON_GC_HANDLE_NORMAL) : NULL;
+                if (!byref_handles[parameter_index]) {
                     free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
                     return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate reflection by-reference argument storage");
                 }
-                memset(byref_storage[parameter_index], 0, storage_size);
-                if (!iron_stack_value_store_to_storage(NULL, byref_storage[parameter_index], parameter_type->element, &initial_value)) {
+                byref_storage[parameter_index] = box;
+                if (!iron_stack_value_store_to_storage(box, box, parameter_type->element, &initial_value)) {
                     free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
                     return IRON_ERROR(IRON_ERR_INVALID_CAST, "Failed to initialize a reflection by-reference argument");
                 }
@@ -1639,6 +1639,7 @@ iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stac
                 free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
                 return operation_result;
             }
+            root_invoke_temporary(thread, &invoke_args[first_parameter + parameter_index]);
         }
     }
 
@@ -1659,6 +1660,7 @@ iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stac
         free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
         return operation_result;
     }
+    root_invoke_temporary(thread, &invoke_result);
 
     for (parameter_index = 0; parameter_index < method->param_count; parameter_index++) {
         if (byref_storage[parameter_index]) {
@@ -1690,6 +1692,23 @@ iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stac
 
     free_reflection_invoke_buffers(ctx, invoke_args, invoke_arg_count, byref_storage, byref_types, byref_handles, method->param_count);
     return IRON_SUCCESS;
+}
+
+iron_result_t icall_RuntimeMethodInfo_Invoke(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_thread_context_t *thread;
+    iron_result_t invocation;
+    iron_u32 root_base;
+
+    thread = ctx ? iron_exec_get_current_thread(ctx) : NULL;
+    if (!thread) {
+        return IRON_ERROR(IRON_ERR_INVALID_STATE, "MethodInfo.Invoke requires a managed thread");
+    }
+
+    root_base = thread->eval_stack.size;
+    invocation = invoke_reflected_method(ctx, thread, args, arg_count, result);
+    thread->eval_stack.size = root_base;
+    return invocation;
 }
 
 iron_result_t icall_RuntimeFieldInfo_get_Name(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
@@ -1725,11 +1744,11 @@ iron_result_t icall_RuntimeFieldInfo_get_FieldType(iron_exec_context_t *ctx, iro
 
     (void)ctx;
     field = get_field_info_argument(args, arg_count);
-    if (!field || !field->field_type || !result) {
+    if (!field || !iron_field_get_type(field) || !result) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "FieldInfo.FieldType requires a valid instance and result slot");
     }
     result->type = IRON_VAL_OBJ;
-    result->value.obj = field->field_type;
+    result->value.obj = iron_field_get_type(field);
     return IRON_SUCCESS;
 }
 
@@ -1816,7 +1835,7 @@ iron_result_t icall_RuntimeFieldInfo_GetValue(iron_exec_context_t *ctx, iron_sta
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "FieldInfo.GetValue requires a target and result slot");
     }
     field = get_field_info_argument(args, arg_count);
-    if (!field || !field->field_type) {
+    if (!field || !iron_field_get_type(field)) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid RuntimeFieldInfo instance");
     }
     if ((field->attrs & IRON_FIELD_LITERAL) != 0) {
@@ -1836,7 +1855,7 @@ iron_result_t icall_RuntimeFieldInfo_GetValue(iron_exec_context_t *ctx, iron_sta
         field_value.type = field->constant_type == IRON_TYPE_I8 || field->constant_type == IRON_TYPE_U8 ? IRON_VAL_I64 :
                            field->constant_type == IRON_TYPE_R4 ? IRON_VAL_F32 : field->constant_type == IRON_TYPE_R8 ? IRON_VAL_F64 : IRON_VAL_I32;
         field_value.value = field->constant_value;
-        return iron_stack_value_box(ctx, field->field_type, &field_value, &result->value.obj)
+        return iron_stack_value_box(ctx, iron_field_get_type(field), &field_value, &result->value.obj)
             ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to box a literal field value");
     }
 
@@ -1844,12 +1863,12 @@ iron_result_t icall_RuntimeFieldInfo_GetValue(iron_exec_context_t *ctx, iron_sta
     if (!IRON_RESULT_OK(address_result)) {
         return address_result;
     }
-    if (!iron_stack_value_load_from_storage(ctx, &field_value, address, field->field_type)) {
+    if (!iron_stack_value_load_from_storage(ctx, &field_value, address, iron_field_get_type(field))) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to materialize a reflected field value");
     }
 
     result->type = IRON_VAL_OBJ;
-    return iron_stack_value_box(ctx, field->field_type, &field_value, &result->value.obj)
+    return iron_stack_value_box(ctx, iron_field_get_type(field), &field_value, &result->value.obj)
         ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to box a reflected field value");
 }
 
@@ -1867,7 +1886,7 @@ iron_result_t icall_RuntimeFieldInfo_SetValue(iron_exec_context_t *ctx, iron_sta
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "FieldInfo.SetValue requires a target and value");
     }
     field = get_field_info_argument(args, arg_count);
-    if (!field || !field->field_type) {
+    if (!field || !iron_field_get_type(field)) {
         return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Invalid RuntimeFieldInfo instance");
     }
     if ((field->attrs & (IRON_FIELD_LITERAL | IRON_FIELD_INIT_ONLY)) != 0) {
@@ -1880,11 +1899,11 @@ iron_result_t icall_RuntimeFieldInfo_SetValue(iron_exec_context_t *ctx, iron_sta
     if (!IRON_RESULT_OK(operation_result)) {
         return operation_result;
     }
-    operation_result = managed_object_to_stack_value(ctx, value_object, field->field_type, IRON_TRUE, &field_value);
+    operation_result = managed_object_to_stack_value(ctx, value_object, iron_field_get_type(field), IRON_TRUE, &field_value);
     if (!IRON_RESULT_OK(operation_result)) {
         return operation_result;
     }
-    if (!iron_stack_value_store_to_storage((field->attrs & IRON_FIELD_STATIC) != 0 ? NULL : target, address, field->field_type, &field_value)) {
+    if (!iron_stack_value_store_to_storage((field->attrs & IRON_FIELD_STATIC) != 0 ? NULL : target, address, iron_field_get_type(field), &field_value)) {
         return IRON_ERROR(IRON_ERR_INVALID_CAST, "Failed to store a reflected field value");
     }
     return IRON_SUCCESS;
@@ -2079,9 +2098,8 @@ iron_result_t icall_RuntimePropertyInfo_GetSetMethod(iron_exec_context_t *ctx, i
 iron_result_t icall_RuntimePropertyInfo_GetIndexParameters(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     iron_runtime_property_t *property;
-    iron_runtime_type_t *parameter_info_type;
+    iron_result_t build_result;
     iron_result_t load_result;
-    iron_u32 parameter_index;
     void *array;
 
     property = get_property_info_argument(args, arg_count);
@@ -2093,20 +2111,9 @@ iron_result_t icall_RuntimePropertyInfo_GetIndexParameters(iron_exec_context_t *
         return load_result;
     }
 
-    parameter_info_type = iron_domain_find_type(ctx->domain, "System.Reflection.ParameterInfo");
-    array = parameter_info_type ? iron_gc_alloc_array(ctx, parameter_info_type, property->index_param_count) : NULL;
-    if (!array) {
-        return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate the property index parameter array");
-    }
-
-    for (parameter_index = 0; parameter_index < property->index_param_count; parameter_index++) {
-        void *parameter_info;
-
-        parameter_info = create_parameter_info(ctx, property->index_params[parameter_index]);
-        if (!parameter_info) {
-            return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to allocate a property index parameter object");
-        }
-        set_reference_array_element(array, parameter_index, parameter_info);
+    build_result = create_reflection_array(ctx, IRON_WELL_KNOWN_PARAMETER_INFO, property->index_params, property->index_param_count, parameter_info_at, &array);
+    if (!IRON_RESULT_OK(build_result)) {
+        return build_result;
     }
 
     result->type = IRON_VAL_OBJ;
@@ -2203,4 +2210,33 @@ iron_result_t icall_RuntimeEventInfo_GetRemoveMethod(iron_exec_context_t *ctx, i
 iron_result_t icall_RuntimeEventInfo_GetRaiseMethod(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
 {
     return return_event_accessor(ctx, args, arg_count, result, IRON_METHOD_EVENT_RAISE);
+}
+
+/* Delegate.GetMethodCore(): the reflection object of the delegate's _methodPtr (an iron_runtime_method_t). */
+iron_result_t icall_Delegate_GetMethodCore(iron_exec_context_t *ctx, iron_stack_value_t *args, iron_u32 arg_count, iron_stack_value_t *result)
+{
+    iron_runtime_field_t *method_field;
+    iron_runtime_method_t *method;
+    void *delegate_object;
+
+    if (!ctx || !args || arg_count < 1 || !result) {
+        return IRON_ERROR(IRON_ERR_INVALID_ARGUMENT, "Delegate.GetMethodCore requires a delegate");
+    }
+    delegate_object = iron_corlib_object_argument(&args[0]);
+    if (!delegate_object) {
+        return IRON_ERROR(IRON_ERR_NULL_REFERENCE, "Delegate.GetMethodCore received a null delegate");
+    }
+
+    method_field = iron_type_find_instance_field(iron_gc_get_type(delegate_object), "_methodPtr");
+    if (!method_field) {
+        return IRON_ERROR(IRON_ERR_FIELD_NOT_FOUND, "System.Delegate._methodPtr is unavailable");
+    }
+    memcpy(&method, (const iron_u8 *)delegate_object + method_field->offset, sizeof(method));
+    if (!method) {
+        return IRON_ERROR(IRON_ERR_INVALID_STATE, "The delegate has no target method");
+    }
+
+    result->type = IRON_VAL_OBJ;
+    result->value.obj = iron_reflection_create_method_info(ctx, method);
+    return result->value.obj ? IRON_SUCCESS : IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Failed to create the method reflection object");
 }

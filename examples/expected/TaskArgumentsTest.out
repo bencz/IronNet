@@ -1,0 +1,11 @@
+WhenAll empty ok
+WhenAll null ArgumentException: The tasks argument included a null value. (Parameter 'tasks')
+WhenAny empty ArgumentException: The tasks argument contains no tasks. (Parameter 'tasks')
+WhenAny null ArgumentException: The tasks argument included a null value. (Parameter 'tasks')
+WhenAllT null ArgumentException: The tasks argument included a null value. (Parameter 'tasks')
+WhenAnyT empty ArgumentException: The tasks argument contains no tasks. (Parameter 'tasks')
+WaitAll null ArgumentException: The tasks array included at least one null element. (Parameter 'tasks')
+WaitAny null ArgumentException: The tasks array included at least one null element. (Parameter 'tasks')
+-1
+WaitAny empty ok
+WaitAll arr null ArgumentNullException: Value cannot be null. (Parameter 'tasks')

@@ -1,0 +1,142 @@
+-- array
+[5,8,9,7][5,8,9,7][10,6,16,2,18,4,14][5,4,10,4,13,7,13]
+[50,30,80,90,70][6,4,2,10,8][-5,-3,-8,-1,-9,-2,-7]
+[8,1,9,2,7][5,3,8][3,8,1][8,1,9][5,3,8,1,9,2,7][][]
+[8,1,9,2,7][5,3,8][1,9,2,7][5,3,8]
+[7,2,9,1,8,3,5][5,3,8,1,9,2,7,10][0,5,3,8,1,9,2,7][5,3,8,1,9,2,7,4,4][-2,-1,5,3,8,1,9,2,7,11]
+5 8 7 2 8 0 7 4 7 0
+True True True True False 0 0 9 1
+[1,2,3,5,7,8,9][9,8,7,5,3,2,1][3,9,1,7,2,5,8][8,2,9,7,5,3,1][5,3,8,1,9,2,7][5,3,8,1,9,2,7]
+[2,0,1][5,3,8,1,9,2,7,20][3,1,2][5,8,9,7]
+[5a,3b,8c][5,5,8,8,1,2,2,7][0,1,2,3,4,5,6][505,495,303,297,808,792,101,99,909,891,202,198,707,693]
+[3,5,7] 1 1 5 [2,4] 7
+5381927 65 S5381927 True False [5,3,8,1,9,2,7][42]
+-- list
+[5,8,9,7][5,8,9,7][10,6,16,2,18,4,14][5,4,10,4,13,7,13]
+[50,30,80,90,70][6,4,2,10,8][-5,-3,-8,-1,-9,-2,-7]
+[8,1,9,2,7][5,3,8][3,8,1][8,1,9][5,3,8,1,9,2,7][][]
+[8,1,9,2,7][5,3,8][1,9,2,7][5,3,8]
+[7,2,9,1,8,3,5][5,3,8,1,9,2,7,10][0,5,3,8,1,9,2,7][5,3,8,1,9,2,7,4,4][-2,-1,5,3,8,1,9,2,7,11]
+5 8 7 2 8 0 7 4 7 0
+True True True True False 0 0 9 1
+[1,2,3,5,7,8,9][9,8,7,5,3,2,1][3,9,1,7,2,5,8][8,2,9,7,5,3,1][5,3,8,1,9,2,7][5,3,8,1,9,2,7]
+[2,0,1][5,3,8,1,9,2,7,20][3,1,2][5,8,9,7]
+[5a,3b,8c][5,5,8,8,1,2,2,7][0,1,2,3,4,5,6][505,495,303,297,808,792,101,99,909,891,202,198,707,693]
+[3,5,7] 1 1 5 [2,4] 7
+5381927 65 S5381927 True False [5,3,8,1,9,2,7][42]
+-- iterator
+[5,8,9,7][5,8,9,7][10,6,16,2,18,4,14][5,4,10,4,13,7,13]
+[50,30,80,90,70][6,4,2,10,8][-5,-3,-8,-1,-9,-2,-7]
+[8,1,9,2,7][5,3,8][3,8,1][8,1,9][5,3,8,1,9,2,7][][]
+[8,1,9,2,7][5,3,8][1,9,2,7][5,3,8]
+[7,2,9,1,8,3,5][5,3,8,1,9,2,7,10][0,5,3,8,1,9,2,7][5,3,8,1,9,2,7,4,4][-2,-1,5,3,8,1,9,2,7,11]
+5 8 7 2 8 0 7 4 7 0
+True True True True False 0 0 9 1
+[1,2,3,5,7,8,9][9,8,7,5,3,2,1][3,9,1,7,2,5,8][8,2,9,7,5,3,1][5,3,8,1,9,2,7][5,3,8,1,9,2,7]
+[2,0,1][5,3,8,1,9,2,7,20][3,1,2][5,8,9,7]
+[5a,3b,8c][5,5,8,8,1,2,2,7][0,1,2,3,4,5,6][505,495,303,297,808,792,101,99,909,891,202,198,707,693]
+[3,5,7] 1 1 5 [2,4] 7
+5381927 65 S5381927 True False [5,3,8,1,9,2,7][42]
+-- hash set
+[5,8,9,7][5,8,9,7][10,6,16,2,18,4,14][5,4,10,4,13,7,13]
+[50,30,80,90,70][6,4,2,10,8][-5,-3,-8,-1,-9,-2,-7]
+[8,1,9,2,7][5,3,8][3,8,1][8,1,9][5,3,8,1,9,2,7][][]
+[8,1,9,2,7][5,3,8][1,9,2,7][5,3,8]
+[7,2,9,1,8,3,5][5,3,8,1,9,2,7,10][0,5,3,8,1,9,2,7][5,3,8,1,9,2,7,4,4][-2,-1,5,3,8,1,9,2,7,11]
+5 8 7 2 8 0 7 4 7 0
+True True True True False 0 0 9 1
+[1,2,3,5,7,8,9][9,8,7,5,3,2,1][3,9,1,7,2,5,8][8,2,9,7,5,3,1][5,3,8,1,9,2,7][5,3,8,1,9,2,7]
+[2,0,1][5,3,8,1,9,2,7,20][3,1,2][5,8,9,7]
+[5a,3b,8c][5,5,8,8,1,2,2,7][0,1,2,3,4,5,6][505,495,303,297,808,792,101,99,909,891,202,198,707,693]
+[3,5,7] 1 1 5 [2,4] 7
+5381927 65 S5381927 True False [5,3,8,1,9,2,7][42]
+-- queue
+[5,8,9,7][5,8,9,7][10,6,16,2,18,4,14][5,4,10,4,13,7,13]
+[50,30,80,90,70][6,4,2,10,8][-5,-3,-8,-1,-9,-2,-7]
+[8,1,9,2,7][5,3,8][3,8,1][8,1,9][5,3,8,1,9,2,7][][]
+[8,1,9,2,7][5,3,8][1,9,2,7][5,3,8]
+[7,2,9,1,8,3,5][5,3,8,1,9,2,7,10][0,5,3,8,1,9,2,7][5,3,8,1,9,2,7,4,4][-2,-1,5,3,8,1,9,2,7,11]
+5 8 7 2 8 0 7 4 7 0
+True True True True False 0 0 9 1
+[1,2,3,5,7,8,9][9,8,7,5,3,2,1][3,9,1,7,2,5,8][8,2,9,7,5,3,1][5,3,8,1,9,2,7][5,3,8,1,9,2,7]
+[2,0,1][5,3,8,1,9,2,7,20][3,1,2][5,8,9,7]
+[5a,3b,8c][5,5,8,8,1,2,2,7][0,1,2,3,4,5,6][505,495,303,297,808,792,101,99,909,891,202,198,707,693]
+[3,5,7] 1 1 5 [2,4] 7
+5381927 65 S5381927 True False [5,3,8,1,9,2,7][42]
+-- empty and errors
+First: InvalidOperationException: Sequence contains no elements
+First pred: InvalidOperationException: Sequence contains no matching element
+Last: InvalidOperationException: Sequence contains no elements
+Last pred: InvalidOperationException: Sequence contains no matching element
+Single: InvalidOperationException: Sequence contains more than one element
+Single empty: InvalidOperationException: Sequence contains no elements
+Single pred many: InvalidOperationException: Sequence contains more than one matching element
+Single pred none: InvalidOperationException: Sequence contains no matching element
+SingleOrDefault many: InvalidOperationException: Sequence contains more than one element
+SingleOrDefault pred many: InvalidOperationException: Sequence contains more than one matching element
+ElementAt: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+ElementAt lazy: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'index')
+ElementAt list: ArgumentOutOfRangeException: Index was out of range. Must be non-negative and less than the size of the collection. (Parameter 'index')
+Aggregate empty: InvalidOperationException: Sequence contains no elements
+Min empty: InvalidOperationException: Sequence contains no elements
+Max empty: InvalidOperationException: Sequence contains no elements
+Average empty: InvalidOperationException: Sequence contains no elements
+Where null: ArgumentNullException: Value cannot be null. (Parameter 'source')
+Where null pred: ArgumentNullException: Value cannot be null. (Parameter 'predicate')
+Select null: ArgumentNullException: Value cannot be null. (Parameter 'selector')
+SelectMany null: ArgumentNullException: Value cannot be null. (Parameter 'selector')
+Zip null: ArgumentNullException: Value cannot be null. (Parameter 'second')
+Concat null: ArgumentNullException: Value cannot be null. (Parameter 'second')
+Join null: ArgumentNullException: Value cannot be null. (Parameter 'inner')
+GroupBy null: ArgumentNullException: Value cannot be null. (Parameter 'keySelector')
+ToDictionary null: ArgumentNullException: Value cannot be null. (Parameter 'keySelector')
+ToDictionary dup: ArgumentException: An item with the same key has already been added. Key: 1
+ToDictionary null key: ArgumentNullException: Value cannot be null. (Parameter 'key')
+OrderBy null: ArgumentNullException: Value cannot be null. (Parameter 'keySelector')
+ThenBy null: ArgumentNullException: Value cannot be null. (Parameter 'keySelector')
+Range neg: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'count')
+Range overflow: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'count')
+Repeat neg: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'count')
+Cast: InvalidCastException
+Cast boxed long: InvalidCastException
+Range: [3,4,5,6]
+Repeat: [x,x,x]
+Empty: []
+Range ops: [9,25,49]
+Range last: 25
+Repeat ops: [1,1,7,7,7]
+-- grouping and joins
+1: [ann,cid,fay] 3
+2: [bob,eve] 2
+3: [dan] 1
+[1=[ANN,CID,FAY],2=[BOB,EVE],3=[DAN]]
+[1:3,2:2,3:1]
+[1:anncidfay,2:bobeve,3:dan]
+[a,b,c,d,e,f]
+[a[a,A],B[B,b],c[c]]
+[a[a!,A!],B[B!,b!]]
+[a2,B2]
+[a2,B2]
+[annone,bobtwo,cidone,danfour,evetwo,fayone]
+[Aa,Aa,bB]
+[0:[],1:[ann,cid,fay],2:[bob,eve],3:[dan],4:[]]
+[A2,c0]
+3 [ann,cid,fay] [] True False [1,2,3]
+2 [x,X] [bob,eve] [1,1]
+[13,22,31]
+[30,31,32,33,34,35][ann,bob,cid,dan,eve,fay][a,B]1
+-- sets with comparers
+[apple,Apple,BANANA,banana,cherry][apple,BANANA,cherry][apple,BANANA,cherry,kiwi]
+[apple,cherry][apple,cherry]True
+True [Apple,BANANA,apple,banana,cherry][cherry,BANANA,banana,apple,Apple]
+[Apple,apple,BANANA,banana,cherry][apple,Apple,cherry,BANANA,banana]
+-- casts and types
+[1,3][two,six][Int32,String,Int32,Double,String][a,b]
+[p,q][p,q][p,q][1,2]
+[1,3][1,][][d]
+-- deferred execution
+[20,30,40]
+[4,3,2,1,0][0,4,3,2,1]
+True 20
+Collection was modified; enumeration operation may not execute.
+True [5,3,8,1,9,2,7][5,3,8,1,9,2,7]

@@ -1,0 +1,14 @@
+[] [Invariant Language (Invariant Country)] [Invariant Language (Invariant Country)] [Invariant Language (Invariant Country)]
+127 iv ivl IVL False True False [] True []
+True False True
+True [-] [+] [.] [,] 2 [¤] [NaN] [Infinity] [-Infinity] [%] 0 1 0 3
+Instance is read-only.
+False ~1.234,50 ~42 -1234.5
+True True
+Valid values are between 0 and 99, inclusive. (Parameter 'value')
+Actual value was 100.
+STRAßE É école Ÿ , True
+-1 0 2 True True 4
+CompareOption.Ordinal cannot be used with other options. (Parameter 'options')
+True -1 True True True
+0 1.5

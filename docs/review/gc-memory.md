@@ -1,0 +1,369 @@
+# IronNet review: gc-memory
+
+Scope: `src/gc/gc.c`, `include/iron/gc.h`, `src/core/memory.c`, `include/iron/memory.h`, `src/corlib/gc.c`, plus root
+registration and allocation sites in `src/runtime/exec.c`, the type loader (`src/runtime/statics.c`, `generics.c`,
+`constructed_types.c`), `src/runtime/monitor.c`, `src/corlib/*.c`. Method: code reading, C# probes on the prebuilt
+`build/review` binary, and scratch builds of an unmodified copy of the tree (clang ASan/UBSan, TSan, `-O3` release). The
+scratch copy had two env-gated additions in `gc.c` only: a working GC threshold override (the CLI option was not wired
+at the time) and an experimental fix used to validate C1. All timings are from the `-O3` build on x86-64.
+
+## 1. Summary
+
+The GC is a stop-the-world mark-sweep over a single linked list of `malloc`ed objects, serialized by a global
+interpreter lock. It does not scale to large heaps and is not memory-safe today.
+
+- **Rooting is by convention**: native code keeps managed references alive by leaving them on the evaluation stack, in a
+  GC handle, or by allocating without a collection; `--gc-stress` (a collection before every allocation, run on every
+  example by CTest) is what finds the places that forget.
+- **Marking cost**: the trigger adapts (the next collection waits until the heap is twice what survived, at least the
+  configured threshold), a marked reference is validated with one lookup in the `live_objects` hash map, and objects
+  and arrays that hold no references are not scanned. Every pointer, byref and typed-reference root and every pending
+  copy source still walks the whole object list, and marking recurses on the C stack.
+- **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with a 48-byte
+  header.
+- **Finalizers run inline inside the collector** on the allocating thread, in the middle of an instruction and under
+  the interrupted code's locks.
+- **Threading**: finished threads keep their contexts and `Thread` objects.
+- `memory.c`: dynamic-array data is misaligned for 8-byte elements on 32-bit targets (M2), and the interner ignores its
+  length argument (L1).
+
+Recommendation: replace `gc.c` rather than patch it (section 4). A handful of small fixes (section 5, step 1) make the
+current collector safe enough to keep developing against in the meantime.
+
+## 2. Findings
+
+### [medium] C2. Byref, typed-reference and ownerless pointer roots walk the whole object list
+- Category: performance. `gc.c` (`iron_gc_find_containing_object`), called by `gc_mark_stack_value` and
+  `gc_mark_roots`. CONFIRMED by reading.
+- An `IRON_VAL_PTR` value whose recorded owner (`iron_value_t.interior.owner`, set by `ldflda`, `ldelema` and pointer
+  arithmetic) still contains it is resolved in O(1) by `iron_gc_object_containing`. Every other pointer, every
+  `IRON_VAL_BYREF` and `IRON_VAL_TYPEDREF` value on an evaluation stack or in a frame's arguments and locals, and every
+  pending `iron_gc_alloc_copy` source, is resolved to its containing object by a linear walk of `all_objects`: a
+  collection costs O(such roots × objects).
+- What is in place: `iron_gc_collect` sets `next_collection_heap` to twice the heap left after the collection, at
+  least `config.threshold` (threshold 0, `--gc-stress`, still collects before every allocation); `gc_find_object_header`
+  validates a reference with one lookup in the `live_objects` hash map; `gc_type_has_references` (cached in
+  `iron_runtime_type_t.gc_reference_state`) lets `iron_gc_mark` skip objects and arrays that hold no references.
+  `examples/LargeLiveHeapTest.cs` allocates in a loop above a 1 MB live array.
+- Value-type fields and elements that may hold references are still walked field by field through the type's field
+  metadata (`gc_mark_value_fields`).
+- Fix: O(1) interior-pointer lookup (section 4.2) and a precomputed reference bitmap per type (section 4.1).
+
+### [high] H2. Finalizers run inline inside the collector on the allocating thread
+- Category: correctness/design. `gc.c:900-941`, `966-974`. CONFIRMED.
+- A finalizer runs via `iron_exec_method` on whichever thread happened to allocate, in the middle of an instruction.
+- Consequences by code reading: finalizers re-enter code under the interrupted thread's locks (monitors are
+  recursive, so a finalizer can mutate a collection mid-update); a finalizer exception is logged and swallowed (.NET
+  terminates); a blocking finalizer stalls the collection with `collection_in_progress` set.
+- Fix: finalization queue plus a dedicated finalizer thread (section 4.8).
+
+### [high] H3. Inherited finalizers are ignored
+- Category: correctness. `gc.c:880-898`. CONFIRMED.
+- `gc_find_finalizer` searches only the exact type's own methods. `class A { ~A(){} } class B : A {}`: `B` instances are
+  never finalized. Probe output shows `~A on C` and `~A on A` but no `~A on B`.
+- It also does a `strcmp` scan over the type's method table for every dead object in every collection, and treats any
+  non-static parameterless method named `Finalize` as a finalizer.
+- Fix: resolve the `Object.Finalize` vtable slot once at type load; cache a `has_finalizer` flag and method pointer on
+  the type; register finalizable objects at allocation.
+
+### [medium] H4. The execution lock is not a safepoint protocol
+- Category: concurrency. `exec_method.c` (`iron_exec_method`), `exec.c` (`iron_exec_yield_execution`). By reading.
+- One mutex serializes all managed execution and every collection. A thread hands it to a waiting thread after each
+  batch of `IRON_EXECUTION_QUANTUM` (4,096) instructions, in any frame (`examples/ThreadHandOverTest.cs`), and releases
+  it in `Sleep`, `Join`, monitor waits and console reads. There is no parallel execution and the hand-over is not FIFO
+  (threading-platform.md).
+- Fix: section 4.7 (cooperative safepoints at back-edges, calls and allocation slow paths; SAFE state around blocking
+  calls).
+
+### [high] H5. Finished threads keep their contexts; async work spawns one thread per continuation
+- Category: gc-safety (leak)/performance. `exec.c` (`iron_thread_destroy` is reached only from `iron_exec_destroy` and
+  one failure path), `gc.c` (`gc_mark_thread_roots`). CONFIRMED.
+- Each thread context stays in `ctx->threads` after the thread exits and keeps its `managed_thread` object alive. A
+  finished thread releases its start delegate, parameter, pending exception, evaluation stack and frame memory.
+- `Task.Run`, `Task.Yield` and continuations each use `new Thread` (`Task.cs`, `AsyncContinuation.cs`), so every await
+  that yields leaks a context.
+
+| Async probe (before the root clearing) | Result |
+|---|---|
+| 200 `await Task.Yield()` | 0.16 s |
+| 500 | 2.0 s, 35 MB RSS, 88% of samples in `iron_gc_mark` |
+| 1,000 | > 60 s (timeout) |
+
+- Fix: unregister the context when the thread stops; add a thread pool (section 4.9).
+
+### [high] H6. Recursive marking overflows the C stack
+- Category: memory-safety. `gc.c:604-661` (`iron_gc_mark`) with `gc_mark_value_fields` at `530-563`. CONFIRMED.
+- A 30,000-node singly linked list followed by `GC.Collect()` segfaults with a 1 MB stack (`ulimit -s 1024`, `-O3`). A
+  100,000-node list survives the 8 MB default, so the limit there is higher; small-stack platforms (musl threads, macOS
+  secondary threads) are the exposed ones.
+- Fix: explicit mark stack with overflow recovery (section 4.4).
+
+### [high] H8. Every value type on the eval stack or in a local is a separate GC object
+- Category: design/performance. `exec.c:2653-2731`, `2217-2232`; `iron_stack_value_t` at `types.h:537`. CONFIRMED.
+- `IRON_VAL_VALUETYPE` slots point at a heap blob with the full 48-byte header. Every `ldloc`, `ldfld`, `ldelem`, return
+  or `newobj` of a struct allocates.
+- `acc = acc.Add(one)` on an 8-byte struct allocates on every call, return and assignment, and each collection walks
+  the object list once for each byref `this` on the stack (C2).
+- This is also the root cause of the C3 `ldfld` bug and makes async state machines, enumerators, `KeyValuePair` and
+  `Nullable<T>` pathological.
+- Fix: inline value types in frame slots (section 4.3).
+
+### [high] H9. Heap limit is a fixed 256 MB
+- Category: correctness. `gc.h` (`IRON_GC_DEFAULT_CONFIG`). CONFIRMED.
+- `new byte[300000000]`, or 100 × `new byte[10000000]`, raises `OutOfMemoryException` where .NET succeeds. The host
+  offers no option for `max_heap_size` (embedders can set it in `iron_exec_config_t`). The exception object itself is
+  allocated, so it fails when not even it fits.
+- Fix: a default of unlimited or a fraction of physical memory, a host option, and a preallocated
+  `OutOfMemoryException`.
+
+### [high] H10. `System.Type` objects have no object header, but header macros are applied to them
+- Category: memory-safety. `monitor.c:44-46`, `326-336`; `gc.h` (`IRON_GC_HEADER`). CONFIRMED (ASan and gdb).
+- Type objects are raw `iron_runtime_type_t` descriptors. `lock (typeof(List<int>))` is a heap-buffer-overflow
+  (underflow) in `get_object_monitor`.
+- For TypeDef types (elements of the contiguous `assembly->types[]`), `IRON_GC_HEADER(B)->sync_block` aliases the
+  previous type's `type_initializer`. gdb at `iron_monitor_exit` for `lock(typeof(B))` shows both hold the same monitor
+  pointer, so the `.cctor` pointer of class `A` has been overwritten.
+- Because a Type object has no header, `iron_managed_reference_get_type` (`exec.c:2209-2219`) first looks every
+  reference up in the domain's `type_descriptors` hash map (`iron_domain_is_type_descriptor`, `domain.c`).
+  `callvirt` (`exec.c:4551`, `4574`), `ldvirtftn`, and `isinst`/`castclass` (through
+  `iron_managed_reference_is_assignable`) pay that lookup on every execution.
+- Fix: make `RuntimeType` a real managed object (header plus descriptor pointer) cached on the descriptor and rooted via
+  the statics list.
+
+### [medium] M2. Dynamic-array and pool alignment; 32-bit strict-alignment hazard
+- Category: portability. `memory.c:542-604` (dynamic arrays), `370-425` (pool), `88-99` (`sys_alloc`). By reading.
+- `iron_array_header_t` is three words (12 bytes on 32-bit), so `iron_array_create(T)` data for an 8-byte-aligned `T`
+  is misaligned there. The pool rounds its object size to the pointer size only. `sys_alloc` ignores `align` (no
+  caller asks for more than pointer alignment today).
+- The arena is not affected: it aligns the absolute address, block data starts at a 16-aligned offset, and a new block
+  reserves `align - 1` bytes of slack for C libraries whose `malloc` returns 8-aligned memory.
+- Fix: round the dynamic-array header up to 16 bytes and honour `align` in the system allocator (the pool goes away,
+  section 4.10).
+
+### [low] M3. Provisional layouts are recomputed at allocation
+- Category: performance/concurrency. `gc_alloc_object` (`gc.c`); `layout.c`.
+- An allocation reads `instance_size` of a loaded type. It lays the type out again only while the layout is
+  provisional: computed while a base or value-type field type was still loading (`layout_is_final`), or for a type
+  that has not loaded. That recomputation rewrites shared type metadata, safe only under the execution lock.
+- Static storage is laid out and allocated once, at the first static access (`iron_field_get_address`,
+  `compute_static_field_layout`); allocation does not touch it.
+- Fix: finish provisional layouts when the type they wait for completes, under a type-load lock.
+
+### [medium] M5. Object and array headers are oversized, and each object is zeroed two or three times
+- Category: performance. `gc.h` (`iron_gc_header_t`), `gc.c:14-21`, `gc.c:156-166`, `memory.c:94-97`, `exec.c:7304`.
+  CONFIRMED by reading (`sizeof(iron_gc_header_t)` is 48 on x86-64 per gdb).
+- Header is 48 bytes on 64-bit (type, flags, size, mark, next, sync_block). Arrays add a 40-byte payload header plus 8
+  per dimension, so an empty `int[0]` costs 96 bytes before malloc overhead; a boxed `int` costs 52.
+- Zeroing: `sys_alloc` memset, `iron_gc_alloc_object` memset, and `newobj` memset again.
+- Sweep takes the global `thread_lock` once per dead object (`gc.c:639` into `monitor.c:333`).
+- Fix: two-word header (section 4.1); zero once.
+
+### [low] L1. `memory.c` hash map, interner and string builder
+- Category: correctness/performance. `memory.c:775-1108`, `542-604`. Interner miss CONFIRMED by harness; the rest by
+  reading.
+- Hash map: no locking, although the type caches are shared (they are used under the execution lock).
+- `iron_intern(str, len)` hashes and compares with `strlen` and ignores `len`: interning `("abcdef", 3)` then
+  `("abcdefg", 3)` returns two different pointers, and a non-terminated input would be read out of bounds. Latent (only
+  `iron_intern_cstr` is called today).
+- `iron_array_create_`/`grow_` do not check `elem_size * capacity` for overflow. `iron_pool_t` is unused.
+
+### [low] L2. Dead or misleading GC API surface
+- Category: design. `gc.h`, `gc.c:592-611`, `995-1017`, `1039-1053`. By reading.
+- The pin flag (only `iron_gc_pin`, `iron_gc_unpin` and `iron_gc_is_pinned` touch it, and nothing calls them),
+  `initial_heap_size` (only logged) and the `scan_roots` hook are unused. Weak handle kinds exist but no managed API
+  reaches them.
+- `iron_gc_write_barrier*` are plain stores, and most heap writes (struct `memcpy`, `MemberwiseClone`, Interlocked)
+  bypass them, so they cannot serve as a real barrier.
+- `Object.GetHashCode` is the object address truncated to 32 bits (`corlib/object.c:72`): low bits are always zero and
+  it rules out any moving collector.
+- Debug stats underflow (`gc.c:998-1000` printed "Freed: 18446744073709550566 bytes").
+
+### [low] L3. Objects allocated during a collection are not traced by the second mark pass
+- Category: gc-safety. `gc.c` (`gc_alloc_object`, `iron_gc_collect`). By reading.
+- An object allocated while a collection runs (a finalizer allocating) gets the current mark, so the sweep keeps it.
+  The `gc_mark_roots` pass that follows the finalizers stops at that object because it is already marked, so the
+  objects it references are not traced. If a finalizer stores into it a reference to an object that nothing else marked,
+  that object is swept and the reference dangles.
+- The finalized object and everything it references are marked before its finalizer runs, and short weak handles are
+  cleared first, so today the only way for a finalizer to reach an unmarked object is a resurrection-tracking handle
+  (`IRON_GC_HANDLE_WEAK_TRACK`) created by an embedder through `iron_gc_handle_alloc`; the runtime creates none.
+- Fix: mark objects born during a collection as grey (queued for scanning) rather than black, or scan them in the
+  second pass.
+
+## 3. Missing features (verified absent)
+
+- **System.GC**: `CollectionCount`, `Collect(int, GCCollectionMode[, bool])`,
+  `AddMemoryPressure`/`RemoveMemoryPressure`, `GetGeneration(WeakReference)`, `TryStartNoGCRegion`/`EndNoGCRegion`,
+  full-GC notification APIs, `GCSettings`. `GC.cs` has only `Collect`, `Collect(int)`, `GetTotalMemory`,
+  `SuppressFinalize`, `ReRegisterForFinalize`, `KeepAlive`, `GetGeneration(object)`, `MaxGeneration`.
+- **Handles and weak references**: `GCHandle`/`GCHandleType` (including pinned and `AddrOfPinnedObject`),
+  `WeakReference`, `WeakReference<T>`, `ConditionalWeakTable<,>` (needs dependent handles).
+- **Finalization**: finalizer thread, inherited finalizers (H3), `CriticalFinalizerObject`/`SafeHandle` ordering.
+- **Statics**: `[ThreadStatic]` and `ThreadLocal<T>` (no thread-static storage and no roots for it).
+- **Strings**: literal interning, `String.Intern`, `String.IsInterned`.
+- **Runtime**: a host option for the heap size, memory statistics that include native overhead.
+
+## 4. Redesign recommendations
+
+Keep: the allocator vtable idea, the arena, the tagged eval-stack concept as a debugging aid, and the
+weak-short / finalize / weak-long ordering in `iron_gc_collect`. Rewrite: `gc.c` entirely, root registration, value-type
+representation in frames. Delete: `iron_pool_t`, the per-object `next` and `mark` words, the `all_objects` list.
+
+### 4.1 Object header (two words)
+```c
+typedef struct iron_object_header {
+    iron_method_table_t *mt;   /* low 2 bits free: used only inside STW phases */
+    iron_uword sync;           /* thin lock | hash code | inflated monitor index */
+} iron_object_header_t;        /* 16 bytes on 64-bit, 8 on 32-bit */
+```
+- `sync` layout (32 bits used on all targets): 2 state bits (unlocked / thin / hashed / inflated), then either a 16-bit
+  owner id plus 8-bit recursion count, a 26-bit hash, or an index into a monitor table. `Monitor.Enter` on an
+  uncontended object is one CAS; inflate on contention, `Wait`, or hash plus lock.
+- Hash codes come from a per-thread xorshift generator stored in the header, not from the address.
+- Arrays: `{header, u32 length, u32 pad-or-bounds-ref}`, data 8-aligned on every target. Multi-dimensional bounds follow
+  the length. Strings: `{header, i32 length, chars..., NUL}`.
+- `iron_method_table_t` carries a precomputed GC descriptor built once at layout time: `instance_size`, flags
+  (`NO_REFS`, `HAS_FINALIZER`, `ARRAY_OF_REFS`, `ARRAY_OF_STRUCTS`), and a reference bitmap (one bit per pointer-sized
+  word; inline `uintptr_t` when the object is at most 64 words, otherwise a pointer to a run list). The marker never
+  looks at field metadata.
+- Size and mark state leave the header: size comes from the size class or method table, marks from side bitmaps.
+
+### 4.2 Heap: non-moving, segregated size classes, thread-local allocation
+- Reserve the heap in 1 MB aligned chunks (`mmap`/`VirtualAlloc`; fallback `posix_memalign` or over-allocating
+  `malloc`). Each chunk is split into 64 KB blocks; a block holds one size class (16, 24, 32, 48, 64, 96, 128, ... 8 KB;
+  about 40 classes at 12.5% granularity).
+- Block header: size class, free list, mark bitmap, and a flag byte per chunk page for the card table.
+- Address to object in O(1): `chunk = p & ~(1MB-1)`; block index from the offset; object index by reciprocal multiply
+  with the class size. This one function replaces `gc_find_object_header` and `iron_gc_find_containing_object` and gives
+  precise validation of byrefs and native pointers.
+- Large objects (over 8 KB): page-granular spans in a large-object space, found through a two-level page map; freed
+  eagerly at sweep.
+- Thread-local allocation: each thread owns one current block per size class. Fast path:
+```c
+static IRON_INLINE void *iron_alloc_small(iron_thread_t *t, unsigned cls, iron_method_table_t *mt) {
+    void *p = t->free[cls];
+    if (IRON_UNLIKELY(!p)) return iron_alloc_slow(t, cls, mt);
+    t->free[cls] = *(void **)p; *(void **)p = NULL;     /* rest is already zero */
+    ((iron_object_header_t *)p)->mt = mt;
+    t->allocated += iron_class_size[cls];
+    return p;
+}
+```
+  Fresh blocks use bump allocation (`ptr += size; if (ptr > limit) slow`). Free cells are zeroed when swept, so
+  allocation never memsets. The slow path takes the heap lock, picks or lazily sweeps a block, and is the allocation
+  safepoint.
+- Why non-moving first: the interpreter and dozens of native call sites keep raw object pointers in C locals; pinning
+  and `fixed` become free; nothing depends on endianness or pointer tagging; it is plain C99 with a `malloc` fallback.
+
+### 4.3 Roots: precise frames, inline value types, handle scopes
+- Frames: replace `malloc`ed `iron_stack_value_t` arrays with one growable segmented stack per thread. A frame is `args
+  | locals | maxstack` slots, sized when the method is first prepared.
+- Value types are stored inline in consecutive slots (size known from the signature). Struct loads, stores and returns
+  become `memcpy` between slots with no allocation. This removes H8 and the C3 `ldfld` class of bug, and fixes H11
+  because depth is checked once per call.
+- Precision: per method, compute once a reference bitmap for args and locals (expanding struct field bitmaps). For the
+  operand stack keep a parallel one-byte tag array (ref / byref / non-ref) that the interpreter already maintains
+  logically; a verifier-derived stack map per call site and back-edge can replace it later.
+- Byrefs are tagged and resolved through the O(1) lookup in 4.2; byrefs to frame slots or statics are recognized by
+  address range and ignored.
+- Native code: shadow-stack handle scopes instead of heap handles.
+```c
+typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void **slots[1]; } iron_gc_frame_t;
+#define IRON_GC_ROOT2(thread, a, b)  /* declares a frame holding &a,&b and links it into thread->gc_frames */
+#define IRON_GC_UNROOT(thread)       /* pops it */
+```
+  Internal calls keep receiving their arguments as a pointer into the caller's evaluation stack, where they stay
+  rooted for the whole call.
+- Statics: allocate every type's static storage, including generic instantiations and per-thread statics, from a statics
+  arena whose blocks are registered with a reference bitmap. The marker walks that list instead of the type tables.
+- Handle table: chunked arrays per kind (strong, pinned, weak-short, weak-long, dependent) with a free list; `GCHandle`
+  is `(chunk, index)`. O(1) alloc and free; a mutex in the slow path only.
+
+### 4.4 Marking
+- Explicit mark stack (growable array). On allocation failure set an overflow flag and rescan marked-but-unscanned
+  blocks. Large reference arrays are pushed as `(array, start)` chunks of 1,024 elements to bound stack growth.
+- Scanning is bitmap-driven: `for (bits = mt->ref_bitmap; bits; bits &= bits - 1) push(field[ctz(bits)])`, with a
+  portable `ctz` fallback. `NO_REFS` objects are marked and never scanned.
+- Mark bits live in the block bitmap (one bit per minimum cell). Test-and-set is a plain store in stop-the-world mode
+  and an atomic OR when marking in parallel.
+- Parallel marking (optional, `IRON_GC_PARALLEL`): N helper threads with per-thread mark stacks and a shared overflow
+  queue under a mutex. That is portable; work-stealing deques are a later refinement.
+
+### 4.5 Sweeping and pacing
+- Lazy sweep: after marking, blocks are only flagged "needs sweep". The allocator's slow path sweeps a block of the
+  wanted class when it needs one, rebuilding the free list from the mark bitmap and zeroing freed cells. Fully empty
+  blocks return to the chunk pool.
+- Pacing: `next_gc = max(4 MB, live_after_mark × growth)` with growth 2.0 by default, scaled down as the configured
+  limit approaches. Large-object bytes count toward the budget. `GC.Collect()` forces a full cycle with an eager sweep.
+- OOM: on failure run a full collection, retry, then throw a preallocated `OutOfMemoryException` from every allocation
+  path.
+
+### 4.6 Generations: sticky mark bits first, nursery later
+- Phase A (no object movement): a minor collection keeps the mark bits from the previous cycle, so "old" means marked.
+  It traces only from roots plus dirty cards.
+- Write barrier for every reference store into the heap: `card_table[(uintptr_t)obj >> 9] = 1` (unconditional byte
+  store; the table is indexed relative to the chunk base, so it works on 32-bit and big-endian).
+- This needs all heap reference writes to go through three primitives: `iron_store_ref(obj, slot, v)`,
+  `iron_copy_struct(obj, dst, src, mt)`, `iron_array_copy_refs(...)`. That is a mechanical audit of `stfld`, `stelem`,
+  `stobj`, `cpobj`, `MemberwiseClone`, `Array.Copy`, `Interlocked.*` and the reflection setters.
+- Short-lived Task and continuation garbage is then reclaimed in time proportional to survivors plus dirty cards, not to
+  heap size.
+- Phase B (optional): a bump-pointer nursery with mostly-copying promotion; objects referenced from handle scopes or the
+  tag-ambiguous part of a frame are pinned in place. Only worth doing once all internal calls use handle scopes.
+
+### 4.7 Safepoints and thread suspension without signals
+- Per-thread `state` (RUNNING, SAFE, BLOCKED) and a global `safepoint_requested` flag, both accessed through the
+  existing `iron_atomic_*` wrappers.
+- The interpreter polls at backward branches, calls/returns and the allocation slow path, not per instruction: `if
+  (IRON_UNLIKELY(ctx->safepoint_requested)) iron_safepoint(thread);`.
+- Blocking internal calls (monitor wait, sleep, join, I/O) switch to SAFE before blocking and re-check on return. A SAFE
+  thread's frames are stable and can be scanned by the collector.
+- Stop-the-world: set the flag, wait on a condition variable until every thread is SAFE or parked, collect, broadcast.
+  Mutex, condvar and atomics only, so it works on Windows, POSIX and RTOS ports alike.
+- Stepping stone in place while runtime metadata is not thread-safe: one execution lock, handed to a waiting thread
+  after every 4,096 instructions in any frame. The polls above replace it once the collector can stop threads at
+  safepoints.
+
+### 4.8 Finalization and weak references
+- Objects whose method table has `HAS_FINALIZER` are appended to a finalizable list at allocation (chunked array;
+  `SuppressFinalize` and `ReRegisterForFinalize` toggle a header bit).
+- Collection order: mark from roots; clear short weak handles; move unmarked finalizable objects to the ready queue and
+  mark through them; resolve dependent handles to a fixpoint; clear long weak handles; sweep.
+- A dedicated finalizer thread drains the ready queue in managed code with its own exception policy.
+  `GC.WaitForPendingFinalizers` waits on a condition variable. No managed code ever runs inside the collector, which
+  removes C4 and H2 structurally.
+
+### 4.9 Async and Task workloads
+- Inline value types (4.3) keep `AsyncTaskMethodBuilder<T>` and the state-machine struct in the frame until the first
+  await that actually suspends; box once at that point.
+- Cache completed tasks in corlib: `Task.CompletedTask`, `Task<bool>` true/false, `Task<int>` for -1..9, `default(T)`
+  results.
+- Have the state-machine box implement the continuation interface so no `Action` delegate is allocated per await.
+- Replace thread-per-continuation with a fixed thread pool (global queue under a mutex first, per-worker deques later)
+  and release thread contexts on exit (H5).
+- With thread-local size-class free lists, a 32 to 96 byte Task or continuation costs a few instructions to allocate;
+  sticky-mark minor collections (4.6) reclaim it cheaply.
+- Pooling: `ValueTask` with a pooled `IValueTaskSource` for the common internal awaitables (`Task.Yield`, `Task.Delay`).
+
+### 4.10 `memory.c`
+- System allocator: use `calloc`, honour `align`.
+- Arena: use it for metadata and type descriptors instead of thousands of individual `malloc`s.
+- Hash map: length-aware string keys.
+- Delete the pool allocator.
+
+## 5. Suggested order of work
+
+1. **Safety patches in the current collector**: resolve finalizers through the base chain and cache them (H3).
+2. **Stop the quadratic behaviour**: O(1) interior-pointer lookup (C2), explicit mark stack (H6), finish provisional
+   layouts once (M3).
+3. **New heap**: two-word header, size-class blocks with side mark bitmaps, thread-local free lists, large-object space,
+   lazy sweep, pacing, managed OOM (4.1, 4.2, 4.5; H9, M5).
+4. **Frames and roots**: segmented per-thread stack with inline value types and reference maps, handle scopes for
+   internal calls, statics arena, real `RuntimeType` objects, handle table plus
+   `GCHandle`/`WeakReference`/`ConditionalWeakTable` (4.3; H8, H10, H11).
+5. **Finalizer thread and weak semantics** (4.8), string interning (M4), thread statics.
+6. **Safepoint protocol** replacing the batch hand-over of the execution lock (4.7), then the thread pool and async fast
+   paths (4.9).
+7. **Generational sticky-mark collection** with the card-marking barrier (4.6); parallel marking; optional nursery.
+8. **`memory.c` cleanup** (4.10) alongside steps 2 and 3, since the hash map and allocators sit under type loading and
+   the interner.
