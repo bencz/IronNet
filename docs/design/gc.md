@@ -1,15 +1,16 @@
 # The memory manager
 
-Status: **migration steps 1 to 4, 5a, 5b.1 and 5b.2 are implemented** (section 13): `src/gc/gc.c` scans objects
+Status: **migration steps 1 to 4, 5a, 5b and 5c are implemented** (section 13): `src/gc/gc.c` scans objects
 through per-type GC descriptors from an explicit mark stack and takes finalizers from the `Object.Finalize` vtable slot;
 statics are scanned from a registry of the types whose static data holds references, handles live in a chunked handle
 table (`src/gc/handles.c`), finalizers run on a finalizer thread (`src/gc/finalizer.c`, section 8), only `src/gc` reads
 the object header (section 3.1), the platform backends reserve, commit, decommit and release virtual memory (section
 4.1), and every object lives in the chunks of the heap (`src/gc/heap.c`): up to 8 KiB in the cells of small chunks,
 up to 256 KiB in page spans of paged chunks, larger ones in reservations of their own, all found in O(1) through the
-chunk map (sections 4.2 to 4.4, 4.6 and 4.7), with empty chunks given back to the system. Everything else is
-**planned**; the rest of today's collector is described in [review/gc-memory.md](../review/gc-memory.md) (48-byte
-headers with the mark in them). This is the design of Stage 3 of the [roadmap](../roadmap.md), items 1 to 4: the first
+chunk map (sections 4.2 to 4.4, 4.6 and 4.7), with empty chunks given back to the system; objects have the two-word
+header of section 3.1 and their marks are in side bitmaps (section 4.3). Everything else is **planned**; the rest of
+today's collector is described in [review/gc-memory.md](../review/gc-memory.md). This is the design of Stage 3 of the
+[roadmap](../roadmap.md), items 1 to 4: the first
 new collector, what it replaces, and the order in which it lands.
 It was reviewed twice; section 15 records the decisions of the reviews. When a part is implemented, the text
 describing it becomes the description of the code and loses the "planned" label.
@@ -66,48 +67,57 @@ offsets within 3% of word bitmaps for scanning.
 
 ### 3.1 Header
 
-Every object is preceded by a two-word header; an object reference points at the first byte after it, as today, so
-field offsets (`layout.c`) keep their arithmetic:
+Implemented (step 5c). Every object is preceded by a two-word header, `iron_gc_header_t` of `include/iron/gc.h`; an
+object reference points at the first byte after it, so field offsets (`layout.c`) keep their arithmetic:
 
 ```c
-typedef struct iron_object_header {
+typedef struct iron_gc_header {
     iron_runtime_type_t *type;   /* the exact type; NULL only in a free cell (section 4.3) */
     uintptr_t sync;              /* monitor pointer and flag bits (section 3.2) */
-} iron_object_header_t;          /* 16 bytes on 64-bit targets, 8 on 32-bit ones */
-_Static_assert(sizeof(iron_object_header_t) % 8 == 0, "payloads start 8-aligned");
+} iron_gc_header_t;              /* 16 bytes on 64-bit targets, 8 on 32-bit ones */
+_Static_assert(sizeof(iron_gc_header_t) % 8 == 0, "object payloads must start 8-aligned");   /* array_layout.h */
 ```
 
 - The payload starts 8-aligned on every target: cells are 8-aligned and the header size is a multiple of 8.
-- `size`, `mark`, `next` and `flags` of today's header (48 bytes on 64-bit, 24 on 32-bit) leave it. The size comes from
-  the type (`instance_size`) or, for arrays and strings, from the length; the mark is a bit in the block's bitmap
-  (section 4.3); the object list is replaced by the blocks themselves.
-- Readers go through the inline accessors of `gc.h` (`iron_gc_get_type`, `iron_gc_get_size`, and
-  `iron_gc_get_sync_block`/`iron_gc_set_sync_block` for the monitor); the type read stays a single load. Only `src/gc`
-  reads the header itself (step 4, implemented).
-- **`System.Type` objects** (finding H10) are today the loader's `iron_runtime_type_t` descriptors, which have no
-  header: the 48-byte header that `IRON_GC_HEADER` reads in front of one is the previous descriptor's memory, and a
-  two-word header there would be just as false. The monitor of a descriptor (`lock (typeof(T))` is legal) is already a
-  field of `iron_runtime_type_t` (implemented), and readers that may meet a `System.Type` test
-  `iron_domain_is_type_descriptor`, an inline pointer-set lookup, before they read a header. Before the header shrinks
-  (step 5c), either the managed `RuntimeType` of roadmap Stage 1 item 7 exists, so every reference has a heap header,
-  or every header accessor handles a reference outside the heap, which in a managed reference can only be a type
-  descriptor: `iron_gc_get_type` gives the well-known `System.Type` for it. Where a value is known to be a managed
-  reference (`iron_managed_reference_get_type`: `callvirt`, casts), the chunk-map test then replaces
-  `iron_domain_is_type_descriptor`.
+- An object always has a type: `iron_gc_alloc_object` refuses a NULL type, which marks a free cell.
+- The size comes from the type (`iron_gc_get_size`, out of line in `gc.c`): for an array, its elements' offset plus
+  length times element size (section 3.4); for a string (a type whose element type is `IRON_TYPE_STRING`), the larger
+  of 4 + 2 x length and the instance size; for anything else, the instance size. So an object is never allocated
+  before its type's layout is final (`iron_type_layout_is_final`, `layout.c`): `gc_alloc_object` computes it, and
+  refuses the allocation when it is still provisional, as a later layout could make the object larger than its cell.
+  A request above the instance size gets a cell that large (the old interpreter's `newobj` passes an instance size it
+  read before the layout became final, which can be the provisional, larger one); the object's size is still the
+  type's.
+- Readers go through the accessors of `gc.h` (`iron_gc_get_type`, inline and a single load, `iron_gc_get_size`, and
+  `iron_gc_get_sync_block`/`iron_gc_set_sync_block` for the monitor). Only `src/gc` reads the header itself.
+- **`System.Type` objects** (finding H10) are the loader's `iron_runtime_type_t` descriptors, which have no header:
+  what `IRON_GC_HEADER` reads in front of one is the previous descriptor's memory. The monitor of a descriptor
+  (`lock (typeof(T))` is legal) is a field of `iron_runtime_type_t`, and readers that may meet a `System.Type` test
+  `iron_domain_is_type_descriptor`, an inline pointer-set lookup, before they read a header; `iron_gc_get_size` reads
+  the type through the header, so it is never given one. Until the managed `RuntimeType` of roadmap Stage 1 item 7
+  gives every reference a heap header, that test stays. **Planned** (requested from the execution core and the corlib
+  engineer): where a value is known to be a managed reference (`iron_managed_reference_get_type` for `callvirt` and
+  casts, the monitor of `monitor.c`, `GC.SuppressFinalize` and `GC.ReRegisterForFinalize` in `src/corlib/gc.c`), the
+  chunk-map test `iron_gc_is_heap_object` replaces it.
   Where a pointer comes from managed code as a handle (`Type.GetTypeFromHandle` in `corlib/type.c`, and the handle
   checks of `array.c`, `runtime_helpers.c` and `reflection.c`), "outside the heap" does not prove "a type descriptor",
   so the exact registry test stays.
 
 ### 3.2 The sync word
 
-- Bit 0 is the `NO_FINALIZE` flag (`GC.SuppressFinalize`, section 8); bits 1 and 2 are reserved; the remaining bits
-  hold the object's monitor (`iron_object_monitor_t *`), or 0 before the object is first locked.
-  `monitor.c` then allocates monitors 8-aligned through the aligned allocator, not relying on the C library's
-  guarantee. Updates happen under the execution lock today; when it goes away (roadmap Stage 4) they become
-  compare-and-swap loops on the pointer-sized word, which every target has (no 64-bit atomics are needed on 32-bit
-  targets, m68k included).
-- The sweep calls `iron_monitor_destroy_object` only for a dead object that has a monitor: today it is called for every
-  dead object and takes `thread_lock` each time.
+Implemented (step 5c).
+
+- Bit 0 is the `NO_FINALIZE` flag (`IRON_GC_SYNC_NO_FINALIZE`, `GC.SuppressFinalize`, section 8); the other bits hold
+  the object's monitor (`iron_object_monitor_t *`), or 0 before the object is first locked. A monitor comes from
+  `iron_alloc`, whose system allocator (`src/core/memory.c`) returns `malloc` memory, aligned for every object type
+  and so at least 2-aligned on every target (m68k aligns 32-bit values to 2): bit 0 of its address is always free.
+  Bits 1 and 2 are reserved for the states below; using them needs monitors allocated 8-aligned by an allocator that
+  honors the alignment it is asked for, which the system allocator does not check today.
+- `iron_gc_set_sync_block` keeps the flag bits and `iron_gc_get_sync_block` masks them. Updates happen under the
+  execution lock (a monitor is attached under `thread_lock` as well); when that lock goes away (roadmap Stage 4) they
+  become compare-and-swap loops on the pointer-sized word, which every target has (no 64-bit atomics are needed on
+  32-bit targets, m68k included).
+- The sweep calls `iron_monitor_destroy_object`, which takes `thread_lock`, only for a dead object that has a monitor.
 - The thin lock and hash-code states of roadmap Stage 4 item 3 extend this word later; the collector reads only the
   flag and whether a monitor is present.
 - `Object.GetHashCode` stays the address: the collector never moves an object. Its low bits are always zero (cells are
@@ -268,12 +278,14 @@ the payload, rounded up to the class size.
   marker, the sweep and the lookups tell live objects from free cells without an allocation bitmap.
 - The bitmap is an array of `uintptr_t` addressed by cell index (`index / bits`, `index % bits`), so its meaning does
   not depend on the host's byte order.
-- Implemented (step 5b.1) with the header of today (48 bytes on 64-bit targets, 24 on 32-bit ones): the build has the
-  tables of its pointer width (`iron_gc_class_sizes` and `iron_gc_size_classes`), whose classes below the header size
-  are never used until step 5c; a block descriptor keeps the class, cell size, reciprocal, cell count, the count of
-  cells handed out from its start (the bump position) and the free list. Until step 5c a free cell is told by
-  `IRON_GC_FREE_CELL` in the header's flags (tests still allocate objects without a type) and is linked through the
-  header's `next` field, and marks stay in the header; the bitmap comes with the two-word header.
+- Implemented (steps 5b.1 and 5c): the build has the tables of its pointer width (`iron_gc_class_sizes` and
+  `iron_gc_size_classes`); a block descriptor keeps the class, cell size, reciprocal, cell count, the count of cells
+  handed out from its start (the bump position), the free list, and its mark bits. The bits of a chunk's 16 blocks
+  are one allocation of 8 KiB (64 KiB / 16 bytes, the smallest cell of either table, per block), made when the chunk
+  first holds cells and kept with its descriptor until its arena is released; a chunk that cannot get them is not
+  used for cells. Spans and large objects have one mark bit each (section 4.6). Marks are clear between collections:
+  the marker sets them (`iron_gc_heap_mark`, one chunk-map lookup that validates and marks) and the sweep clears them.
+  There is no thread ownership yet (section 4.5).
 - `iron_gc_heap_alloc` takes a cell from the class's current block (its free list, else its next cell never handed out);
   making another block current (`heap_next_block`) and allocating spans (`iron_gc_heap_alloc_span`) are kept out of
   line with `IRON_NOINLINE` (`iron/compiler.h`), so link-time inlining does not grow the allocation path with them.
@@ -302,15 +314,14 @@ Two lookups, both through the chunk map, replace `iron_gc_find_containing_object
   4. Paged chunk: the span that covers the page (`span_start[(address - base) >> 12]`); large chunk: the object of the
      span. The same end-pointer rule applies at span ends.
 
-Implemented (steps 5b.1 and 5b.2) as `iron_gc_heap_object_start` and `iron_gc_heap_object_at` in `src/gc/heap.c`,
-behind `gc_find_object_header`, `iron_gc_is_heap_object` and `iron_gc_find_containing_object`. The retry at
-`address - 1` accepts the last byte of a header, so the end pointer of an object with an empty payload (a 48-byte cell
-on 64-bit targets, which equals its start) finds it. `iron_gc_heap_object_start` locates the block from the header's
-last byte, so the payload of an empty object in the last cell of a block that its cells fill exactly (possible with the
-smaller header of step 5c) is found in its own block. In a paged chunk the span's start is one more load
-(`span_start`); a large object is at the base of its reservation, and every address of the reservation past its header
-belongs to it, up to the end of the reservation (the object's end pointer when it fills the reservation). A type
-descriptor fails the exact check, as it is not in the heap.
+Implemented (steps 5b.1 and 5b.2) as `iron_gc_heap_object_start` and `iron_gc_heap_object_at` in `src/gc/heap.c`, behind
+`gc_find_object_header`, `iron_gc_is_heap_object` and `iron_gc_find_containing_object`. The retry at `address - 1`
+accepts the last byte of a header, so the end pointer of an object with an empty payload (which equals its start) finds
+it. `iron_gc_heap_object_start` locates the block from the header's last byte, so the payload of an empty object in the
+last cell of a block that its cells fill exactly is found in its own block. In a paged chunk the span's start is one
+more load (`span_start`); a large object is at the base of its reservation, and every address of the reservation past
+its header belongs to it, up to the end of the reservation (the object's end pointer when it fills the reservation). A
+type descriptor fails the exact check, as it is not in the heap.
 
 `TEST(gc_heap_lookups)` checks, for 6,000 objects of exact-fit, padded and empty cells, of spans just above 8 KiB, of
 several pages, of exactly and just above 256 KiB, and of large objects of one and of more than three chunks, that every
@@ -379,8 +390,11 @@ Objects above 8 KiB (header included) are not in size classes:
 - Both are charged to the budget at their page-rounded size (4 KiB pages for spans, the system's pages for large
   objects) and freed as soon as a collection finds them dead: a span's pages return to its chunk, a large object's
   reservation is released.
-- Implemented (step 5b.2, `src/gc/heap.c`) with the header's generation mark until step 5c. Spans are placed first fit
-  in the paged chunks with enough free pages, or at the start of a new one. Committed memory reads as zero, so a paged
+- Implemented (steps 5b.2 and 5c, `src/gc/heap.c`). Spans are placed first fit in the first paged chunk whose longest
+  run of free pages is long enough, or at the start of a new one; the chunk keeps that length (`longest_free`, found
+  again by stepping over its spans after each placement and each sweep), so a chunk too fragmented for a request is
+  passed over with one comparison instead of a walk of its 256 pages. A paged chunk keeps one mark bit per page, set at
+  a span's first page; a large object's descriptor keeps its mark bit. Committed memory reads as zero, so a paged
   chunk records the first page never handed out since it was last zero, and a span clears only the bytes of its
   object below that page; a large object is never cleared. When a chunk, span or reservation cannot be had, the
   allocation runs a full collection and tries once more (section 7).
@@ -394,9 +408,10 @@ Objects above 8 KiB (header included) are not in size classes:
 - Lazy sweeping is adopted only if pause measurements on large heaps demand it.
 - Mark bits are cleared per block when it is swept. Nothing allocates managed objects during a collection
   (finalizers run on their own thread afterwards, section 8), so no block is born with marks to fix.
-- Implemented (step 5b.1, `iron_gc_heap_sweep`), with the header's generation mark instead of bitmaps until step 5c:
-  each block in use rebuilds its free list in address order, dead cells get `IRON_GC_FREE_CELL` and a NULL type, a
-  block with no live cell goes back to the empty blocks, and a block with free cells to its class's available list.
+- Implemented (steps 5b.1 and 5c, `iron_gc_heap_sweep`): each block in use rebuilds its free list in address order
+  from its mark bits and clears them, dead cells get a NULL type and are linked through their sync word, a block with
+  no live cell goes back to the empty blocks, and a block with free cells to its class's available list. A dead object
+  whose sync word holds a monitor gets `iron_monitor_destroy_object`.
   Dead spans and large objects are freed as section 4.6 says. A small or paged chunk left without a live object leaves
   the chunk map, and is retained or decommitted as section 4.1 says (step 5b.2).
 
@@ -537,8 +552,9 @@ dies (review/gc-memory.md H5).
 - **Out of memory**: when a chunk or span cannot be committed, or the limit would be exceeded, the allocator runs a
   full collection and retries once; then it throws an `OutOfMemoryException` preallocated per execution context at
   startup, so throwing it needs no allocation. Implemented: the collection and the one retry (`gc_alloc_object` for the
-  limit, `src/gc/heap.c` for chunks, spans and reservations); the exception is still allocated when it is thrown (H9).
-  `iron_gc_stats_t.committed_heap_size` holds the committed bytes (step 5b.2).
+  limit, `src/gc/heap.c` for chunks, spans and reservations, `TEST(gc_heap_retries_after_collecting)`); the exception
+  is still allocated when it is thrown (H9). `iron_gc_stats_t.committed_heap_size` holds the committed bytes (step
+  5b.2).
 - **Statistics**: `iron_gc_stats_t` gains the collection count, bytes allocated, bytes live after the last collection,
   committed bytes, and the total and longest pause (from `iron_platform_monotonic_milliseconds`). Byte counters are
   `iron_u64` on every target, updated under the execution lock today and under the heap lock (one named lock) once
@@ -688,15 +704,17 @@ updates this document and gc-memory.md, and reports benchmark numbers before and
 5. **The new heap**, in three changes:
    a. the platform functions of section 4.1 in both backends, with native tests. Done
       (`TEST(platform_virtual_memory)`; the Windows backend run under Wine only);
-   b. in two changes, keeping today's header fields and its generation mark:
+   b. in two changes, keeping the header fields of the time and its generation mark:
       1. arenas, the chunk map, size classes, small chunks of blocks with free lists, the eager sweep, and both lookups
          of section 4.4 for objects up to 8 KiB (`TEST(gc_heap_lookups)`); larger objects stay allocated one by one.
          Done (`src/gc/heap.c`, `src/gc/size_classes.c`);
       2. paged and large chunks, decommitting empty chunks beyond the retained ones; `all_objects` and `live_objects`
          deleted. Done (`TEST(gc_heap_returns_memory)`, `TEST(gc_heap_span_reuse)`);
-   c. after step 4 and H10 (managed `RuntimeType`, or accessors and the monitor rejecting non-heap references, section
-      3.1): the two-word header, with free cells told by a NULL type and marks in side bitmaps per block, and
-      `iron_domain_is_type_descriptor` replaced by the chunk map.
+   c. the two-word header, with free cells told by a NULL type and marks in side bitmaps per block, the size taken
+      from the type, and `iron_monitor_destroy_object` called only for objects with a monitor. Done
+      (`TEST(gc_header_words)`, `TEST(gc_heap_span_first_fit)`, `TEST(gc_heap_retries_after_collecting)`); replacing
+      `iron_domain_is_type_descriptor` by the chunk map where a value is known to be a managed reference (section
+      3.1) is requested from the execution core and the corlib engineer.
 6. **Thread-local allocation** (section 4.5) with `iron_gc_thread_t` on the thread context (execution core), the
    per-type allocation class, and the `_on(thread)` entry points used by the interpreters' allocation sites.
 7. **Precise IR roots**: the three-callback visitor (section 6.1), as IronIR translates methods with reference

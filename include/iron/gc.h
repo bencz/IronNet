@@ -15,23 +15,20 @@
 #include "forward.h"
 #include "memory.h"
 
-/* Flags of an object header */
-typedef enum iron_gc_flags {
-    IRON_GC_NO_FINALIZE  = 0x10,       /* GC.SuppressFinalize (gc.c) */
-    IRON_GC_FREE_CELL    = 0x20        /* a free cell of the heap, not an object (heap.c) */
-} iron_gc_flags_t;
-
-/* Header in front of every managed object; IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. Only src/gc
- * reads it; other code uses the accessors below (iron_gc_get_type, iron_gc_get_size, iron_gc_get_sync_block), so the
- * header can change (docs/design/gc.md section 3.1). */
+/* Header in front of every managed object (docs/design/gc.md section 3.1): two words, 8 bytes on 32-bit targets and 16
+ * on 64-bit ones, so payloads stay 8-aligned. IRON_GC_HEADER and IRON_GC_OBJECT convert between the two. Only src/gc
+ * reads it; other code uses the accessors below (iron_gc_get_type, iron_gc_get_size, iron_gc_get_sync_block).
+ * - type: the exact type; NULL only in a free cell of the heap, whose sync word then links the next free cell.
+ * - sync: IRON_GC_SYNC_NO_FINALIZE (GC.SuppressFinalize) in bit 0, and the object's monitor (monitor.c), or 0 before
+ *   the object is first locked, in the other bits. A monitor is allocated, so its address is even. Read and written
+ *   under the execution lock. */
 typedef struct iron_gc_header {
     iron_runtime_type_t *type;
-    iron_u32 flags;
-    iron_size size;                  /* payload size */
-    iron_u32 mark;                   /* collection generation that last marked it */
-    struct iron_gc_header *next;     /* allocation list */
-    void *sync_block;                /* object monitor, allocated on first use */
+    uintptr_t sync;
 } iron_gc_header_t;
+
+#define IRON_GC_SYNC_NO_FINALIZE ((uintptr_t)1)
+#define IRON_GC_SYNC_FLAGS IRON_GC_SYNC_NO_FINALIZE
 
 #define IRON_GC_HEADER(obj) (((iron_gc_header_t *)(obj)) - 1)
 #define IRON_GC_OBJECT(header) ((void *)((header) + 1))
@@ -42,21 +39,21 @@ static inline iron_runtime_type_t *iron_gc_get_type(const void *obj)
     return obj ? IRON_GC_HEADER(obj)->type : NULL;
 }
 
-/* The payload size of a managed object in bytes (the header excluded), or 0 for NULL. */
-static inline iron_size iron_gc_get_size(const void *obj)
-{
-    return obj ? IRON_GC_HEADER(obj)->size : 0;
-}
+/* The payload size of a managed object in bytes (the header excluded), or 0 for NULL: from the length for an array or
+ * a string, the type's instance size for anything else (gc.c). */
+IRON_API iron_size iron_gc_get_size(const void *obj);
 
-/* The monitor of obj (monitor.c), NULL before it is first locked; read and written under the context's thread_lock. */
+/* The monitor of obj (monitor.c), NULL before it is first locked; also written under the context's thread_lock. */
 static inline void *iron_gc_get_sync_block(const void *obj)
 {
-    return IRON_GC_HEADER(obj)->sync_block;
+    return (void *)(IRON_GC_HEADER(obj)->sync & ~IRON_GC_SYNC_FLAGS);
 }
 
 static inline void iron_gc_set_sync_block(void *obj, void *monitor)
 {
-    IRON_GC_HEADER(obj)->sync_block = monitor;
+    iron_gc_header_t *header = IRON_GC_HEADER(obj);
+
+    header->sync = (uintptr_t)monitor | (header->sync & IRON_GC_SYNC_FLAGS);
 }
 
 /* ============================================================================
@@ -166,7 +163,6 @@ typedef struct iron_gc {
     
     /* State */
     iron_bool collection_in_progress;
-    iron_u32 collection_generation;
     iron_gc_copy_source_t *copy_sources;    /* copies in progress, under the execution lock */
     iron_size next_collection_heap;         /* heap size that starts the next collection (adaptive trigger) */
     iron_bool allocation_failed;            /* an allocation ran out of memory; cleared by whoever reports it */
@@ -198,10 +194,9 @@ IRON_API iron_result_t iron_gc_init(iron_gc_t *gc,
 /* Shutdown GC */
 IRON_API void iron_gc_shutdown(iron_gc_t *gc);
 
-/* Allocate object */
-IRON_API void *iron_gc_alloc_object(iron_gc_t *gc, 
-                                     iron_runtime_type_t *type,
-                                     iron_size size);
+/* A zeroed object of type (never NULL: a NULL type marks a free cell) with size bytes of payload, at least the
+ * type's instance size unless type is an array; NULL when out of memory. */
+IRON_API void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size);
 
 /* Allocate an object of type and copy size bytes into it from source (zeroed when source is NULL). source may point
  * into storage whose owning object no longer has a root (a value popped from the evaluation stack): the object that

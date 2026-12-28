@@ -31,6 +31,10 @@ void iron_well_known_type_configure(iron_runtime_type_t *type);
  * a type that cannot be id; the type found must still be checked with iron_type_is_well_known. */
 iron_bool iron_well_known_type_has_name(iron_well_known_type_t id, const char *namespace_, const char *name);
 
+/* layout.c: whether the instance layout of type is final (it no longer changes); the collector allocates only types
+ * whose layout is, as it takes an object's size from its type. */
+iron_bool iron_type_layout_is_final(const iron_runtime_type_t *type);
+
 /* constructed_types.c */
 void iron_constructed_type_free(iron_domain_t *domain, iron_runtime_type_t *type);
 void iron_constructed_types_init(iron_domain_t *domain);

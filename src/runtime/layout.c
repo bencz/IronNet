@@ -55,10 +55,10 @@ iron_result_t iron_type_compute_layout(iron_runtime_type_t *type)
     return compute_instance_layout_guarded(type);
 }
 
-/* Whether the layout of a type another layout reads (a base class, a value-type field) is final: computed after the
- * type has loaded, or fixed by the corlib table for a primitive. A layout that reads one that is not final is computed
- * again at the next allocation (gc.c) and by every later layout that reads it. */
-static iron_bool layout_is_final(const iron_runtime_type_t *type)
+/* Whether the layout of a type is final: computed after the type has loaded, or fixed by the corlib table for a
+ * primitive. A layout that reads one that is not final (a base class, a value-type field) is computed again at the next
+ * allocation (gc.c) and by every later layout that reads it. */
+iron_bool iron_type_layout_is_final(const iron_runtime_type_t *type)
 {
     return type->layout_computed && (type->load_level == IRON_LOAD_COMPLETE || iron_element_type_is_primitive(type->element_type));
 }
@@ -110,7 +110,7 @@ static iron_result_t compute_instance_layout(iron_runtime_type_t *type)
 
         offset = type->base_type->instance_size;
         max_align = type->base_type->alignment;
-        provisional = !layout_is_final(type->base_type);
+        provisional = !iron_type_layout_is_final(type->base_type);
     }
     
     /* Compute field offsets */
@@ -129,7 +129,7 @@ static iron_result_t compute_instance_layout(iron_runtime_type_t *type)
             if (!IRON_RESULT_OK(field_layout_result)) {
                 return field_layout_result;
             }
-            provisional = provisional || !layout_is_final(field->field_type);
+            provisional = provisional || !iron_type_layout_is_final(field->field_type);
         }
 
         field_size = field->field_type ? (iron_u32)iron_type_storage_size(field->field_type) : field->size;

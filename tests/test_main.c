@@ -4,6 +4,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "iron/iron.h"
@@ -857,6 +858,77 @@ static iron_interp_result_t execute_control_flow_instruction(const iron_u8 *code
     return result;
 }
 
+/* Classes without fields whose instance size is a given payload size, one per size, for tests that allocate objects of
+ * chosen sizes: the collector takes an object's size from its type (design/gc.md section 3.1). */
+typedef struct test_blobs {
+    iron_exec_context_t *ctx;
+    iron_runtime_type_t **types;
+    iron_size count;
+} test_blobs_t;
+
+static iron_runtime_type_t *test_blob_type(test_blobs_t *blobs, iron_size size)
+{
+    iron_runtime_type_t **grown;
+    iron_runtime_type_t *type;
+    iron_size i;
+
+    for (i = 0; i < blobs->count; i++) {
+        if (blobs->types[i]->instance_size == size) {
+            return blobs->types[i];
+        }
+    }
+    if (size > UINT32_MAX) {
+        return NULL;
+    }
+    /* The list doubles when its count reaches a power of two. */
+    if ((blobs->count & (blobs->count - 1u)) == 0) {
+        grown = (iron_runtime_type_t **)realloc(blobs->types, (blobs->count ? 2 * blobs->count : 1) * sizeof(*grown));
+        if (!grown) {
+            return NULL;
+        }
+        blobs->types = grown;
+    }
+    type = (iron_runtime_type_t *)calloc(1, sizeof(*type));
+    if (!type) {
+        return NULL;
+    }
+    type->kind = IRON_KIND_CLASS;
+    type->name = "Blob";
+    type->instance_size = (iron_u32)size;
+    type->layout_computed = IRON_TRUE;
+    type->load_level = IRON_LOAD_COMPLETE;
+    blobs->types[blobs->count++] = type;
+    return type;
+}
+
+/* A zeroed object of payload size bytes; NULL when its type or the object cannot be had. */
+static void *test_blob_alloc(test_blobs_t *blobs, iron_size size)
+{
+    iron_runtime_type_t *type = test_blob_type(blobs, size);
+
+    return type ? iron_gc_alloc_object(&blobs->ctx->gc, type, size) : NULL;
+}
+
+static void *test_blob_copy(test_blobs_t *blobs, iron_size size, const void *source)
+{
+    iron_runtime_type_t *type = test_blob_type(blobs, size);
+
+    return type ? iron_gc_alloc_copy(&blobs->ctx->gc, type, size, source) : NULL;
+}
+
+/* Releases the types, after the context that allocated their objects is destroyed. */
+static void test_blobs_release(test_blobs_t *blobs, iron_domain_t *domain)
+{
+    iron_size i;
+
+    for (i = 0; i < blobs->count; i++) {
+        iron_gc_type_release(domain->allocator, blobs->types[i]);
+        free(blobs->types[i]);
+    }
+    free(blobs->types);
+    memset(blobs, 0, sizeof(*blobs));
+}
+
 /* Copies whose source has no root other than the pending copy: each copy reads from the previous, unrooted object,
  * and the last one from inside an object. Every allocation collects (threshold of one byte) and the heap limit is far
  * below the total allocated, so a copy that kept its source unrooted or did not collect fails here. */
@@ -866,6 +938,7 @@ TEST(gc_copy_collects_and_keeps_source)
     iron_domain_config_t domain_config;
     iron_exec_context_t *ctx;
     iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    test_blobs_t blobs;
     iron_u8 *object;
     iron_u8 *half;
     iron_u32 i;
@@ -879,17 +952,19 @@ TEST(gc_copy_collects_and_keeps_source)
     config.gc.max_heap_size = 64 * 1024;
     config.gc.threshold = 1;
     ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
 
-    object = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 64);
+    object = (iron_u8 *)test_blob_alloc(&blobs, 64);
     ASSERT(object != NULL);
     for (j = 0; j < 64; j++) {
         object[j] = (iron_u8)(j * 7 + 1);
     }
     for (i = 0; i < 5000 && object; i++) {
-        object = (iron_u8 *)iron_gc_alloc_copy(&ctx->gc, NULL, 64, object);
+        object = (iron_u8 *)test_blob_copy(&blobs, 64, object);
     }
     ASSERT(object != NULL);
-    half = (iron_u8 *)iron_gc_alloc_copy(&ctx->gc, NULL, 32, object + 32);
+    half = (iron_u8 *)test_blob_copy(&blobs, 32, object + 32);
     ASSERT(half != NULL);
     for (j = 0; j < 32 && intact; j++) {
         intact = half[j] == (iron_u8)((j + 32) * 7 + 1);
@@ -897,6 +972,7 @@ TEST(gc_copy_collects_and_keeps_source)
     ASSERT(intact);
 
     iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
     iron_domain_destroy(domain);
 }
 
@@ -943,6 +1019,7 @@ TEST(gc_heap_lookups)
     iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
     iron_exec_context_t *ctx;
     iron_domain_t *domain;
+    test_blobs_t blobs;
     iron_gc_handle_t *kept[3];
     iron_u8 *adjacent[3];
     iron_u8 *empty;
@@ -957,14 +1034,16 @@ TEST(gc_heap_lookups)
     ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
     config.gc.threshold = (iron_size)1 << 30;
     ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
 
     /* Three cells in a row of a class nothing else uses: the middle one dies, its neighbours are kept. */
     for (i = 0; i < 3; i++) {
-        adjacent[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, adjacent_cell - header);
+        adjacent[i] = (iron_u8 *)test_blob_alloc(&blobs, adjacent_cell - header);
         ASSERT(adjacent[i] != NULL);
     }
     ASSERT(adjacent[1] == adjacent[0] + adjacent_cell && adjacent[2] == adjacent[1] + adjacent_cell);
-    empty = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 0);
+    empty = (iron_u8 *)test_blob_alloc(&blobs, 0);
     ASSERT(empty != NULL);
     ASSERT(object_lookups_hold(&ctx->gc, empty, 0));
 
@@ -976,7 +1055,7 @@ TEST(gc_heap_lookups)
         if (i >= COUNT - span_count) {
             sizes[i] = spans[i - (COUNT - span_count)] - header;
         }
-        objects[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, sizes[i]);
+        objects[i] = (iron_u8 *)test_blob_alloc(&blobs, sizes[i]);
         ASSERT(objects[i] != NULL);
         extents[i] = ctx->gc.stats.current_heap_size - before - header;
         memset(objects[i], 0xA5, sizes[i]);
@@ -1012,7 +1091,7 @@ TEST(gc_heap_lookups)
     ASSERT(found);
 
     for (i = 2; i < COUNT && found; i++) {
-        iron_u8 *object = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, sizes[i]);
+        iron_u8 *object = (iron_u8 *)test_blob_alloc(&blobs, sizes[i]);
 
         ASSERT(object != NULL);
         for (k = 0; k < sizes[i] && found; k++) {
@@ -1030,12 +1109,13 @@ TEST(gc_heap_lookups)
     }
 
     iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
     iron_domain_destroy(domain);
 }
 
 /* The heap gives memory back: after a collection that finds tens of megabytes of cells, spans and large objects dead,
  * only the chunks of live objects and config.retained_chunks empty ones (1 MiB each, design/gc.md section 4.1) stay
- * committed, and the memory is used again by the next allocations. */
+ * committed, and the second round of the same allocations reuses that memory: it commits no more than the first. */
 TEST(gc_heap_returns_memory)
 {
     const iron_size chunk = (iron_size)1 << 20;
@@ -1043,8 +1123,10 @@ TEST(gc_heap_returns_memory)
     iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
     iron_exec_context_t *ctx;
     iron_domain_t *domain;
+    test_blobs_t blobs;
     iron_gc_handle_t *kept;
     iron_u8 *object;
+    iron_size committed[2];
     iron_size limit;
     int round;
     int i;
@@ -1055,30 +1137,36 @@ TEST(gc_heap_returns_memory)
     ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
     config.gc.threshold = (iron_size)1 << 30;
     ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
     limit = (ctx->gc.config.retained_chunks + 1) * chunk;
 
-    object = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 100);
+    object = (iron_u8 *)test_blob_alloc(&blobs, 100);
     ASSERT(object != NULL);
     kept = iron_gc_handle_alloc(&ctx->gc, object, IRON_GC_HANDLE_NORMAL);
     ASSERT(kept != NULL);
     for (round = 0; round < 2; round++) {
         for (i = 0; i < 40000; i++) {
-            ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, 1000) != NULL);
+            ASSERT(test_blob_alloc(&blobs, 1000) != NULL);
         }
         for (i = 0; i < 100; i++) {
-            ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, (iron_size)100 << 10) != NULL);
+            ASSERT(test_blob_alloc(&blobs, (iron_size)100 << 10) != NULL);
         }
         for (i = 0; i < 8; i++) {
-            ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, (iron_size)2 << 20) != NULL);
+            ASSERT(test_blob_alloc(&blobs, (iron_size)2 << 20) != NULL);
         }
-        ASSERT(ctx->gc.stats.committed_heap_size > 60 * chunk);
+        committed[round] = ctx->gc.stats.committed_heap_size;
+        ASSERT(committed[round] > 60 * chunk);
+        ASSERT_EQ(ctx->gc.stats.collection_count, (iron_u32)round);
         iron_gc_collect(&ctx->gc);
         ASSERT(ctx->gc.stats.committed_heap_size <= limit);
         ASSERT(iron_gc_is_heap_object(&ctx->gc, object));
     }
+    ASSERT_EQ(committed[1], committed[0]);
     iron_gc_handle_free(&ctx->gc, kept);
 
     iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
     iron_domain_destroy(domain);
 }
 
@@ -1093,6 +1181,7 @@ TEST(gc_heap_span_reuse)
     iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
     iron_exec_context_t *ctx;
     iron_domain_t *domain;
+    test_blobs_t blobs;
     iron_gc_handle_t *kept;
     iron_u8 *spans[3];
     iron_u8 *reused;
@@ -1107,9 +1196,11 @@ TEST(gc_heap_span_reuse)
     ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
     config.gc.threshold = (iron_size)1 << 30;
     ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
 
     for (i = 0; i < 3; i++) {
-        spans[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 10 * page - header);
+        spans[i] = (iron_u8 *)test_blob_alloc(&blobs, 10 * page - header);
         ASSERT(spans[i] != NULL);
         memset(spans[i], 0xA5, 10 * page - header);
     }
@@ -1119,13 +1210,13 @@ TEST(gc_heap_span_reuse)
     iron_gc_collect(&ctx->gc);
     ASSERT(iron_gc_is_heap_object(&ctx->gc, spans[0]) && !iron_gc_is_heap_object(&ctx->gc, spans[1]));
 
-    reused = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 25 * page - header);
+    reused = (iron_u8 *)test_blob_alloc(&blobs, 25 * page - header);
     ASSERT(reused == spans[1]);
     for (k = 0; k < 25 * page - header && zero; k++) {
         zero = reused[k] == 0;
     }
     ASSERT(zero);
-    fresh = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 10 * page - header);
+    fresh = (iron_u8 *)test_blob_alloc(&blobs, 10 * page - header);
     ASSERT(fresh == reused + 25 * page);
     for (k = 0; k < 10 * page - header && zero; k++) {
         zero = fresh[k] == 0;
@@ -1136,6 +1227,232 @@ TEST(gc_heap_span_reuse)
     iron_gc_handle_free(&ctx->gc, kept);
 
     iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
+    iron_domain_destroy(domain);
+}
+
+/* Spans are placed first fit, and the runs of free pages too short for a request are passed over: ten spans of ten
+ * pages, the odd ones dead, leave holes of ten pages and one run from the last dead span to the end of the chunk; a span
+ * of fifteen pages goes to that run, one of ten to the first hole, one of eleven after the fifteen (design/gc.md
+ * section 4.6). */
+TEST(gc_heap_span_first_fit)
+{
+    const iron_size header = sizeof(iron_gc_header_t);
+    const iron_size page = 4096;
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    test_blobs_t blobs;
+    iron_gc_handle_t *kept[5];
+    iron_u8 *spans[10];
+    iron_size i;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-first-fit";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
+
+    for (i = 0; i < 10; i++) {
+        spans[i] = (iron_u8 *)test_blob_alloc(&blobs, 10 * page - header);
+        ASSERT(spans[i] != NULL);
+        ASSERT(i == 0 || spans[i] == spans[i - 1] + 10 * page);
+        if (i % 2 == 0) {
+            kept[i / 2] = iron_gc_handle_alloc(&ctx->gc, spans[i], IRON_GC_HANDLE_NORMAL);
+            ASSERT(kept[i / 2] != NULL);
+        }
+    }
+    iron_gc_collect(&ctx->gc);
+    ASSERT(test_blob_alloc(&blobs, 15 * page - header) == spans[9]);
+    ASSERT(test_blob_alloc(&blobs, 10 * page - header) == spans[1]);
+    ASSERT(test_blob_alloc(&blobs, 11 * page - header) == spans[9] + 15 * page);
+    for (i = 0; i < 5; i++) {
+        iron_gc_handle_free(&ctx->gc, kept[i]);
+    }
+
+    iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
+    iron_domain_destroy(domain);
+}
+
+/* An allocator that fails the next fail_next allocations, then forwards to inner. */
+typedef struct test_failing_allocator {
+    iron_allocator_t base;
+    iron_allocator_t *inner;
+    iron_u32 fail_next;
+    iron_u32 failures;
+} test_failing_allocator_t;
+
+static void *test_failing_alloc(iron_allocator_t *self, iron_size size, iron_size align)
+{
+    test_failing_allocator_t *allocator = (test_failing_allocator_t *)self;
+
+    if (allocator->fail_next != 0) {
+        allocator->fail_next--;
+        allocator->failures++;
+        return NULL;
+    }
+    return allocator->inner->vt->alloc(allocator->inner, size, align);
+}
+
+static void *test_failing_realloc(iron_allocator_t *self, void *ptr, iron_size old_size, iron_size new_size, iron_size align)
+{
+    test_failing_allocator_t *allocator = (test_failing_allocator_t *)self;
+
+    return allocator->inner->vt->realloc(allocator->inner, ptr, old_size, new_size, align);
+}
+
+static void test_failing_free(iron_allocator_t *self, void *ptr, iron_size size)
+{
+    test_failing_allocator_t *allocator = (test_failing_allocator_t *)self;
+
+    allocator->inner->vt->free(allocator->inner, ptr, size);
+}
+
+static void test_failing_reset(iron_allocator_t *self)
+{
+    (void)self;
+}
+
+static const iron_allocator_vtable_t test_failing_vtable = {
+    test_failing_alloc, test_failing_realloc, test_failing_free, test_failing_reset, test_failing_reset
+};
+
+/* When the heap cannot get memory for an allocation, it collects and tries once more (design/gc.md section 7): for a
+ * large object whose descriptor cannot be allocated, and for a small chunk whose mark bits cannot be (the collection
+ * empties the chunk already used, which keeps its bits). Each time one allocation of the collector fails, one
+ * collection runs and the allocation succeeds. */
+TEST(gc_heap_retries_after_collecting)
+{
+    const iron_size large = (iron_size)300 << 10;
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    test_blobs_t blobs;
+    test_failing_allocator_t failing;
+    iron_u32 collections;
+    iron_u32 i;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-retry";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
+    memset(&failing, 0, sizeof(failing));
+    failing.base.vt = &test_failing_vtable;
+    failing.inner = ctx->gc.allocator;
+    ctx->gc.allocator = &failing.base;
+
+    ASSERT(test_blob_alloc(&blobs, 48) != NULL);
+    ASSERT(test_blob_alloc(&blobs, large) != NULL);
+    collections = ctx->gc.stats.collection_count;
+    failing.fail_next = 1;
+    ASSERT(test_blob_alloc(&blobs, large) != NULL);
+    ASSERT_EQ(failing.failures, 1u);
+    ASSERT_EQ(ctx->gc.stats.collection_count, collections + 1);
+
+    failing.fail_next = 1;
+    for (i = 0; i < 100000 && failing.failures < 2; i++) {
+        ASSERT(test_blob_alloc(&blobs, 48) != NULL);
+    }
+    ASSERT_EQ(failing.failures, 2u);
+    ASSERT_EQ(ctx->gc.stats.collection_count, collections + 2);
+    ASSERT(test_blob_alloc(&blobs, 48) != NULL);
+
+    ctx->gc.allocator = failing.inner;
+    iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
+    iron_domain_destroy(domain);
+}
+
+/* The two-word header (design/gc.md sections 3.1 and 3.2): an object needs a type; its size comes from the type, or
+ * from the length of an array or a string; the sync word holds the monitor and the NO_FINALIZE flag side by side; and
+ * the collection frees objects whose monitor was cleared without touching a monitor. */
+TEST(gc_header_words)
+{
+    static iron_runtime_type_t string_type, element_type;
+    static uintptr_t monitor_storage[4];
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    test_blobs_t blobs;
+    iron_u8 *object;
+    iron_u8 *text;
+    iron_u8 *array;
+    iron_u32 length;
+
+    ASSERT_EQ(sizeof(iron_gc_header_t), 2 * sizeof(void *));
+    memset(&string_type, 0, sizeof(string_type));
+    string_type.kind = IRON_KIND_CLASS;
+    string_type.element_type = IRON_TYPE_STRING;
+    string_type.instance_size = 8;
+    string_type.layout_computed = IRON_TRUE;
+    string_type.load_level = IRON_LOAD_COMPLETE;
+    memset(&element_type, 0, sizeof(element_type));
+    element_type.kind = IRON_KIND_VALUETYPE;
+    element_type.instance_size = 2;
+    element_type.layout_computed = IRON_TRUE;
+    element_type.load_level = IRON_LOAD_COMPLETE;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-header";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
+
+    ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, 32) == NULL);
+    ASSERT_EQ(iron_gc_get_size(NULL), 0u);
+    object = (iron_u8 *)test_blob_alloc(&blobs, 40);
+    ASSERT(object != NULL);
+    ASSERT(iron_gc_get_type(object) == test_blob_type(&blobs, 40));
+    ASSERT_EQ(iron_gc_get_size(object), 40u);
+
+    text = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, &string_type, sizeof(iron_u32) + 5 * sizeof(iron_u16));
+    ASSERT(text != NULL);
+    length = 5;
+    memcpy(text, &length, sizeof(length));
+    ASSERT_EQ(iron_gc_get_size(text), sizeof(iron_u32) + 5 * sizeof(iron_u16));
+    length = 1;
+    memcpy(text, &length, sizeof(length));
+    ASSERT_EQ(iron_gc_get_size(text), 8u);
+    array = (iron_u8 *)iron_gc_alloc_array_raw(&ctx->gc, &element_type, 2, 7);
+    ASSERT(array != NULL);
+    ASSERT_EQ(iron_gc_get_size(array), (iron_size)((iron_u8 *)iron_array_get_data(array) - array) + 14u);
+
+    iron_gc_suppress_finalize(object);
+    ASSERT(iron_gc_get_sync_block(object) == NULL);
+    iron_gc_set_sync_block(object, monitor_storage);
+    ASSERT(iron_gc_get_sync_block(object) == (void *)monitor_storage);
+    ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
+    ASSERT(iron_gc_reregister_finalize(&ctx->gc, object));
+    ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) == 0);
+    ASSERT(iron_gc_get_sync_block(object) == (void *)monitor_storage);
+    iron_gc_suppress_finalize(object);
+    iron_gc_set_sync_block(object, NULL);
+    ASSERT(iron_gc_get_sync_block(object) == NULL);
+    ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
+
+    iron_gc_collect(&ctx->gc);
+    ASSERT_EQ(ctx->gc.stats.object_count, 0u);
+    ASSERT(!iron_gc_is_heap_object(&ctx->gc, object) && !iron_gc_is_heap_object(&ctx->gc, text));
+    ASSERT(!iron_gc_is_heap_object(&ctx->gc, array));
+
+    iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
+    iron_gc_type_release(domain->allocator, &string_type);
+    iron_gc_type_release(domain->allocator, &element_type);
     iron_domain_destroy(domain);
 }
 
@@ -1206,6 +1523,7 @@ TEST(gc_handle_table)
     iron_gc_handle_t *pinned;
     iron_gc_handle_t *weak[6];
     iron_gc_handle_t *reused;
+    test_blobs_t blobs;
     uintptr_t freed_value;
     void *kept;
     void *held;
@@ -1217,6 +1535,8 @@ TEST(gc_handle_table)
     domain_config.base_path = ".";
     ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
     ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
 
     ASSERT(iron_gc_handle_from_value(&ctx->gc, 1) == NULL);
     for (i = 0; i < 600; i++) {
@@ -1250,17 +1570,17 @@ TEST(gc_handle_table)
         iron_gc_handle_free(&ctx->gc, handles[i]);
     }
 
-    kept = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+    kept = test_blob_alloc(&blobs, 32);
     ASSERT(kept != NULL);
     strong = iron_gc_handle_alloc(&ctx->gc, NULL, IRON_GC_HANDLE_NORMAL);
     ASSERT(strong != NULL);
     *iron_gc_handle_target_slot(strong) = kept;
     ASSERT(iron_gc_handle_get_target(strong) == kept);
-    held = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+    held = test_blob_alloc(&blobs, 32);
     pinned = iron_gc_handle_alloc(&ctx->gc, held, IRON_GC_HANDLE_PINNED);
     ASSERT(held != NULL && pinned != NULL);
     ASSERT_EQ(iron_gc_handle_get_type(&ctx->gc, pinned), IRON_GC_HANDLE_PINNED);
-    dead = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+    dead = test_blob_alloc(&blobs, 32);
     ASSERT(dead != NULL);
     weak[0] = iron_gc_handle_alloc(&ctx->gc, kept, IRON_GC_HANDLE_WEAK);
     weak[1] = iron_gc_handle_alloc(&ctx->gc, held, IRON_GC_HANDLE_WEAK_TRACK);
@@ -1289,6 +1609,7 @@ TEST(gc_handle_table)
     ASSERT_EQ(ctx->gc.stats.object_count, 0u);
 
     iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
     iron_domain_destroy(domain);
 }
 
@@ -1328,6 +1649,7 @@ TEST(gc_root_visitor_reports)
     iron_exec_context_t *ctx;
     iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
     test_visitor_roots_t roots;
+    test_blobs_t blobs;
     iron_gc_handle_t *weak[5];
     void *objects[5];
     void *value_storage[2];
@@ -1352,10 +1674,12 @@ TEST(gc_root_visitor_reports)
     domain_config.base_path = ".";
     ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
     ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
 
     for (pass = 0; pass < 2; pass++) {
         for (i = 0; i < 5; i++) {
-            objects[i] = iron_gc_alloc_object(&ctx->gc, NULL, 32);
+            objects[i] = test_blob_alloc(&blobs, 32);
             ASSERT(objects[i] != NULL);
             weak[i] = iron_gc_handle_alloc(&ctx->gc, objects[i], IRON_GC_HANDLE_WEAK);
             ASSERT(weak[i] != NULL);
@@ -1389,6 +1713,7 @@ TEST(gc_root_visitor_reports)
     }
     iron_gc_type_release(iron_system_allocator(), &ref_struct);
     iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
     iron_domain_destroy(domain);
 }
 
@@ -1713,6 +2038,9 @@ int main(void)
     RUN_TEST(gc_heap_lookups);
     RUN_TEST(gc_heap_returns_memory);
     RUN_TEST(gc_heap_span_reuse);
+    RUN_TEST(gc_heap_span_first_fit);
+    RUN_TEST(gc_heap_retries_after_collecting);
+    RUN_TEST(gc_header_words);
     RUN_TEST(gc_marks_deep_chain);
     RUN_TEST(gc_handle_table);
     RUN_TEST(gc_type_contains_references);

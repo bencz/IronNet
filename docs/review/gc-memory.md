@@ -10,8 +10,9 @@ at the time) and an experimental fix used to validate C1. All timings are from t
 ## 1. Summary
 
 The GC is a stop-the-world mark-sweep, serialized by a global interpreter lock, over a chunked heap
-([design/gc.md](../design/gc.md) steps 5b.1 and 5b.2): objects up to 8 KiB in size-class cells, up to 256 KiB in page
-spans, larger ones in reservations of their own. It does not scale to large heaps and is not memory-safe today.
+([design/gc.md](../design/gc.md) steps 5b and 5c): objects up to 8 KiB in size-class cells, up to 256 KiB in page
+spans, larger ones in reservations of their own, each behind a two-word header, with marks in side bitmaps. It does
+not scale to large heaps and is not memory-safe today.
 
 - **Rooting is by convention**: native code keeps managed references alive by leaving them on the evaluation stack, in a
   GC handle, or by allocating without a collection; `--gc-stress` (a collection before every allocation, run on every
@@ -21,7 +22,7 @@ spans, larger ones in reservations of their own. It does not scale to large heap
   references are not scanned. A pointer, byref or typed-reference root or a pending copy source is resolved in O(1)
   through the chunk map. Marking is iterative and scans objects through per-type GC
   descriptors; finalizers come from the `Object.Finalize` vtable slot ([design/gc.md](../design/gc.md), step 1).
-- **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with a 48-byte
+- **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with an object
   header.
 - **Finalizers run on a finalizer thread** after the collection ([design/gc.md](../design/gc.md) section 8); no
   managed code runs inside the collector.
@@ -58,8 +59,8 @@ current collector safe enough to keep developing against in the meantime.
 
 ### [high] H8. Every value type on the eval stack or in a local is a separate GC object
 - Category: design/performance. `exec.c:2653-2731`, `2217-2232`; `iron_stack_value_t` at `types.h:537`. CONFIRMED.
-- `IRON_VAL_VALUETYPE` slots point at a heap blob with the full 48-byte header. Every `ldloc`, `ldfld`, `ldelem`, return
-  or `newobj` of a struct allocates.
+- `IRON_VAL_VALUETYPE` slots point at a heap object with its own header. Every `ldloc`, `ldfld`, `ldelem`, return or
+  `newobj` of a struct allocates.
 - `acc = acc.Add(one)` on an 8-byte struct allocates on every call, return and assignment.
 - This is also the root cause of the C3 `ldfld` bug and makes async state machines, enumerators, `KeyValuePair` and
   `Nullable<T>` pathological.
@@ -86,8 +87,13 @@ current collector safe enough to keep developing against in the meantime.
 - The descriptor test is an inline lookup in a pointer set (`iron_pointer_set_t`, at most half full), about 20
   instructions per test; a `lock` on an ordinary object pays it on every monitor call (+0.9% on a loop of 200,000
   `lock` statements, Release, callgrind).
-- Fix: make `RuntimeType` a real managed object (header plus descriptor pointer) cached on the descriptor, or, after the
-  new heap, test "outside the heap" with the chunk map (design/gc.md section 3.1).
+- `iron_gc_get_size` reads the type through the header (step 5c), so given a descriptor it would follow a pointer
+  read from the previous descriptor's memory. `Object.MemberwiseClone` gets `this`, and reflection can make that a
+  descriptor (`MemberwiseClone` invoked on `typeof(int)`), which crashes as it did before step 5c, when the allocation
+  read the same pointer; no corlib `Type` code calls it.
+- Fix: make `RuntimeType` a real managed object (header plus descriptor pointer) cached on the descriptor, or test
+  "outside the heap" with the chunk map (`iron_gc_is_heap_object`) where a value is known to be a managed reference
+  (design/gc.md section 3.1; requested from the execution core and the corlib engineer).
 
 ### [medium] M2. Dynamic-array and pool alignment; 32-bit strict-alignment hazard
 - Category: portability. `memory.c:542-604` (dynamic arrays), `370-425` (pool), `88-99` (`sys_alloc`). By reading.
@@ -108,14 +114,16 @@ current collector safe enough to keep developing against in the meantime.
   `compute_static_field_layout`); allocation does not touch it.
 - Fix: finish provisional layouts when the type they wait for completes, under a type-load lock.
 
-### [medium] M5. Object and array headers are oversized, and each object is zeroed two or three times
-- Category: performance. `gc.h` (`iron_gc_header_t`), `gc.c:14-21`, `gc.c:156-166`, `memory.c:94-97`, `exec.c:7304`.
-  CONFIRMED by reading (`sizeof(iron_gc_header_t)` is 48 on x86-64 per gdb).
-- Header is 48 bytes on 64-bit (type, flags, size, mark, next, sync_block). Arrays add a 40-byte payload header plus 8
-  per dimension, so an empty `int[0]` costs 96 bytes before malloc overhead; a boxed `int` costs 52.
-- Zeroing: `sys_alloc` memset, `iron_gc_alloc_object` memset, and `newobj` memset again.
-- Sweep takes the global `thread_lock` once per dead object (`gc.c:639` into `monitor.c:333`).
-- Fix: two-word header (section 4.1); zero once.
+### [low] M5. Array payload headers are large, and `newobj` clears objects twice
+- Category: performance. `src/gc/array_layout.h` (`iron_array_payload_t`), `exec.c` (`newobj`). By reading.
+- The object header is two words since step 5c (16 bytes on 64-bit targets, 8 on 32-bit ones; a boxed `int` takes a
+  24-byte cell on 64-bit targets), and the sweep takes `thread_lock` only for a dead object that has a monitor.
+- Arrays add a 40-byte payload header (24 bytes on 32-bit targets) plus 8 per dimension, so an empty `int[0]` takes a
+  64-byte cell on 64-bit targets.
+- Zeroing: the heap hands out cleared memory (memory never handed out since it was committed is not cleared again);
+  the old interpreter's `newobj` clears the object once more.
+- Fix: the array layout of design/gc.md section 3.4 when the corlib's mirror is revised; no second clear in `newobj`
+  (execution core).
 
 ### [low] L1. `memory.c` hash map, interner and string builder
 - Category: correctness/performance. `memory.c:775-1108`, `542-604`. Interner miss CONFIRMED by harness; the rest by
@@ -319,7 +327,7 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
    the interner.
 
 The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 4,
-5a, 5b.1 and 5b.2 implemented).
+5a, 5b and 5c implemented).
 
 ## 6. Measured costs
 
@@ -423,3 +431,25 @@ them out of line. Objects above 8 KiB no longer cost a `malloc`, a clearing `mem
 set insertion (`Strings`). A collection walks the arenas' chunk descriptors and the list of large objects instead of the
 list of objects above 8 KiB (`Collections` +1.1%). `Structs` pays the clearing of the first arena's 64 chunk
 descriptors once.
+
+Step 5c (two-word header, free cells told by a NULL type, marks in side bitmaps, the size taken from the type,
+`iron_monitor_destroy_object` called only for objects with a monitor), measured the same way against a build of the
+tree before it. Outputs equal the expected ones:
+
+| Benchmark | Instructions before | after | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Allocation` | 310.3 M | 257.6 M (-17.0%) | 74.2 M (80) | 23.3 M (37) | 74.4 M | 73.0 M (-1.8%) |
+| `Collections` | 1,601.0 M | 1,584.7 M (-1.0%) | 22.5 M (18) | 6.1 M (9) | 28.4 M | 28.9 M (+1.8%) |
+| `Structs` | 254.9 M | 254.9 M (0%) | | | | |
+| `Strings` | 620.2 M | 619.1 M (-0.2%) | | | | |
+
+The counts in parentheses are collections. Before the step, `iron_monitor_destroy_object` ran for every dead object,
+taking `thread_lock` each time: 50.4 M instructions for 592,698 dead objects in `Allocation` (85 each), 16.4 M in
+`Collections`; now no benchmark has a dead object with a monitor, so it never runs. The smaller header halves the
+number of collections; a collection of `Allocation` costs 629 K instructions instead of 927 K.
+
+The review of step 5b.2 asked for a bound on placing spans: the first fit walked the 256 pages of every paged chunk
+with enough free pages. A program that leaves 50 paged chunks with 130 free pages each, in runs of 3, before the one
+chunk with room, then allocates 600 spans of 40 pages (one collection after each 6), measured with callgrind on the
+allocations only: placing a span cost 41.5 K instructions and costs 2.1 K now, as the chunks too fragmented are passed
+over by their longest free run. Clearing the reused pages (164 K instructions per span) is unchanged.

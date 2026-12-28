@@ -9,6 +9,7 @@
 #include "iron/types.h"
 #include "iron/debug.h"
 #include "../runtime/exec_internal.h"
+#include "../runtime/loader.h"
 #include "array_layout.h"
 #include "gc_internal.h"
 #include "heap.h"
@@ -68,7 +69,6 @@ iron_result_t iron_gc_init(iron_gc_t *gc, iron_exec_context_t *ctx,
     
     gc->handles = NULL;
     gc->collection_in_progress = IRON_FALSE;
-    gc->collection_generation = 0;
     gc->next_collection_heap = gc->config.threshold;
     if (!iron_gc_heap_create(gc)) {
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "The managed heap cannot be created");
@@ -127,16 +127,26 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     iron_bool finalizable;
     void *obj;
     
-    if (!gc || !gc->allocator) return NULL;
+    /* The heap exists from iron_gc_init to iron_gc_shutdown, and then so does the allocator it was made with. */
+    if (!gc || !gc->heap) return NULL;
 
-    if (type && type->kind != IRON_KIND_ARRAY && type->kind != IRON_KIND_POINTER && type->kind != IRON_KIND_BYREF && type->kind != IRON_KIND_FNPTR) {
+    /* A NULL type marks a free cell (heap.c), and the size of an object comes from its type (iron_gc_get_size). */
+    if (!type) {
+        IRON_ERROR_GC("An object cannot be allocated without a type");
+        return NULL;
+    }
+    if (type->kind != IRON_KIND_ARRAY && type->kind != IRON_KIND_POINTER && type->kind != IRON_KIND_BYREF && type->kind != IRON_KIND_FNPTR) {
         iron_result_t layout_result;
 
         /* The layout of a loaded type is final (layout.c); one computed while a base or field type still loaded is
          * computed again until it is. */
-        if (!type->layout_computed || type->load_level != IRON_LOAD_COMPLETE) {
+        if (!iron_type_layout_is_final(type)) {
             layout_result = iron_type_compute_layout(type);
             if (!IRON_RESULT_OK(layout_result)) {
+                return NULL;
+            }
+            if (!iron_type_layout_is_final(type)) {
+                IRON_ERROR_GC("Type %s cannot be allocated before its layout is final", type->name ? type->name : "<unnamed>");
                 return NULL;
             }
         }
@@ -145,7 +155,7 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
         }
     }
     finalizable = IRON_FALSE;
-    if (type && !gc_prepare_allocation(gc, type, &finalizable)) {
+    if (!gc_prepare_allocation(gc, type, &finalizable)) {
         IRON_ERROR_GC("Failed to prepare type %s for allocation", type->name ? type->name : "<unnamed>");
         gc->allocation_failed = IRON_TRUE;
         return NULL;
@@ -185,7 +195,6 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     }
     obj = (void *)(header + 1);
     header->type = type;
-    header->size = size;
     if (finalizable) {
         iron_gc_finalization_register(gc, obj);
     }
@@ -199,8 +208,8 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
         gc->stats.peak_heap_size = gc->stats.current_heap_size;
     }
     
-    IRON_TRACE_GC("ALLOC %s size=%lu ptr=%p heap=%lu", 
-                  type ? type->name : "<raw>",
+    IRON_TRACE_GC("ALLOC %s size=%lu ptr=%p heap=%lu",
+                  type->name ? type->name : "<unnamed>",
                   (unsigned long)size, obj,
                   (unsigned long)gc->stats.current_heap_size);
     
@@ -210,6 +219,33 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
 void *iron_gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size)
 {
     return gc_alloc_object(gc, type, size);
+}
+
+/* The payload of an array is laid out by iron_gc_alloc_mdarray_raw, a string's by iron_gc_alloc_string (exec.c): its
+ * length (iron_u32), then that many UTF-16 code units. Any other object is at least its type's instance size, whose
+ * layout was final when it was allocated (gc_alloc_object). */
+iron_size iron_gc_get_size(const void *obj)
+{
+    const iron_runtime_type_t *type;
+    iron_size size;
+
+    if (!obj) {
+        return 0;
+    }
+    type = IRON_GC_HEADER(obj)->type;
+    if (type->kind == IRON_KIND_ARRAY) {
+        const iron_array_payload_t *array = (const iron_array_payload_t *)obj;
+
+        return array->data_offset + (iron_size)array->length * array->element_size;
+    }
+    if (type->element_type == IRON_TYPE_STRING) {
+        iron_u32 length;
+
+        memcpy(&length, obj, sizeof(length));
+        size = sizeof(iron_u32) + (iron_size)length * sizeof(iron_u16);
+        return size > type->instance_size ? size : type->instance_size;
+    }
+    return type->instance_size;
 }
 
 void *iron_gc_alloc_copy(iron_gc_t *gc, iron_runtime_type_t *type, iron_size size, const void *source)
@@ -480,7 +516,7 @@ void *iron_gc_object_containing(const iron_gc_t *gc, void *owner, const void *ad
 {
     iron_gc_header_t *header = gc_find_object_header(gc, owner);
 
-    if (!header || !address || !gc_address_in_object((uintptr_t)owner, header->size, (uintptr_t)address)) {
+    if (!header || !address || !gc_address_in_object((uintptr_t)owner, iron_gc_get_size(owner), (uintptr_t)address)) {
         return NULL;
     }
     return owner;
@@ -939,18 +975,19 @@ static void gc_mark_object(iron_gc_t *gc, void *obj)
     if (!obj) {
         return;
     }
-    header = gc_find_object_header(gc, obj);
-    if (!header) {
-        IRON_WARN_GC("Ignored invalid managed reference %p", obj);
-        return;
+    switch (iron_gc_heap_mark(gc, obj)) {
+        case IRON_GC_HEAP_NOT_OBJECT:
+            IRON_WARN_GC("Ignored invalid managed reference %p", obj);
+            return;
+        case IRON_GC_HEAP_MARKED:
+            return;
+        case IRON_GC_HEAP_UNMARKED:
+            break;
     }
-    if (header->mark == gc->collection_generation) {
-        return;
-    }
-    header->mark = gc->collection_generation;
-    IRON_TRACE_GC("MARK obj=%p type=%s gen=%u", obj, header->type ? header->type->name : "<raw>", gc->collection_generation);
-    if (header->type && (!header->type->gc_descriptor || header->type->gc_descriptor->reference_count != 0 ||
-                         (header->type->gc_descriptor->flags & (GC_DESCRIPTOR_ARRAY_OF_REFERENCES | GC_DESCRIPTOR_ARRAY_OF_VALUES)) != 0)) {
+    header = IRON_GC_HEADER(obj);
+    IRON_TRACE_GC("MARK obj=%p type=%s", obj, header->type->name ? header->type->name : "<unnamed>");
+    if (!header->type->gc_descriptor || header->type->gc_descriptor->reference_count != 0 ||
+        (header->type->gc_descriptor->flags & (GC_DESCRIPTOR_ARRAY_OF_REFERENCES | GC_DESCRIPTOR_ARRAY_OF_VALUES)) != 0) {
         gc_push(gc, obj, 0);
     }
 }
@@ -1064,10 +1101,10 @@ static void gc_rescan(iron_gc_t *gc, iron_gc_header_t *header)
 {
     iron_gc_mark_entry_t entry;
 
-    if (header->mark != gc->collection_generation || !header->type) {
+    entry.object = IRON_GC_OBJECT(header);
+    if (iron_gc_heap_mark_state(gc, entry.object) != IRON_GC_HEAP_MARKED) {
         return;
     }
-    entry.object = IRON_GC_OBJECT(header);
     entry.next_element = 0;
     gc_scan(gc, &entry);
     while (gc->mark_stack_count != 0) {
@@ -1340,9 +1377,7 @@ static void gc_forget_dead_threads(iron_gc_t *gc)
 
 iron_bool iron_gc_object_is_unmarked(const iron_gc_t *gc, const void *object)
 {
-    const iron_gc_header_t *header = gc_find_object_header(gc, object);
-
-    return header && header->mark != gc->collection_generation;
+    return iron_gc_heap_mark_state(gc, object) == IRON_GC_HEAP_UNMARKED;
 }
 
 void iron_gc_collect(iron_gc_t *gc)
@@ -1350,7 +1385,7 @@ void iron_gc_collect(iron_gc_t *gc)
     iron_size heap_before;
     iron_u32 objects_before;
     
-    if (!gc || gc->collection_in_progress) return;
+    if (!gc || !gc->heap || gc->collection_in_progress) return;
     
     heap_before = gc->stats.current_heap_size;
     objects_before = gc->stats.object_count;
@@ -1361,7 +1396,6 @@ void iron_gc_collect(iron_gc_t *gc)
     
     iron_gc_finalization_prepare(gc);
     gc->collection_in_progress = IRON_TRUE;
-    gc->collection_generation++;
     
     /* Mark phase */
     IRON_TRACE_GC("Mark phase...");
@@ -1436,7 +1470,7 @@ void iron_gc_get_stats(iron_gc_t *gc, iron_gc_stats_t *stats)
 void iron_gc_suppress_finalize(void *obj)
 {
     if (obj) {
-        IRON_GC_HEADER(obj)->flags |= IRON_GC_NO_FINALIZE;
+        IRON_GC_HEADER(obj)->sync |= IRON_GC_SYNC_NO_FINALIZE;
     }
 }
 
@@ -1448,11 +1482,11 @@ iron_bool iron_gc_reregister_finalize(iron_gc_t *gc, void *obj)
         return IRON_TRUE;
     }
     header = IRON_GC_HEADER(obj);
-    if ((header->flags & IRON_GC_NO_FINALIZE) != 0) {
-        header->flags &= ~(iron_u32)IRON_GC_NO_FINALIZE;
+    if ((header->sync & IRON_GC_SYNC_NO_FINALIZE) != 0) {
+        header->sync &= ~IRON_GC_SYNC_NO_FINALIZE;
         return IRON_TRUE;
     }
-    if (!gc->finalization || !header->type || !iron_gc_type_finalizer(gc, header->type)) {
+    if (!gc->finalization || !iron_gc_type_finalizer(gc, header->type)) {
         return IRON_TRUE;
     }
     if (!iron_gc_finalization_reserve(gc)) {
@@ -1466,10 +1500,10 @@ iron_bool iron_gc_take_finalize_suppressed(void *object)
 {
     iron_gc_header_t *header = IRON_GC_HEADER(object);
 
-    if ((header->flags & IRON_GC_NO_FINALIZE) == 0) {
+    if ((header->sync & IRON_GC_SYNC_NO_FINALIZE) == 0) {
         return IRON_FALSE;
     }
-    header->flags &= ~(iron_u32)IRON_GC_NO_FINALIZE;
+    header->sync &= ~IRON_GC_SYNC_NO_FINALIZE;
     return IRON_TRUE;
 }
 

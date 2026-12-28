@@ -117,9 +117,6 @@ Reviewed at commit 435832d (branch v2). Host: Fedora 45 x86-64, GCC 16.2.1, Clan
 - `.clang-format` says Allman, but the code attaches braces to control statements and has trailing whitespace (68 lines
   in `pe.c`, 156 in `exec.c`). Formatting is not enforced, and running the tool would rewrite the tree.
 - Performance side notes (other reviewers own these):
-  - `iron_type_compute_layout` has no `layout_computed` early-out and runs on every `iron_gc_alloc_object` (`gc.c:137`,
-    `layout.c`).
-  - `iron_gc_header_t` is 48 bytes on LP64; reordering the two `u32` fields makes it 40.
   - `iron_result_t` is 32 bytes returned by value everywhere.
   - Each instruction makes three non-inlined `iron_debug_should_log` calls.
 
@@ -162,7 +159,7 @@ Verdicts: OK = safe on BE and strict alignment. BE = wrong on big-endian. W = wo
 | `gc/gc.c:25-26`, `28-46` | Array payload, lengths, bounds; payload and element data 8-aligned on LP64 and ILP32 (`_Static_assert`) | OK |
 | `gc.c:527`, `579`, `1039-1053` | Mark and write barrier via `memcpy` | OK |
 | `gc.c` (`gc_mark_offsets`) | Instance and static references read with `memcpy` | OK, also with `Pack < pointer size` |
-| `gc.h` (`iron_gc_header_t`) | GC header 48/24 bytes; payload stays 8-aligned with malloc | OK |
+| `gc.h` (`iron_gc_header_t`) | GC header of two words (16 bytes on 64-bit, 8 on 32-bit); payload stays 8-aligned | OK |
 | `corlib/string.c:15-25`, `exec.c:7534-7536` | String is `u32` length + `u16[]` at payload offsets 0 and 4 | OK |
 | `core/memory.c:159-260` | Arena: aligns the absolute address, block data at a 16-aligned offset, `align - 1` bytes of slack per block for 8-aligned `malloc`, overflowing sizes return NULL | OK |
 | `core/memory.c:372-439`, `485` | Pool free list `*(void **)`, object size rounded to pointer size | OK; A on ILP32 for objects holding `i64`/`double` (pool has no users today) |

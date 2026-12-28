@@ -13,7 +13,10 @@
  * once and committed chunk by chunk. A small chunk is cut into 16 blocks of 64 KiB, each holding cells of one size
  * class; a cell is an object header followed by the payload. Objects whose cell would exceed IRON_GC_SMALL_LIMIT take
  * a span of pages in a paged chunk or, above 256 KiB, a reservation of their own. Every function of this file runs
- * under the execution lock. */
+ * under the execution lock. gc->heap exists from iron_gc_init until iron_gc_shutdown; the lookups
+ * (iron_gc_heap_object_start, iron_gc_heap_object_at, iron_gc_heap_mark_state) also accept a context without it and
+ * find nothing, and the other functions are only reached through gc.c's entry points, which check it (gc_alloc_object,
+ * iron_gc_collect). */
 #define IRON_GC_CHUNK_SHIFT 20u
 #define IRON_GC_CHUNK_SIZE ((iron_size)1 << IRON_GC_CHUNK_SHIFT)
 #define IRON_GC_BLOCK_SHIFT 16u
@@ -72,6 +75,17 @@ iron_gc_header_t *iron_gc_heap_alloc_span(iron_gc_t *gc, iron_size size, iron_si
 /* The header of object when object is the payload of a live object of the heap; NULL otherwise. */
 iron_gc_header_t *iron_gc_heap_object_start(const iron_gc_t *gc, const void *object);
 
+/* Marks live in side bitmaps (design/gc.md section 4.3) and are all clear between collections: the sweep clears them. */
+typedef enum iron_gc_heap_mark_state {
+    IRON_GC_HEAP_NOT_OBJECT,        /* not the payload of a live object of the heap */
+    IRON_GC_HEAP_UNMARKED,
+    IRON_GC_HEAP_MARKED
+} iron_gc_heap_mark_state_t;
+
+/* iron_gc_heap_mark_state gives the mark state of object; iron_gc_heap_mark marks it and gives the state it had. */
+iron_gc_heap_mark_state_t iron_gc_heap_mark_state(const iron_gc_t *gc, const void *object);
+iron_gc_heap_mark_state_t iron_gc_heap_mark(iron_gc_t *gc, const void *object);
+
 /* The object whose cell or span holds address past its header, or ends at address (an end pointer, ECMA-335 II.14.4.2
  * and III.1.1.5.2); NULL otherwise. The padding after an object's payload belongs to it. */
 void *iron_gc_heap_object_at(const iron_gc_t *gc, const void *address);
@@ -79,8 +93,8 @@ void *iron_gc_heap_object_at(const iron_gc_t *gc, const void *address);
 /* Calls visit for every live object of the heap. */
 void iron_gc_heap_for_each(iron_gc_t *gc, void (*visit)(iron_gc_t *gc, iron_gc_header_t *header));
 
-/* Frees every object whose mark is not the current collection generation (destroying its monitor) and charges it back
- * to the statistics; rebuilds the lists of blocks with free cells; decommits chunks left empty beyond
+/* Frees every unmarked object (destroying its monitor when it has one) and charges it back to the statistics, and
+ * clears the marks; rebuilds the lists of blocks with free cells; decommits chunks left empty beyond
  * config.retained_chunks and releases arenas and large objects left without objects. */
 void iron_gc_heap_sweep(iron_gc_t *gc);
 
