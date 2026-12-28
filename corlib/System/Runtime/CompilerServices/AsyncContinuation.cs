@@ -1,28 +1,34 @@
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace System.Runtime.CompilerServices
 {
-    // One await continuation: a task keeps it among its continuations (Task.RunContinuation schedules it), and it runs
-    // on the captured SynchronizationContext or as a thread-pool work item. An awaiter's OnCompleted flows the
-    // ExecutionContext through it; UnsafeOnCompleted does not, and the builders' continuations (the state-machine box's
-    // MoveNext) restore the context of the await themselves.
+    // One await continuation, .NET's AwaitTaskContinuation family in one class: a task keeps it among its continuations
+    // (Task.RunContinuation runs it), and it runs on the captured SynchronizationContext, else as a task of the captured
+    // non-default TaskScheduler, else as a thread-pool work item. An awaiter's OnCompleted flows the ExecutionContext
+    // through it; UnsafeOnCompleted does not, and the builders' continuations (the state-machine box's MoveNext) restore
+    // the context of the await themselves.
     internal sealed class AsyncContinuation : IThreadPoolWorkItem
     {
         private static readonly SendOrPostCallback s_postCallback = RunPosted;
         private static readonly ContextCallback s_invokeCallback = state => ((Action)state)();
         private static readonly ContextCallback s_postCallbackUnderContext = state => ((AsyncContinuation)state).Post();
+        private static readonly Action<object> s_runOnScheduler = RunOnScheduler;
 
         private readonly Action _continuation;
         private readonly SynchronizationContext _context;
+        private readonly TaskScheduler _scheduler;
 
         // Captured when the context flows; null otherwise, or when its flow was suppressed.
         private readonly ExecutionContext _executionContext;
 
+        // Captures as .NET's Task.SetContinuationForAwait: a SynchronizationContext of a derived type first, then the
+        // TaskScheduler of the running task when it is not the default one.
         internal AsyncContinuation(Action continuation, bool continueOnCapturedContext, bool flowExecutionContext)
         {
             if (continuation == null)
             {
-                throw new ArgumentNullException("continuation");
+                throw new ArgumentNullException(nameof(continuation));
             }
 
             _continuation = continuation;
@@ -30,15 +36,27 @@ namespace System.Runtime.CompilerServices
             {
                 _executionContext = ExecutionContext.Capture();
             }
-            SynchronizationContext context = continueOnCapturedContext ? SynchronizationContext.Current : null;
-            if (context != null && context.GetType() != typeof(SynchronizationContext))
+            if (continueOnCapturedContext)
             {
-                _context = context;
+                SynchronizationContext context = CurrentCapturableContext();
+                if (context != null)
+                {
+                    _context = context;
+                }
+                else
+                {
+                    TaskScheduler scheduler = TaskScheduler.InternalCurrent;
+                    if (scheduler != null && scheduler != TaskScheduler.Default)
+                    {
+                        _scheduler = scheduler;
+                    }
+                }
             }
         }
 
-        // A continuation posted to a SynchronizationContext runs as the context runs it; only the Post call runs under the
-        // captured ExecutionContext, as in .NET's SynchronizationContextAwaitTaskContinuation.
+        // Runs the continuation elsewhere: posted to its context (only the Post call runs under the captured
+        // ExecutionContext, as in .NET's SynchronizationContextAwaitTaskContinuation), started on its scheduler, or queued
+        // to the thread pool.
         internal void Schedule()
         {
             if (_context != null)
@@ -51,6 +69,17 @@ namespace System.Runtime.CompilerServices
                 else
                 {
                     ExecutionContext.RunInternal(executionContext, s_postCallbackUnderContext, this);
+                }
+            }
+            else if (_scheduler != null)
+            {
+                try
+                {
+                    CreateSchedulerTask().ScheduleAndStart(false);
+                }
+                catch (TaskSchedulerException)
+                {
+                    // ScheduleAndStart faulted the task already.
                 }
             }
             else
@@ -66,29 +95,107 @@ namespace System.Runtime.CompilerServices
         }
 
         // Runs the continuation of a task that completed on this thread: inline when canInline and this thread is where it
-        // may run (its captured context is current, or without one no other than the default context is), otherwise
-        // scheduled, as .NET's await continuations do.
+        // may run, otherwise scheduled. A continuation for a context runs inline only on that context; one for a scheduler
+        // only from a task of that scheduler or a pool thread, and only when the scheduler agrees; any other only where
+        // neither a non-default context nor a non-default scheduler is current (.NET's IsValidLocationForInlining).
         internal void RunOrSchedule(bool canInline)
         {
-            if (canInline)
+            if (_scheduler != null)
             {
-                SynchronizationContext current = SynchronizationContext.Current;
-                bool here = _context != null ? current == _context : current == null || current.GetType() == typeof(SynchronizationContext);
-                if (here)
+                Task task = CreateSchedulerTask();
+                if (canInline && (TaskScheduler.InternalCurrent == _scheduler || Thread.CurrentThread._isThreadPoolThread))
+                {
+                    TaskContinuation.InlineIfPossibleOrElseQueue(task, false);
+                }
+                else
                 {
                     try
                     {
-                        Invoke();
+                        task.ScheduleAndStart(false);
                     }
-                    catch (Exception exception)
+                    catch (TaskSchedulerException)
                     {
-                        // Not the completing code's failure: it surfaces where a scheduled continuation's would.
-                        ThrowAsync(exception, null);
+                        // ScheduleAndStart faulted the task already.
                     }
-                    return;
                 }
+
+                return;
             }
+
+            if (canInline && (_context != null ? SynchronizationContext.Current == _context : IsValidLocationForInlining))
+            {
+                RunInline();
+                return;
+            }
+
             Schedule();
+        }
+
+        private static bool IsValidLocationForInlining
+        {
+            get
+            {
+                if (CurrentCapturableContext() != null)
+                {
+                    return false;
+                }
+
+                TaskScheduler scheduler = TaskScheduler.InternalCurrent;
+                return scheduler == null || scheduler == TaskScheduler.Default;
+            }
+        }
+
+        // The current SynchronizationContext when an await returns to it: one of a derived type, since the base type
+        // posts to the thread pool, where a continuation without a context runs anyway. The type test sits in its own
+        // method so that the usual case without a context stays on IronIR, which does not translate ldtoken.
+        internal static SynchronizationContext CurrentCapturableContext()
+        {
+            SynchronizationContext context = SynchronizationContext.Current;
+            return context != null && IsDerivedContext(context) ? context : null;
+        }
+
+        private static bool IsDerivedContext(SynchronizationContext context)
+        {
+            return context.GetType() != typeof(SynchronizationContext);
+        }
+
+        // The continuation is not part of the completing task: it runs as no task, and its exception is not the completing
+        // code's failure, so it surfaces where a scheduled continuation's would.
+        private void RunInline()
+        {
+            Thread currentThread = Thread.CurrentThread;
+            Task previousTask = currentThread._currentTask;
+            currentThread._currentTask = null;
+            try
+            {
+                Invoke();
+            }
+            catch (Exception exception)
+            {
+                Task.ThrowAsync(exception, null);
+            }
+
+            currentThread._currentTask = previousTask;
+        }
+
+        // The task that runs the continuation on its scheduler, under the captured ExecutionContext.
+        private Task CreateSchedulerTask()
+        {
+            Task task = new Task(s_runOnScheduler, _continuation, null, default(CancellationToken), TaskCreationOptions.None, InternalTaskOptions.QueuedByRuntime, _scheduler);
+            task.CapturedContext = _executionContext;
+            return task;
+        }
+
+        private static void RunOnScheduler(object state)
+        {
+            try
+            {
+                ((Action)state)();
+            }
+            catch (Exception exception)
+            {
+                Task.ThrowAsync(exception, null);
+            }
         }
 
         private void Post()
@@ -99,7 +206,7 @@ namespace System.Runtime.CompilerServices
             }
             catch (Exception exception)
             {
-                ThrowAsync(exception, null);
+                Task.ThrowAsync(exception, null);
             }
         }
 
@@ -120,25 +227,6 @@ namespace System.Runtime.CompilerServices
             {
                 ExecutionContext.RunInternal(context, s_invokeCallback, _continuation);
             }
-        }
-
-        internal static void ThrowAsync(Exception exception, SynchronizationContext context)
-        {
-            if (context != null)
-            {
-                try
-                {
-                    context.Post(state => { throw (Exception)state; }, exception);
-                    return;
-                }
-                catch (Exception dispatchException)
-                {
-                    exception = new AggregateException(new Exception[] { exception, dispatchException });
-                }
-            }
-
-            // An exception thrown on a pool thread ends the process, as .NET's ThrowAsync does.
-            ThreadPool.UnsafeQueueUserWorkItem(state => throw (Exception)state, exception);
         }
 
         // Runs the method up to its first suspension; the ExecutionContext and SynchronizationContext it changes there do not

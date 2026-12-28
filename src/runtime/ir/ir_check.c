@@ -432,32 +432,6 @@ static iron_u32 target_count(const ir_insn_t *insn)
     return insn->opcode == IRON_CEE_SWITCH ? insn->operand : is_branch(insn->opcode) ? 1u : 0u;
 }
 
-
-static iron_u32 clause_kind(const iron_exception_clause_t *clause)
-{
-    return clause->flags & (IRON_EX_CLAUSE_FILTER | IRON_EX_CLAUSE_FINALLY | IRON_EX_CLAUSE_FAULT);
-}
-
-static iron_bool in_range(iron_u32 offset, iron_u32 start, iron_u32 length)
-{
-    return offset >= start && offset - start < length;
-}
-
-static iron_bool in_try(const iron_exception_clause_t *clause, iron_u32 offset)
-{
-    return in_range(offset, clause->try_offset, clause->try_length);
-}
-
-static iron_bool in_handler(const iron_exception_clause_t *clause, iron_u32 offset)
-{
-    return in_range(offset, clause->handler_offset, clause->handler_length);
-}
-
-static iron_bool in_filter(const iron_exception_clause_t *clause, iron_u32 offset)
-{
-    return clause_kind(clause) == IRON_EX_CLAUSE_FILTER && in_range(offset, clause->u.filter_offset, clause->handler_offset - clause->u.filter_offset);
-}
-
 static iron_bool region_contains(iron_u32 outer_start, iron_u32 outer_length, iron_u32 start, iron_u32 length)
 {
     return start >= outer_start && length <= outer_length && start - outer_start <= outer_length - length;
@@ -484,7 +458,7 @@ static iron_u32 clause_regions(const iron_exception_clause_t *clause, ir_region_
     regions[count].start = clause->handler_offset;
     regions[count].length = clause->handler_length;
     regions[count++].filter = IRON_FALSE;
-    if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+    if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
         regions[count].start = clause->u.filter_offset;
         regions[count].length = clause->handler_offset - clause->u.filter_offset;
         regions[count++].filter = IRON_TRUE;
@@ -522,7 +496,7 @@ static iron_bool clauses_valid(ir_checker_t *checker)
 
     for (index = 0; index < body->exception_count; index++) {
         const iron_exception_clause_t *clause = &body->exceptions[index];
-        iron_u32 kind = clause_kind(clause);
+        iron_u32 kind = iron_ir_clause_kind(clause);
         iron_u32 other;
 
         if (kind != IRON_EX_CLAUSE_EXCEPTION && kind != IRON_EX_CLAUSE_FILTER && kind != IRON_EX_CLAUSE_FINALLY &&
@@ -574,8 +548,7 @@ static iron_bool clauses_valid(ir_checker_t *checker)
             }
             /* Mutual protection: the same try block, other regions disjoint, catch or filtered handlers only. */
             if (previous->try_offset == clause->try_offset && previous->try_length == clause->try_length &&
-                (clause_kind(previous) == IRON_EX_CLAUSE_EXCEPTION || clause_kind(previous) == IRON_EX_CLAUSE_FILTER) &&
-                (kind == IRON_EX_CLAUSE_EXCEPTION || kind == IRON_EX_CLAUSE_FILTER)) {
+                iron_ir_clause_catches(previous) && iron_ir_clause_catches(clause)) {
                 iron_bool separate = IRON_TRUE;
 
                 for (a = 1; a < first_count && separate; a++) {
@@ -602,24 +575,24 @@ static iron_bool transfer_allowed(const ir_checker_t *checker, iron_u32 source, 
 
     for (index = 0; index < body->exception_count; index++) {
         const iron_exception_clause_t *clause = &body->exceptions[index];
-        iron_u32 kind = clause_kind(clause);
+        iron_u32 kind = iron_ir_clause_kind(clause);
 
-        if (in_filter(clause, source) != in_filter(clause, target)) {
+        if (iron_ir_in_filter(clause, source) != iron_ir_in_filter(clause, target)) {
             return IRON_FALSE;
         }
-        if (in_handler(clause, target) && !in_handler(clause, source)) {
+        if (iron_ir_in_handler(clause, target) && !iron_ir_in_handler(clause, source)) {
             return IRON_FALSE;
         }
-        if (in_handler(clause, source) && !in_handler(clause, target)) {
+        if (iron_ir_in_handler(clause, source) && !iron_ir_in_handler(clause, target)) {
             /* Only leave exits a catch or filtered handler; nothing exits a finally or fault handler. */
             if (!leave || kind == IRON_EX_CLAUSE_FINALLY || kind == IRON_EX_CLAUSE_FAULT) {
                 return IRON_FALSE;
             }
         }
-        if (in_try(clause, target) && !in_try(clause, source) && target != clause->try_offset) {
+        if (iron_ir_in_try(clause, target) && !iron_ir_in_try(clause, source) && target != clause->try_offset) {
             return IRON_FALSE;
         }
-        if (in_try(clause, source) && !in_try(clause, target) && !leave) {
+        if (iron_ir_in_try(clause, source) && !iron_ir_in_try(clause, target) && !leave) {
             return IRON_FALSE;
         }
     }
@@ -633,42 +606,42 @@ static iron_bool in_any_region(const ir_checker_t *checker, iron_u32 offset)
     for (index = 0; index < checker->body->exception_count; index++) {
         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
 
-        if (in_try(clause, offset) || in_handler(clause, offset) || in_filter(clause, offset)) {
+        if (iron_ir_in_try(clause, offset) || iron_ir_in_handler(clause, offset) || iron_ir_in_filter(clause, offset)) {
             return IRON_TRUE;
         }
     }
     return IRON_FALSE;
 }
 
-/* The innermost region around offset is a finally or fault handler (endfinally, I.12.4.2.8.2.6). */
-static iron_bool in_finally_or_fault(const ir_checker_t *checker, iron_u32 offset)
+iron_bool iron_ir_front_finally_clause(const ir_checker_t *checker, iron_u32 offset, iron_u32 *clause_index)
 {
     iron_u32 index;
 
     for (index = 0; index < checker->body->exception_count; index++) {
         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
 
-        if (in_try(clause, offset) || in_filter(clause, offset) ||
-            (in_handler(clause, offset) && clause_kind(clause) != IRON_EX_CLAUSE_FINALLY && clause_kind(clause) != IRON_EX_CLAUSE_FAULT)) {
+        if (iron_ir_in_try(clause, offset) || iron_ir_in_filter(clause, offset) ||
+            (iron_ir_in_handler(clause, offset) && iron_ir_clause_kind(clause) != IRON_EX_CLAUSE_FINALLY &&
+             iron_ir_clause_kind(clause) != IRON_EX_CLAUSE_FAULT)) {
             return IRON_FALSE;
         }
-        if (in_handler(clause, offset)) {
+        if (iron_ir_in_handler(clause, offset)) {
+            *clause_index = index;
             return IRON_TRUE;
         }
     }
     return IRON_FALSE;
 }
 
-/* rethrow is enclosed in a catch or filtered handler, at any depth (I.12.4.2.8.2.2). */
-static iron_bool in_catch(const ir_checker_t *checker, iron_u32 offset)
+iron_bool iron_ir_front_catch_clause(const ir_checker_t *checker, iron_u32 offset, iron_u32 *clause_index)
 {
     iron_u32 index;
 
     for (index = 0; index < checker->body->exception_count; index++) {
         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
-        iron_u32 kind = clause_kind(clause);
 
-        if ((kind == IRON_EX_CLAUSE_EXCEPTION || kind == IRON_EX_CLAUSE_FILTER) && in_handler(clause, offset)) {
+        if (iron_ir_clause_catches(clause) && iron_ir_in_handler(clause, offset)) {
+            *clause_index = index;
             return IRON_TRUE;
         }
     }
@@ -682,7 +655,7 @@ static iron_bool in_handler_or_filter(const ir_checker_t *checker, iron_u32 offs
     for (index = 0; index < checker->body->exception_count; index++) {
         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
 
-        if (in_handler(clause, offset) || in_filter(clause, offset)) {
+        if (iron_ir_in_handler(clause, offset) || iron_ir_in_filter(clause, offset)) {
             return IRON_TRUE;
         }
     }
@@ -698,6 +671,7 @@ static iron_bool structure_valid(ir_checker_t *checker)
         const ir_insn_t *insn = &checker->insns[i];
         iron_u32 count = target_count(insn);
         iron_u32 t;
+        iron_u32 clause_index;
         iron_bool leave = insn->opcode == IRON_CEE_LEAVE || insn->opcode == IRON_CEE_LEAVE_S;
 
         for (t = 0; t < count; t++) {
@@ -721,12 +695,12 @@ static iron_bool structure_valid(ir_checker_t *checker)
                 }
                 break;
             case IRON_CEE_ENDFINALLY:
-                if (!in_finally_or_fault(checker, insn->offset)) {
+                if (!iron_ir_front_finally_clause(checker, insn->offset, &clause_index)) {
                     return fail(checker, insn->offset, "endfinally outside a finally or fault handler");
                 }
                 break;
             case IRON_CEE_RETHROW:
-                if (!in_catch(checker, insn->offset)) {
+                if (!iron_ir_front_catch_clause(checker, insn->offset, &clause_index)) {
                     return fail(checker, insn->offset, "rethrow outside a catch handler");
                 }
                 break;
@@ -743,8 +717,8 @@ static iron_bool structure_valid(ir_checker_t *checker)
                     for (index = 0; index < checker->body->exception_count; index++) {
                         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
 
-                        if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER && insn->next == clause->handler_offset &&
-                            in_filter(clause, insn->offset)) {
+                        if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER && insn->next == clause->handler_offset &&
+                            iron_ir_in_filter(clause, insn->offset)) {
                             last = IRON_TRUE;
                         }
                     }
@@ -772,12 +746,12 @@ static iron_bool structure_valid(ir_checker_t *checker)
         iron_u32 end_count = 0;
 
         starts[start_count++] = clause->handler_offset;
-        if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+        if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
             starts[start_count++] = clause->u.filter_offset;
         }
         ends[end_count++] = clause->try_offset + clause->try_length;
         ends[end_count++] = clause->handler_offset + clause->handler_length;
-        if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+        if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
             ends[end_count++] = clause->handler_offset;
         }
         for (s = 0; s < start_count; s++) {
@@ -800,7 +774,7 @@ static iron_bool structure_valid(ir_checker_t *checker)
             }
             for (previous = ends[s] - 1; previous > 0 && (checker->offset_flags[previous] & OFFSET_START) == 0; previous--) {
             }
-            if (s == end_count - 1 && clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+            if (s == end_count - 1 && iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
                 if (checker->insns[checker->offset_insn[previous]].opcode != IRON_CEE_ENDFILTER) {
                     return fail(checker, previous, "filter whose last instruction is not endfilter");
                 }
@@ -849,7 +823,7 @@ static iron_bool build_blocks(ir_checker_t *checker)
         if (clause->handler_offset + clause->handler_length < checker->code_size) {
             checker->offset_flags[clause->handler_offset + clause->handler_length] |= OFFSET_LEADER;
         }
-        if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+        if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
             checker->offset_flags[clause->u.filter_offset] |= OFFSET_LEADER;
         }
     }
@@ -1930,9 +1904,9 @@ static iron_bool mark_reachable(ir_checker_t *checker)
         for (index = 0; index < checker->body->exception_count; index++) {
             const iron_exception_clause_t *clause = &checker->body->exceptions[index];
 
-            if (in_try(clause, first_offset)) {
+            if (iron_ir_in_try(clause, first_offset)) {
                 reach(checker, block_at(checker, clause->handler_offset));
-                if (clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
+                if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER) {
                     reach(checker, block_at(checker, clause->u.filter_offset));
                 }
             }
@@ -1949,7 +1923,7 @@ static iron_bool seed_handlers(ir_checker_t *checker)
 
     for (index = 0; index < checker->body->exception_count; index++) {
         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
-        iron_u32 kind = clause_kind(clause);
+        iron_u32 kind = iron_ir_clause_kind(clause);
         iron_u32 starts[2];
         iron_u32 start_count = 0;
         iron_u32 s;
@@ -1993,7 +1967,7 @@ static iron_bool is_handler_start(const ir_checker_t *checker, iron_u32 offset)
     for (index = 0; index < checker->body->exception_count; index++) {
         const iron_exception_clause_t *clause = &checker->body->exceptions[index];
 
-        if (clause->handler_offset == offset || (clause_kind(clause) == IRON_EX_CLAUSE_FILTER && clause->u.filter_offset == offset)) {
+        if (clause->handler_offset == offset || (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER && clause->u.filter_offset == offset)) {
             return IRON_TRUE;
         }
     }

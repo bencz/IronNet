@@ -90,7 +90,11 @@ valgrind on the prebuilt binary. Big-endian and 32-bit findings come from code r
   handler type token" and the exception goes unhandled. CONFIRMED.
 - What works: nested `leave` through several finallys, exception inside finally replacing the pending one, exception
   inside a filter treated as `false`, catch inside finally, `fault` clauses.
-- Fix: two-pass unwinding over an explicit interpreter frame chain (4.4).
+- Fix: two-pass unwinding over an explicit interpreter frame chain (4.4). Done for translated methods: IronIR runs
+  both passes over the frame records of an activation, runs filters before the inner `finally` blocks and resolves
+  catch types, TypeSpecs and catch types of generic methods included, at translation (design/ironir.md, section 9;
+  `examples/IrExceptionTest.cs`). The finding remains for methods on the old interpreter and across an activation
+  boundary, where IronIR's pass 1 stops until the old interpreter is removed (design step 6).
 
 ### [high] Recursion depth is bounded by the native stack; `tail.` is ignored
 - Category: correctness, missing-feature. Status: CONFIRMED.

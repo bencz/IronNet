@@ -335,7 +335,13 @@ IR_STORE(REF, void *, p, IR_STORE_REF)
  * at the address S(B), the receiver of a constrained. call (III.2.1), a Nullable<T> boxed as its T and one without a
  * value throwing NullReferenceException, as a null address does. UNBOX_VT A, B, C [type]: the C bytes of
  * the box S(B) after the type test of III.4.33; UNBOX A, B [type]: the address of the value in the box S(B) after the
- * same test (III.4.32). */
+ * same test (III.4.32).
+ * Exception handling (design 9): CALLFINALLY A, C stores the address of the next unit in slot A, the return slot of
+ * a finally clause, and jumps disp16 C units to the clause's handler (a leave, III.3.46, expands into one per finally
+ * it exits, innermost first, then BR). ENDFINALLY A (III.3.35) continues at the address in slot A, or, when it is
+ * null (the handler was entered by the unwinding pass of a dispatch), continues that pass. RETHROW A (III.4.24) throws
+ * the exception in slot A, the hidden slot of the catch or filter clause whose handler encloses it. endfilter
+ * (III.3.34) is RET of its int32 result: a filter runs as an activation of its own, whose RET ends it. */
 IR_SPECIAL(MOV, 1)
 IR_SPECIAL(LDC_I4, 1)
 IR_SPECIAL(LDC_I8, 2)
@@ -376,3 +382,6 @@ IR_SPECIAL(BOX_VT, 2)
 IR_SPECIAL(BOX_PTR, 2)
 IR_SPECIAL(UNBOX_VT, 2)
 IR_SPECIAL(UNBOX, 2)
+IR_SPECIAL(CALLFINALLY, 1)
+IR_SPECIAL(ENDFINALLY, 1)
+IR_SPECIAL(RETHROW, 1)

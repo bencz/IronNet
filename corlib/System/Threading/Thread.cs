@@ -44,6 +44,13 @@ namespace System.Threading
         internal ExecutionContext _executionContext;
         internal SynchronizationContext _synchronizationContext;
 
+        // The task whose delegate runs on this thread (.NET's Task.t_currentTask), read by Task.CurrentId and
+        // TaskScheduler.Current.
+        internal System.Threading.Tasks.Task _currentTask;
+
+        // Set by the thread pool on its workers.
+        internal bool _isThreadPoolThread;
+
         public Thread(ThreadStart start)
         {
             _start = start ?? throw new ArgumentNullException("start");
@@ -132,6 +139,15 @@ namespace System.Threading
                 throw new InvalidOperationException(SR.Thread_Operation_RequiresCurrentThread);
             }
             return value;
+        }
+
+        public bool IsThreadPoolThread
+        {
+            get
+            {
+                ThrowIfDeadState();
+                return _isThreadPoolThread;
+            }
         }
 
         public bool IsAlive
@@ -231,6 +247,11 @@ namespace System.Threading
         internal void UnsafeStart()
         {
             StartCore(null, false, false);
+        }
+
+        internal void UnsafeStart(object parameter)
+        {
+            StartCore(parameter, true, false);
         }
 
         private void StartCore(object parameter, bool parameterSupplied)

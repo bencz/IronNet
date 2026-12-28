@@ -9,7 +9,9 @@
  * its interior callback, except those into the frame stack itself, and value types with references through its value
  * callback. While a frame calls another translated method,
  * the arguments it passed belong to the callee's frame, whose descriptor covers them, so the caller lists only the
- * temporaries below them.
+ * temporaries below them. A filter's record shares the frame of its method, whose own record lies further down and
+ * reports the frame descriptor, so it reports only the temporaries of the filter's code. The exceptions of the
+ * thread's dispatches in progress are roots too.
  */
 
 #include "ir_internal.h"
@@ -58,24 +60,29 @@ void iron_ir_enumerate_roots(iron_thread_context_t *thread, const iron_gc_root_v
     const struct iron_ir_thread *state = thread->ir;
     const iron_ir_frame_t *callee = NULL;
     const iron_ir_frame_t *record;
+    iron_u32 index;
 
     if (!state) {
         return;
+    }
+    for (index = 0; index < state->dispatch_count; index++) {
+        visitor->reference(visitor->context, &state->dispatches[index].exception);
     }
     for (record = state->top; record; callee = record, record = record->caller) {
         const struct iron_ir_method *ir = record->ir;
         const iron_ir_shape_t *shape = iron_ir_find_shape(ir, (iron_u32)(record->pc - ir->code));
         iron_u32 limit = UINT32_MAX;
-        iron_u32 index;
 
-        for (index = 0; index < ir->ref_home_count; index++) {
-            visitor->reference(visitor->context, &record->fp[ir->ref_homes[index]].v.p);
-        }
-        for (index = 0; index < ir->byref_home_count; index++) {
-            visit_interior(state, visitor, &record->fp[ir->byref_homes[index]]);
-        }
-        for (index = 0; index < ir->value_home_count; index++) {
-            visitor->value(visitor->context, &record->fp[ir->value_homes[index].slot], ir->value_homes[index].type);
+        if ((record->flags & IR_FRAME_FILTER) == 0) {
+            for (index = 0; index < ir->ref_home_count; index++) {
+                visitor->reference(visitor->context, &record->fp[ir->ref_homes[index]].v.p);
+            }
+            for (index = 0; index < ir->byref_home_count; index++) {
+                visit_interior(state, visitor, &record->fp[ir->byref_homes[index]]);
+            }
+            for (index = 0; index < ir->value_home_count; index++) {
+                visitor->value(visitor->context, &record->fp[ir->value_homes[index].slot], ir->value_homes[index].type);
+            }
         }
         if (!shape) {
             continue;

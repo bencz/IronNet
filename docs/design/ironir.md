@@ -1,9 +1,10 @@
 # IronIR: the prepared internal representation
 
-Status: **migration steps 1 and 2 and the object, managed-pointer and value-type parts of step 3 are implemented**
-(section 14): the front end (`src/runtime/ir/ir_check.c`), the translator (`ir_emit.c`), the loop with its frame stack
-(`ir_run.c`) and the root maps (`ir_gcmap.c`) run the static and instance methods over numbers, object references,
-managed pointers and value types that have no exception clauses; every other method runs on the old interpreter,
+Status: **migration steps 1 and 2, the object, managed-pointer and value-type parts of step 3 and step 4 are
+implemented** (section 14): the front end (`src/runtime/ir/ir_check.c`), the translator (`ir_emit.c`), the loop with
+its frame stack (`ir_run.c`), the exception dispatcher (`ir_eh.c`) and the root maps (`ir_gcmap.c`) run the static and
+instance methods over numbers, object references, managed pointers and value types, with or without exception
+clauses; every other method runs on the old interpreter,
 which decodes raw IL on every instruction (`src/runtime/exec.c`, `iron_exec_instructions`, and
 `src/runtime/exec_method.c`, `iron_exec_method`). The rest of the design is planned. The old interpreter's state and
 defects are in [review/perf-interpreter.md](../review/perf-interpreter.md) and
@@ -93,13 +94,15 @@ the conversions and the type-initializer triggers (`ir_arith.h` holds the conver
 | A call to a method that references a missing method or field | `MissingMethodException` / `MissingFieldException` at the call site, before the method starts | thrown inside the method, where a local `catch` catches it | at the call site (translation fails) |
 | `int.MinValue % -1`, `long.MinValue % -1` | `OverflowException` | returns 0 | `OverflowException` |
 | `(int)double.NaN`, `(int)1e20`, `(uint)-5.0`, `(ulong)-1e20` | 0, `Int32.MaxValue`, 0, 0 (saturating) | C conversions (undefined behavior in C; `Int32.MinValue` on x86) | saturating, section 6.5 |
-| Filter of an outer frame and `finally` of an inner frame | filter runs first (two passes, I.12.4.2.5) | inner `finally` first | two passes |
+| Filter of an outer frame and `finally` of an inner frame | filter runs first (two passes, I.12.4.2.5) | inner `finally` first | two passes within an activation (section 9.1) |
 | Static method call or `newobj` of a type with a type initializer, no `beforefieldinit` | initializer runs first (I.8.9.5) | only static field accesses trigger it | precise triggers, section 10 |
 | `object.ReferenceEquals` of two loads of the same literal | `True` | `True` (interned per method) | `True` (interned at the first execution of each `ldstr`) |
 
 An unhandled exception on .NET (measured with a filter, an inner and an outer `finally`): pass 1 runs the filter, the
 runtime prints `Unhandled exception.` and the stack trace on stderr, then pass 2 runs the inner and the outer
-`finally`, then the process aborts (exit code 134 on Linux). IronIR follows that order.
+`finally`, then the process aborts (exit code 134 on Linux). IronIR runs the filter first, but until step 6 the
+report comes after the `finally` blocks: pass 1 stops at the activation's entry, and the exception reaches the
+thread's base, which reports it, only after pass 2 left the activation (section 9.1).
 
 ## 3. Pipeline
 
@@ -167,7 +170,7 @@ assignment, emission), `ir_run.c` (the loop, the frame stack, the entries from t
 of IronIR), `ir_arith.h` (the arithmetic, comparison and conversion rules as `static inline` functions, used by the
 handlers and by the emitter's constant folding), `ir_opcodes.def` (the instruction set) and `ir_internal.h` (slots,
 units, frame records, `iron_ir_method_t`), `ir_gcmap.c` (the root enumeration over frame descriptors and stack
-shapes). Planned as they are needed: `ir_eh.c` (the two-pass exception dispatcher), `ir_calls.c` (inline caches,
+shapes), `ir_eh.c` (the two-pass exception dispatcher). Planned as they are needed: `ir_calls.c` (inline caches,
 delegate stubs), and
 `ir_intrinsics.c`; the frame stack and the internal-call marshaling move out of `ir_run.c` when they grow.
 `iron_ir_method_t` is opaque outside them: `runtime.h` only declares the pointer field of `iron_runtime_method_t`.
@@ -205,7 +208,7 @@ Slots carry no tag.
 ### 4.2 Frame layout
 
 ```
-fp -> [ arguments ][ locals ][ hidden locals ][ temporaries (evaluation stack) ]
+fp -> [ arguments ][ locals ][ hidden locals ][ filter region ][ temporaries (evaluation stack) ]
 ```
 
 - **Arguments** in signature order, `this` first; a value-type argument takes its slot count; a value-type `this` is a
@@ -214,11 +217,15 @@ fp -> [ arguments ][ locals ][ hidden locals ][ temporaries (evaluation stack) ]
 - **Locals** in signature order. All locals are zeroed at entry, with or without `localsinit` (III.1.8.1.1 requires
   zeroing for verifiable code; zeroing always keeps the GC scan of locals precise and costs one `memset` of a size known
   at translation).
-- **Hidden locals**: the exception object of each catch and filter clause (for `rethrow` and for the handler's initial
-  stack), the return address of each finally clause (section 9.3), the object of a `newobj` while its constructor
-  runs, the saved state of synchronized methods. Reference-holding hidden locals are cleared when their use ends (the
-  `newobj` object when the constructor returns, a caught exception when its handler is left), so they never keep an
-  object alive longer than .NET would; methods with filters also reserve the filter region (section 9.2).
+- **Hidden locals**: the object of a `newobj` while its constructor runs (one slot, when the method has a `newobj`),
+  then one slot per exception clause, in the clause table's order: the exception of a catch or filter clause (for
+  `rethrow`; a root of the frame descriptor), the return address of a finally or fault clause (section 9.3); the
+  saved state of synchronized methods is planned (section 7.11). The `newobj` object is cleared when the constructor
+  returns and a caught exception when `leave` exits its handler, so they do not keep an object alive after their use;
+  a handler left by an exception keeps its exception until the frame returns or the slot is reused.
+- **Filter region**: in methods with filters, the temporaries of filter code (section 9.2), as many slots as the
+  deepest stack of the method's filters plus the widest entry and two (`measure_filters` in `ir_emit.c`); filter code
+  that would need more is not translated.
 - **Temporaries**: the evaluation stack. Stack depth `d` maps to a fixed slot offset, the sum of the slot counts of the
   entries below it; the abstract interpretation guarantees that the entries below depth `d` have the same types on
   every path (section 6.2), so the offset of each depth is the same at every instruction of a block, and the emitter
@@ -266,8 +273,9 @@ the full slot, a rounding of an `R8` into an `R4` view); the copying form conver
   thread ends, and the next chunk is reused when it is large enough, so a loop calling across a chunk boundary
   allocates nothing (implemented: `place_frame` and `next_chunk` in `ir_run.c`; records come in chunks of 4,096).
 - **Frame records** live in a separate per-thread stack of fixed-size record chunks, linked and never reallocated
-  (`iron_ir_frame_t`: the method's IR, the frame pointer, the current IR offset of that frame, the caller record, a
-  generic-context field reserved for shared generic code, flags), so a pointer to a record stays valid. Keeping
+  (`iron_ir_frame_t`: the method's IR, the frame pointer, the current IR offset of that frame, the caller record, the
+  return address, the chunk limits, the old-interpreter frame of an entry, flags), so a pointer to a record stays
+  valid. Keeping
   records outside the slot array is what allows a callee's arguments to overlap the caller's temporaries (section
   7.1): the callee's locals and temporaries follow its arguments, over the caller's dead temporaries above the
   arguments and past the caller's frame end, where no live caller data lies.
@@ -300,15 +308,16 @@ the full slot, a rounding of an `R8` into an `R4` view); the copying form conver
   `InsufficientExecutionStackException` take with room left, and `IRON_EXEC_SUFFICIENT_CALLS` (32) average calls
   capped at half of `native_stack_span`, the native stack above `native_stack_limit` at the thread's first managed
   call; the cap keeps a small thread (`maxStackSize`) usable. The frame-stack side (`iron_ir_stack_sufficient`) looks
-  above the thread's innermost record (`top`): the room left in its slot and record chunks, the chunks after them
-  (their frames are dead and `next_chunk` reuses them) and the part of `stack_limit` no chunk reserves yet, added up
-  because both chunk lists share that limit. The native side is a few compares; the frame-stack side walks the chunks
-  above `top`. The old interpreter's evaluation stack, which also ends the process when a call needs more than is left,
-  is not part of the rule.
+  above the thread's innermost record (`top`): every frame takes room in both chunk lists, so each list must be able
+  to take half of `IRON_EXEC_SUFFICIENT_STACK` more, in the room left in its current chunk and the chunks after it
+  (their frames are dead and `next_chunk` reuses them) and in whole new chunks of the size `next_chunk` opens, and
+  the new chunks of both lists must fit together in the part of `stack_limit` no chunk reserves yet. The native side
+  is a few compares; the frame-stack side walks the chunks above `top`. The old interpreter's evaluation stack, which
+  also ends the process when a call needs more than is left, is not part of the rule.
 - Measured depths of a recursion that stops at the first false result, on 64-bit Linux, Release (.NET 10 in
-  parentheses): on the main thread about 598,000 translated frames and about 2,700 old-interpreter frames (171,651);
-  on a 256 KiB thread 1,165 translated and 17 old-interpreter frames (2,618); on a 512 KiB thread 3,504 and 84
-  (8,080); on a 1 MiB thread 8,186 and 217 (19,002). The old interpreter's depth is bounded by its native frames,
+  parentheses): on the main thread about 597,000 translated frames and about 2,700 old-interpreter frames (171,651);
+  on a 256 KiB thread 1,112 translated and 19 old-interpreter frames (2,618); on a 512 KiB thread 2,972 and 86
+  (8,080); on a 1 MiB thread 8,183 and 219 (19,002). The old interpreter's depth is bounded by its native frames,
   which move to the frame stack with the methods in step 4 (section 14). A debug build without optimization is
   deeper in native frames: compiled by clang at `-O0` with AddressSanitizer, one activation of `run` takes about 80
   KiB, so a chain of calls that alternates between the engines reaches the native margin after about 20 levels of a
@@ -350,8 +359,10 @@ Invariants the emitter keeps so shapes stay true:
 
 Debug builds check the maps: under `--gc-stress` (a collection before every allocation), every reference slot a shape
 or a frame descriptor lists must hold null or a live object, and a failure reports the method, IR offset and slot. A
-filter activation (section 9.2) is enumerated with the shapes of the filter's code and the frame descriptor of its
-method; the frame record it interrupted is enumerated with its own shape at its saved offset.
+filter's record (section 9.2) is enumerated with the shapes of the filter's code only: it shares the frame of its
+method, whose own record, further down, reports the frame descriptor. The record the filter interrupted is enumerated
+with its own shape at its saved offset, and the exceptions of the thread's dispatches in progress (section 9.1) are
+roots too.
 
 Managed pointers in roots are first tested against the thread's frame-stack chunks (a pointer into a frame needs no
 object, a range test per chunk), then resolved to their containing object by the GC's address-to-object lookup (today
@@ -701,8 +712,9 @@ the value is copied to depth `d` after the constructor returns.
 multi-dimensional arrays allocate from their arguments (today's `allocate_array_for_constructor`).
 
 Calls from **filter code** (section 9.2) cannot use the overlap, because the throwing frames above the filter's frame
-are still on the stack; the emitter gives every call inside a filter the copying form, which copies the arguments to
-the top of the frame stack.
+are still on the stack. A filter's record has a record limit of itself plus one, so every call of filter code leaves
+the inlined fast path for `place_frame`, which places the callee's frame past the interrupted frames and copies the
+arguments there; calls of other code pay nothing for it.
 
 ### 7.2 Virtual calls
 
@@ -944,58 +956,79 @@ the array.". The exception types come from the well-known type table, not from n
 ### 9.1 Two passes
 
 I.12.4.2.5: the first pass searches for a handler, running filters; the second walks back to it running `finally` and
-`fault` handlers; then the handler starts. With all managed frames on the explicit frame stack, IronIR implements it
-directly:
+`fault` handlers; then the handler starts. With the managed frames of an activation on the explicit frame stack,
+IronIR implements it directly (`ir_eh.c`):
 
-- The method's clause table is in IR offsets (try start and end, handler start and end, filter start) with catch types
-  resolved at translation, including TypeSpecs and catch types of generic methods (fixing "catch type cannot be
-  resolved"); clauses keep the metadata order, innermost first (I.12.4.2.5 requires nested try blocks to come first).
-- **Pass 1** walks frame records from the throwing frame outward, through transparent boundaries (section 7.10). In
-  each frame it tests the clauses whose try range contains the frame's current IR offset, in table order: a typed
-  catch by assignability of the exception's type; a filter by running it (section 9.2). The walk stops at the first
-  match or at a catching boundary.
-- **Pass 2** walks the same frames again up to the handler's frame. In every frame above it, it runs the `finally` and
-  `fault` handlers whose try range contains the frame's offset, innermost first, then pops the frame; in the
-  handler's frame it runs those of the clauses that come before the matched clause in the table and contain the
-  offset. The handler's frame resumes at the handler (a catch handler, or the filtered handler of a filter that
-  accepted) with the exception object at depth 0, stored in the clause's hidden local for `rethrow`.
-- **Dispatch state** (the exception in flight, the pass, the target frame record and clause, the frame pass 2 has
-  reached) lives in a per-thread stack of dispatch records, rooted for the GC. A dispatch can start while another is
-  in progress (a filter or a finally block that throws and catches inside itself, a finally of pass 2 that calls a
-  method that throws), so the records nest: the inner dispatch ends before the outer one continues, or replaces it
-  (an exception leaving a finally block of pass 2 abandons the outer dispatch, section 9.3).
-- **No handler**: at a catching boundary the exception is converted as section 7.10 lists, after pass 2 ran the
-  finally blocks of the frames above it. On a thread's outermost frame, the runtime reports the unhandled exception as
-  .NET does (`iron_exec_fail_unhandled`: "Unhandled exception." and `ToString()` on stderr), then runs pass 2 to the
-  thread's base, then aborts, the order .NET shows (section 2.4).
+- The method's clause table (`iron_ir_clause_t`) is in IR units (try start and end, handler start and end, filter
+  start) with catch types resolved at translation through the calling method's context, so TypeSpecs and catch types
+  of generic methods resolve; clauses keep the metadata order, innermost first (II.19). A clause whose handler is
+  unreachable protects no reachable code and is left out. IL offsets become IR units through the map of each IL
+  offset to the first unit emitted at or after it, so the ranges, which start and end at block boundaries, keep their
+  meaning.
+- **Pass 1** (`iron_ir_dispatch_begin`) walks frame records from the throwing frame outward. In each frame it tests
+  the clauses whose try range contains the frame's current IR unit, in table order: a typed catch by assignability of
+  the exception's type; a filter by running it (section 9.2). The walk stops at the first match or after the
+  activation's entry record. Transparent and catching boundaries (section 7.10) are planned: today every activation
+  boundary stops pass 1, so a handler below an old-interpreter frame or an internal call is not seen. Then the
+  exception leaves the activation after pass 2 ran its `finally` blocks, and the caller (the old interpreter, which
+  handles it in one pass as before) takes it over; a filter there runs after them, the order of section 2.4.
+- **Pass 2** (`iron_ir_unwind`) walks the same frames again up to the handler's frame. In every frame it runs the
+  `finally` and `fault` handlers whose try range contains the frame's offset, in table order (innermost first), then
+  pops the frame; in the handler's frame it runs those of the clauses that come before the matched clause. A handler
+  runs in the loop itself: the frame resumes at it with a null return address in the clause's slot, and its
+  `endfinally` comes back to the unwinder. The handler's frame resumes at the handler (a catch handler, or the
+  filtered handler of a filter that accepted) with the exception at depth 0 and in the clause's hidden local.
+- **Dispatch state** (`iron_ir_dispatch_t`: the exception, the frame and clause pass 1 found, the frame pass 2 has
+  reached, the IR unit there, the next clause to consider and the `finally` or `fault` handler it runs) lives in a
+  per-thread stack of dispatch records whose exceptions the GC enumerates. A dispatch can start while another is in
+  progress (a filter or a `finally` block that throws and catches inside itself, a `finally` of pass 2 that calls a
+  method that throws), so the records nest. Each activation knows where its own dispatches start, so pass 2 and the
+  checks of `endfinally` never touch a caller's.
+- A dispatch that resumes a frame outside the `finally` or `fault` handler another dispatch of the same activation is
+  running there, or that pops that frame, abandons that dispatch, whose exception is lost, as on .NET (section 9.3).
+- **Resuming**: the unwinder does not dispatch the next instruction itself. The loop returns to `iron_ir_run`, which
+  enters it again at the resumed record with the polls left. A dispatch reachable from the exception path of every
+  handler makes GCC 16 stop folding the table load into each handler's indirect jump, one instruction more per IR
+  instruction (measured on the Release build).
+- **No handler**: the exception leaves the activation as an `IRON_ERR_EXCEPTION` result with the thread's current
+  exception set, after pass 2 ran the `finally` and `fault` handlers of its frames. The caller converts it as section
+  7.10 lists, and on a thread's outermost frame the runtime reports it (`iron_exec_fail_unhandled`: "Unhandled
+  exception." and `ToString()` on stderr). .NET reports before pass 2 (section 2.4); IronIR gets that order when pass
+  1 crosses activation boundaries (step 6).
+- A failure of a call out of IronIR that raised no exception becomes `InvalidProgramException` (or
+  `OutOfMemoryException` when an allocation failed), as the old interpreter reports it, so a handler can catch it.
 
 ### 9.2 Filters
 
 A filter runs in pass 1 while every frame above its own is still on the stack, as I.12.4.2.5 and .NET require. Its
-code uses its method's arguments and locals (the same `fp`), but its temporaries live in a **filter region** of the
-frame, slots reserved between the hidden locals and the ordinary temporaries only in methods that have filters,
-because the ordinary temporaries hold the arguments of the callee frames above. Calls inside the filter copy their
-arguments to the top of the stack (section 7.1). The filter runs as a nested invocation of the loop with a filter
-record on top of the frame stack, enumerated by the GC as section 4.4 describes; `endfilter` returns its `I4` result
-to the search. A filter contains no protected blocks of its own (I.12.4.2.7); an exception raised by the filter's
-code, or by a method it calls that does not handle it, is intercepted and the filter returns
-`exception_continue_search` (III.3.34), which is also what .NET and today's interpreter do.
+code uses its method's arguments and locals (the same `fp`), but its temporaries live in the **filter region** of the
+frame (section 4.2), because the ordinary temporaries hold the arguments of the callee frames above. The filter runs
+as a nested activation of the loop (`iron_ir_run`) with a filter record (`IR_FRAME_FILTER | IR_FRAME_ENTRY`) above
+the innermost record: its `fp` is its method's frame, its caller the innermost interrupted record, and calls inside
+the filter copy their arguments past them (section 7.1). The GC enumerates it as section 4.4 describes. `endfilter`
+is translated as the `RET` of its `I4` result, which ends the activation; any nonzero result accepts, as the old
+interpreter does. A filter contains no protected blocks of its own (I.12.4.2.7) and no clause of its frame applies
+to its code; an exception raised by the filter's code, or by a method it calls that does not handle it, ends the
+filter's activation after its own pass 2 (the `finally` blocks of the methods the filter called run), and the filter
+returns `exception_continue_search` (III.3.34), which is also what .NET and the old interpreter do. A nested
+activation checks the native stack as every managed call made in C does (`iron_exec_check_native_stack`).
 
 ### 9.3 `leave`, `endfinally`, nested handlers
 
 - `leave` from a try or catch block with finally clauses between it and the target is expanded at translation into
-  `callfinally F1; callfinally F2; ...; br target` (III.3.46: the stack is emptied, the finally handlers of the exited
-  try blocks run innermost first). `callfinally F` stores the return IR offset in F's hidden return slot and
-  jumps to F's handler; `endfinally` reads the slot and jumps back. The same finally reached by pass 2 has the
-  sentinel "return to the unwinder" in its slot. No continuation is allocated, which removes today's
+  `CALLFINALLY F1; CALLFINALLY F2; ...; BR target` (III.3.46: the stack is emptied, the finally handlers of the exited
+  try blocks run innermost first), preceded by clearing the hidden local of each catch or filter handler it exits.
+  `CALLFINALLY A, C` stores the address of the next unit in slot A, F's hidden return slot, and jumps to F's handler;
+  `ENDFINALLY A` jumps to the address in the slot. The same finally reached by pass 2 has a null address in its slot,
+  which returns to the unwinder. No continuation is allocated, which removes the old interpreter's
   `iron_finally_continuation_t` allocation per `leave`.
 - A finally clause cannot be re-entered while it runs, so one return slot per clause suffices; nested protected blocks
   inside a handler are ordinary clauses with their own slots.
-- An exception thrown inside a `finally` or `fault` handler during pass 2 abandons the current dispatch and starts a
-  new one from the handler's offset; the replaced exception is dropped, as .NET and today's interpreter do.
-- `rethrow` raises the exception stored in the hidden local of the innermost catch handler enclosing the instruction,
-  even from a finally inside that catch (I.12.4.2.8.2.2), known at translation; the original exception object is
-  rethrown.
+- An exception thrown inside a `finally` or `fault` handler during pass 2 starts a new dispatch from the handler's
+  offset. If it is caught inside that handler, the first dispatch continues; if it leaves the handler, it abandons
+  the first one and the replaced exception is dropped, as .NET and the old interpreter do.
+- `RETHROW A` raises the exception in slot A, the hidden local of the innermost catch or filtered handler enclosing
+  the instruction, known at translation (I.12.4.2.8.2.2); the original exception object is rethrown.
 - An exception thrown by the runtime itself (null reference, overflow, invalid cast, index, division, type
   initialization, out of memory) is created by the instruction's slow path and dispatched exactly like `throw`.
 
@@ -1215,7 +1248,7 @@ Each step keeps `default`, `asan`, `m32` and `tsan` green, adds its regression t
 perf-interpreter.md and interpreter-semantics.md. Benchmarks are run on a Release build before and after the steps that
 change speed. A host option `--engine old|ir` (a command-line option, not configuration through the environment)
 selects the engine while both exist: `old` runs every method on the old interpreter; `ir` runs each method on IronIR
-wherever IronIR supports it (every instruction of the method and, before step 4, no exception clauses) and on the old
+wherever IronIR supports it (every instruction of the method; before step 4, also no exception clauses) and on the old
 interpreter otherwise, which is also the default once step 2 lands. Regression tests of fixes only IronIR has (the
 two-pass order from step 4, the precise class-init triggers from step 3, the coercions and saturating conversions
 from step 2) are listed as IR-only and excluded from the `old` run. The `ir` run of the whole suite is a gate from
@@ -1335,7 +1368,7 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
      receiver is a boxed `T` or a null reference for a `Nullable<T>` (`BOX_PTR`, `iron_box_storage_value`).
    - Not translated yet: thread statics, RVA and literal fields; `ldtoken`, `ldftn`/`ldvirtftn` and delegates; the
      prefixes other than `constrained.`; `newobj` of arrays, strings and abstract types; a native-int array index or
-     length; the checked forms of section 6.4. An exception still leaves every frame of its activation (step 4).
+     length; the checked forms of section 6.4.
    - Tests: `examples/IrPointerTest.cs` (managed pointers to locals, arguments, fields, statics and elements of every
      width, value-type instance methods, writes through callees, and the faults), `examples/SmallRefTest.cs` (pointers
      to `bool`, `byte`, `sbyte`, `short`, `ushort` and `char` locals and arguments in both engines, written to by the
@@ -1347,7 +1380,22 @@ step 2 on; the `old` run (without the IR-only tests) is a gate until step 6 dele
      and executing assembly across translated frames), the `--gc-stress` run of every example, and the translation
      count of `iron.ir-check`.
 4. **Exceptions**: two-pass dispatch, filters, `leave` expansion, `rethrow`; methods with clauses move to IronIR; across
-   engine boundaries pass 1 stops at an old frame (the transitional limitation, gone in step 6).
+   engine boundaries pass 1 stops at an old frame (the transitional limitation, gone in step 6). **Implemented**
+   (section 9): `ir_eh.c` holds both passes and the dispatch stack, the loop runs `CALLFINALLY`, `ENDFINALLY` and
+   `RETHROW`, the emitter expands `leave` and gives filters their region, and the clause table is resolved at
+   translation. A method without clauses pays nothing at run time: the dispatcher runs only when an exception reaches
+   a translated frame. Measured on the Release benchmarks (section 2.6 of perf-interpreter.md), Exceptions fell from
+   2,294 to 179 million instructions and Collections from 1,593 to 477; an activation entered from the old
+   interpreter costs about 15 instructions more (Dispatch, which enters one per delegate or virtual call from its old
+   `Main`, 5,417 to 5,474 on the same tree).
+   - Tests: `examples/IrExceptionTest.cs` (catch order, `leave` through nested `finally` blocks, filters before inner
+     `finally` blocks across frames, rejecting, throwing and catching filters, filters over a 3,000-frame stack that
+     call deep themselves, `rethrow`, exceptions replaced and caught inside `finally` blocks, abandoned dispatches
+     across frames, runtime faults, catch types of generic methods, value types across a handler, a 1,000-frame
+     unwind, constructors and type initializers that throw, and both directions across the old interpreter; IR-only,
+     because the old interpreter runs an outer filter after the inner `finally` blocks), the existing exception
+     examples, which now run on IronIR, `examples/StackGuardTest.cs` (its recursion, which has a handler, now runs on
+     IronIR), the `--gc-stress` run of every example, and the translation count of `iron.ir-check`.
 5. **The rest**: prefixes, `calli`, `jmp`, `tail.`, `localloc`, `cpblk`/`initblk`, typed references, `arglist`,
    synchronized methods, thread statics as available.
 6. **Remove the old interpreter**: `iron_exec_instructions`, the tagged frame arguments and locals, `call_method`'s

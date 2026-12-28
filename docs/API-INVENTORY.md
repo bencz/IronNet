@@ -2,19 +2,19 @@
 
 Declared public/protected types and member signatures, including property/event accessors. Presence is not behavioral or binary conformance.
 
-Types present: 416/2417. Member signatures present: 5337/32559.
+Types present: 423/2417. Member signatures present: 5677/32559.
 
 | Namespace | Types present | Types required | Signatures present | Signatures required |
 | --- | ---: | ---: | ---: | ---: |
 | Microsoft.Win32.SafeHandles | 0 | 11 | 0 | 23 |
-| System | 173 | 256 | 2367 | 3770 |
+| System | 175 | 256 | 2457 | 3770 |
 | System.CodeDom.Compiler | 0 | 2 | 0 | 50 |
 | System.Collections | 25 | 25 | 361 | 365 |
 | System.Collections.Concurrent | 0 | 10 | 0 | 145 |
 | System.Collections.Generic | 41 | 41 | 405 | 418 |
 | System.Collections.ObjectModel | 8 | 8 | 100 | 100 |
-| System.Collections.Specialized | 5 | 17 | 37 | 268 |
-| System.ComponentModel | 8 | 180 | 26 | 1618 |
+| System.Collections.Specialized | 5 | 17 | 39 | 268 |
+| System.ComponentModel | 8 | 180 | 30 | 1618 |
 | System.ComponentModel.Design | 0 | 60 | 0 | 476 |
 | System.ComponentModel.Design.Serialization | 0 | 19 | 0 | 135 |
 | System.Configuration.Assemblies | 2 | 2 | 11 | 11 |
@@ -71,8 +71,8 @@ Types present: 416/2417. Member signatures present: 5337/32559.
 | System.Security.Principal | 0 | 6 | 0 | 35 |
 | System.Text | 10 | 26 | 250 | 418 |
 | System.Text.RegularExpressions | 0 | 12 | 0 | 197 |
-| System.Threading | 33 | 67 | 243 | 688 |
-| System.Threading.Tasks | 8 | 18 | 118 | 419 |
+| System.Threading | 33 | 67 | 257 | 688 |
+| System.Threading.Tasks | 13 | 18 | 348 | 419 |
 | System.Timers | 0 | 4 | 0 | 35 |
 | System.Transactions | 0 | 34 | 0 | 180 |
 | System.Web | 0 | 1 | 0 | 31 |

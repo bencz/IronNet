@@ -1,0 +1,8 @@
+unobserved: raised 1, sender is a Task: True, observed before SetObserved: False, inner 1 InvalidOperationException never observed, message: A Task's exception(s) were not observed either by Waiting on the Task or accessing its Exception property. As a result, the unobserved exception was rethrown by the finalizer thread. (never observed), observed after SetObserved: True
+two exceptions: raised 1, sender is a Task: True, observed before SetObserved: False, inner 2 FormatException a, message: A Task's exception(s) were not observed either by Waiting on the Task or accessing its Exception property. As a result, the unobserved exception was rethrown by the finalizer thread. (a) (b), observed after SetObserved: True
+Exception read: raised 0
+Wait: raised 0
+await: raised 0
+canceled: raised 0
+Task.Run: raised 1, sender is a Task: True, observed before SetObserved: False, inner 1 FormatException from Task.Run, message: A Task's exception(s) were not observed either by Waiting on the Task or accessing its Exception property. As a result, the unobserved exception was rethrown by the finalizer thread. (from Task.Run), observed after SetObserved: True
+after removing the handler: raised 0

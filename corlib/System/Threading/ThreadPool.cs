@@ -189,13 +189,20 @@ namespace System.Threading
             s_dequeuedAtStarvationCheck = s_dequeued;
             try
             {
-                s_starvationTimer ??= new TimerQueueTimer(CheckStarvation, null, fireOnTimerThread: true);
+                s_starvationTimer ??= CreateStarvationTimer();
                 s_starvationTimer.Change(StarvationDelayMs, Timeout.UnsignedInfinite);
                 s_starvationCheckScheduled = true;
             }
             catch (Exception)
             {
             }
+        }
+
+        // Creating the callback (ldftn) sits in its own method so that the frequent early return of ScheduleStarvationCheck
+        // stays on IronIR, which does not translate ldftn.
+        private static TimerQueueTimer CreateStarvationTimer()
+        {
+            return new TimerQueueTimer(CheckStarvation, null, fireOnTimerThread: true);
         }
 
         // Runs on the timer thread: when queued work made no progress since the check was scheduled, one more worker.
@@ -223,9 +230,24 @@ namespace System.Threading
             }
         }
 
+        // The work items waiting in the queue, oldest first (TaskScheduler.GetScheduledTasks of the default scheduler).
+        internal static object[] GetQueuedWorkItems()
+        {
+            lock (s_lock)
+            {
+                object[] items = new object[s_count];
+                for (int i = 0; i < s_count; i++)
+                {
+                    items[i] = s_queue[(s_head + i) % s_queue.Length];
+                }
+                return items;
+            }
+        }
+
         private static void WorkerLoop()
         {
             Thread currentThread = Thread.CurrentThread;
+            currentThread._isThreadPoolThread = true;
             while (true)
             {
                 IThreadPoolWorkItem workItem;

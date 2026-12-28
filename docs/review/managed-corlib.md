@@ -33,10 +33,12 @@ are the examples named in section 2. Paths are relative to the repository root.
   `CharUnicodeInfo`, and creating any other culture throws `CultureNotFoundException` with .NET's message.
 - Async runs on a managed thread pool (`corlib/System/Threading/ThreadPool.cs`: one global queue, background workers,
   starvation-driven injection) and a timer queue (`TimerQueue.cs`: one background thread over a min-heap of due times).
-  `Task.Start`/`Run`, `Task.Yield`, `ContinueWith`, `SynchronizationContext.Post` and `ThrowAsync` queue to the pool.
+  The default `TaskScheduler` queues tasks to the pool (a `LongRunning` one gets a thread of its own); `Task.Yield`,
+  `SynchronizationContext.Post` and `ThrowAsync` queue to it directly.
   The first await continuation of a completing task runs on the completing thread when that thread may run it and
-  `RuntimeHelpers.TryEnsureSufficientExecutionStack` allows, as in .NET; the others are queued to the pool or posted
-  to their captured context first (a posted continuation runs without making the context current, as in .NET).
+  `RuntimeHelpers.TryEnsureSufficientExecutionStack` allows, as in .NET; the others are queued to the pool, posted
+  to their captured context or started on their captured scheduler first (a posted continuation runs without making
+  the context current, as in .NET).
   `Task.Delay`, `CancelAfter` and `Timer` are timers of the queue (`examples/ThreadPoolTimerTest.cs`). Queuing throws
   only when the item could not be queued (`Task.Start` then faults the task); a worker or timer thread that cannot
   start once it is queued is retried by the starvation check or the next queued item, and a task runs only from
@@ -49,8 +51,9 @@ are the examples named in section 2. Paths are relative to the repository root.
   and a `Task.Delay` where .NET 10 uses `Task.WaitAsync`. `Semaphore` throws `SemaphoreFullException` and .NET's
   argument exceptions, and `Task.Delay` takes .NET's timer range, up to 4294967294 ms
   (`examples/SemaphoreSlimTest.cs`). Instructions per operation on a Release build (callgrind): uncontended `Wait` and
-  `Release` 43.6K, against 4.7K for a `lock` block, because their value-type locals and exception clauses keep them on
-  the old interpreter (IronIR does not translate either yet); `WaitAsync` completed by `Release` and waited for 77K; a
+  `Release` 43.6K, against 4.7K for a `lock` block, measured while their value-type locals and exception clauses kept
+  them on the old interpreter (IronIR now translates both; not measured again); `WaitAsync` completed by `Release` and
+  waited for 77K; a
   timed `WaitAsync` completed the same way 455K, mostly the linked token source, the delay timer and the pool hop.
 - `GCHandle`, `WeakReference` and `WeakReference<T>` hold handles of the collector's handle table (`src/gc/handles.c`)
   through the internal calls of `src/corlib/marshal.c`. Pinning follows .NET's rule (an object that holds references,
@@ -62,10 +65,10 @@ are the examples named in section 2. Paths are relative to the repository root.
   `enable_finalization` off keeps one handle-table slot per weak reference ever created; the serialization
   members are absent with the rest of `System.Runtime.Serialization` (`examples/GCHandleTest.cs`,
   `examples/WeakReferenceTest.cs`).
-- Top risk 1, async: there is no `TaskScheduler` or `TaskFactory`, and `ContinueWith` offers 2 of its 40 overloads
-  (section 2).
+- Top risk 1, async cost: IronIR does not translate the `volatile.` prefix, so every `Task` member that touches a
+  volatile field runs on the old interpreter (section 2); `Parallel` is absent (section 3).
 - Top risk 2, missing contract surface: a netstandard binary that touches an absent member fails with
-  `MissingMethodException`; `TaskFactory`, file IO, `DateTime` parsing and custom attribute reflection are the gaps
+  `MissingMethodException`; file IO, `DateTime` parsing and custom attribute reflection are the gaps
   most programs hit (section 3).
 - Top risk 3, VM-coupled gaps: `Type` does not derive from `MemberInfo`, exceptions have no stack traces, strings have
   no NUL terminator (section 2).
@@ -88,9 +91,9 @@ are the examples named in section 2. Paths are relative to the repository root.
   change handlers keep the `Thread`'s culture fields, as .NET's thread-static ones (`examples/ExecutionContextTest.cs`,
   `examples/CultureFlowTest.cs`).
   Known divergence to undo: the box's `MoveNext` and the builders' `Start` restore the contexts without .NET's
-  `try`/`finally`, because IronIR does not translate methods with exception clauses yet and such a method would run
-  on the old interpreter on every await; a builder that throws (misuse) therefore leaves them changed. .NET's
-  `try`/`finally` comes back once IronIR runs exception clauses (section 2). Other differences: there is no
+  `try`/`finally`, written while IronIR did not translate methods with exception clauses; a builder that throws
+  (misuse) therefore leaves them changed. IronIR now runs exception clauses, so .NET's `try`/`finally` can come back
+  (section 2). Other differences: there is no
   serialization member;
   `Thread.UnsafeStart` and `CancellationToken.UnsafeRegister(Action<object>, object)` are internal (public in .NET,
   absent from .NET Standard 2.0), and the overloads taking an `Action<object, CancellationToken>` are absent.
@@ -134,8 +137,8 @@ are the examples named in section 2. Paths are relative to the repository root.
 - `Exception.StackTrace` is always null (`corlib/System/Exception.cs`): the VM records no trace at throw. Unhandled
   exceptions are reported like .NET (`Unhandled exception. <ToString()>`, abort) but without the `at ...` lines; so are
   `Environment.FailFast` and a failed `Debug.Assert` (`Process terminated.`, the message, abort).
-- `AppDomain.UnhandledException` and `TaskScheduler.UnobservedTaskException` do not exist.
-- Fix: stack capture at throw; the two events.
+- `AppDomain.UnhandledException` does not exist.
+- Fix: stack capture at throw; the event.
 
 ### [high] Reflection type hierarchy and names differ from .NET
 - Category: correctness, contract-mismatch. Status: CONFIRMED.
@@ -165,39 +168,62 @@ are the examples named in section 2. Paths are relative to the repository root.
   are the ASCII runs of the ignore-case comparisons and case mappings (`Globalization/Ordinal.cs` hands each code unit
   outside ASCII to the managed Unicode path); `Concat` allocates once (`examples/StringIgnoreCaseTest.cs`).
 
-### [medium] Async costs and the missing task scheduler
-- Category: performance, contract-mismatch. Status: CONFIRMED (code + measurement).
+### [medium] Async costs
+- Category: performance. Status: CONFIRMED (code + measurement).
 - In place, as in .NET (`Runtime/CompilerServices/AsyncTaskMethodBuilderOfTResult.cs`, `AsyncStateMachineBox.cs`,
   `Threading/Tasks/TaskCache.cs`): a builder creates its task only when it needs one. A method that completes
   synchronously returns the task of `Task.FromResult`: `Task.CompletedTask` for an `async Task`, a cached task for
   `bool`, for `int` in [-1, 9) and for the null of a reference type, otherwise one new task. A method that suspends
   allocates, at its first suspension, one box that is its task and holds the state machine, and one `MoveNext`
-  delegate; each suspension then adds one `AsyncContinuation`. Task state is one int updated with
-  `Interlocked.CompareExchange`, the continuation slot holds one continuation and becomes a list for more, the monitor
-  of `Wait` exists only once a thread blocks, and `GetResult` or `Result` of a completed task take no lock. An
-  `OperationCanceledException` thrown by an async method is the exception that awaiting rethrows. The `ValueTask<T>`
-  of a method that completes synchronously holds its result without a task. The first await continuation of a
-  completing task runs inline under .NET's conditions (no `RunContinuationsAsynchronously` on the task, enough stack,
-  the continuation's context current or none but the default one), and the others are scheduled before it
-  (`examples/AsyncBuilderTest.cs`). The stack guard answers on the main thread and on threads started with a
-  `maxStackSize` (`examples/StackGuardTest.cs`). On a 512 KiB thread it already reports too little stack at the first
-  frame of a method the old interpreter runs, where .NET allows thousands of frames, because the old engine's margin
-  (32 times the largest native call seen) takes most of such a stack; the example uses 2 and 4 MiB.
-- Measured on a Release build, in µs per call before and after this layout (state machines of an optimized build),
-  with .NET 10 last: synchronous `async Task` 12 and 5.8 (0.06), synchronous `async Task<int>` 16.8 and 5.4 (0.11),
-  awaiting `Task.FromResult` 29 and 9.4 (0.18), `Task.FromResult` 10.5 and 1.8 (0.02), ten nested awaits that
-  suspend once 187 and 68 (1.25), `Task.Yield` awaited and waited for 66 and 56 (11.4). Running the first
-  continuation inline then cut a chain of ten awaits completed by `TrySetResult` from 1.62M to 1.28M instructions
-  (callgrind).
-- Remaining differences: a `ContinueWith` continuation and the internal completions of `WhenAll`, `WhenAny` and
-  `Unwrap` run in registration order, without .NET's first pass that queues `ContinueWith` tasks before the
-  synchronous ones, and ignore `RunContinuationsAsynchronously`. `Task.FromResult` does not cache
-  the default of other value types or the null of `Nullable<T>`, which .NET does, so `ReferenceEquals` of two such
-  tasks is False here. There is no `TaskScheduler`, `TaskFactory`, `Task.Id`, or `IAsyncResult` on Task.
+  delegate; each suspension then adds one `AsyncContinuation`. An `OperationCanceledException` thrown by an async
+  method is the exception that awaiting rethrows. The `ValueTask<T>` of a method that completes synchronously holds
+  its result without a task (`examples/AsyncBuilderTest.cs`). The stack guard answers on the main thread and on
+  threads started with a `maxStackSize` (`examples/StackGuardTest.cs`). On a 512 KiB thread it already reports too
+  little stack at the first frame of a method the old interpreter runs, where .NET allows thousands of frames, because
+  the old engine's margin (32 times the largest native call seen) takes most of such a stack; the example uses 2 and
+  4 MiB.
+- The TPL is dotnet/runtime's (`Threading/Tasks/Task.cs`, `TaskOfTResult.cs`, `TaskContinuation.cs`,
+  `TaskFactory.cs`, `TaskFactoryOfTResult.cs`, `TaskScheduler.cs`, `TaskCompletionSource.cs`,
+  `TaskExceptionHolder.cs`): state flags updated with `Interlocked.CompareExchange`, contingent properties (token,
+  completion event, exception holder, children) created on first use, a continuation slot that holds one continuation
+  and becomes a list for more, the creation and continuation options with their validation, attached children,
+  `TaskScheduler.Default`, `Current` and `FromCurrentSynchronizationContext` with inlining through
+  `TryExecuteTaskInline`, `TaskFactory` and `TaskFactory<TResult>` (`StartNew`, `FromAsync`, `ContinueWhenAll`,
+  `ContinueWhenAny`), and `UnobservedTaskException`, raised by the finalizer of the exception holder of a faulted task
+  nobody observed. Completion runs the continuations in .NET's two passes: `ContinueWith` tasks without
+  `ExecuteSynchronously` are queued first and every await continuation but the first is scheduled, then the rest run;
+  inline only without `RunContinuationsAsynchronously` and with enough stack, and an await continuation only where
+  .NET's `IsValidLocationForInlining` allows (its captured context current, or no context and no scheduler but the
+  default ones). `examples/TaskContinueWithTest.cs`, `TaskFactoryTest.cs`, `TaskMembersTest.cs`,
+  `TaskSchedulerTest.cs` and `UnobservedTaskExceptionTest.cs` cover the families, options, validation and messages.
+- Adaptations: the current task is a field of `Thread`. A blocking wait waits on a monitor that the first waiter
+  creates and completion pulses, where .NET spins and then waits on a `ManualResetEventSlim`; waiting for a
+  completion another thread reserved blocks on it too. `AsyncContinuation` is .NET's `AwaitTaskContinuation` family
+  in one class (synchronization context, scheduler or thread pool). The default scheduler queues to the pool's one
+  global queue, so a queued task cannot be taken back: `Wait` on a task that is already queued never runs it inline,
+  where .NET runs it when it is still in the waiting pool thread's local queue. `FromAsync` over an `IAsyncResult`
+  waits for the handle of a pending operation on a background thread of its own (there is no
+  `RegisterWaitForSingleObject`). Exceptions are stored without `ExceptionDispatchInfo`, and there is no event
+  tracing or debugger notification.
+- Instructions per operation on a Release build (`perf stat`, user space, all threads): awaiting a completed
+  `Task<int>` 6.6K, `Task.Yield` awaited 16.3K, one link of a `ContinueWith` chain 92K, `Task.Run` 73K, an await
+  completed by `TrySetResult` on another thread 47.6K, one task of a `WhenAll` 36.7K. Most of it is the old
+  interpreter: IronIR does not translate the `volatile.` prefix yet, so every member that reads or writes the volatile
+  fields of `Task` (`m_stateFlags`, `m_contingentProperties`, `m_continuationObject`, volatile as in .NET) runs on the
+  old engine. With that prefix translated (measured with a local runtime change that ignores it, valid on x86-64 only)
+  the same operations cost 3.1K, 15K, 26K, 25.5K, 19.7K and 8.8K.
+- Remaining differences: `Task.FromResult` does not cache the default of other value types or the null of
+  `Nullable<T>`, which .NET does, so `ReferenceEquals` of two such tasks is False here. `Parallel` and
+  `ConcurrentExclusiveSchedulerPair` are absent.
 - Known divergence to undo: `AsyncStateMachineBox.MoveNext` and `AsyncContinuation.Start` (the builders' `Start`)
   restore the ExecutionContext and SynchronizationContext without the `try`/`finally` of .NET's
-  `ExecutionContext.RunInternal` and `AsyncMethodBuilderCore.Start`. It is a workaround for IronIR, which does not
-  translate methods with exception clauses yet; when it does, both get .NET's `try`/`finally` back.
+  `ExecutionContext.RunInternal` and `AsyncMethodBuilderCore.Start`, and `Task.ExecuteWithThreadLocal` and
+  `AsyncContinuation.RunInline` restore the contexts and the current task the same way (the delegate's exceptions are
+  caught there, so only a failing completion or rethrow leaves them changed). It was a workaround for IronIR, which
+  now translates finally clauses; all four are to get .NET's `try`/`finally` back.
+- Delegates: with `AsyncCallback` and `IAsyncResult` present, the compiler gives every delegate `BeginInvoke` and
+  `EndInvoke`; the VM implements only the constructor and `Invoke`, so calling them fails with a native error where
+  .NET throws `PlatformNotSupportedException` (VM side, planned in design/ironir.md).
 - Semantics that are right: `Task<T>.Result` and `Wait` wrap failures in `AggregateException`, an
   `OperationCanceledException` whose token does not match the task's faults it, and `Wait` after `Dispose` works
   (`examples/SilentFixesTest.cs`); SynchronizationContext capture/restore, `ConfigureAwait(false)`,
@@ -224,10 +250,10 @@ are the examples named in section 2. Paths are relative to the repository root.
   `IsHighResolution` is False. A finer clock needs a platform API.
 
 ### [medium] Public surface that is not in the contract, and blind spots in ApiAudit
-- Status: CONFIRMED (ApiAudit run with its arguments swapped: 16 extra public types, 76 extra visible members).
-- Examples: `protected Task(bool)`, `protected virtual Task.Execute()`, `protected bool Task.Finish(...)` (`Task.cs`);
-  `WaitHandle.ValidateTimeout/RemainingTimeout` (`Threading/WaitHandle.cs`); `DateTime.MinTicks/MaxTicks`;
-  `MemberInfo.SetHandle`; `Assembly.GetTypeCore`; `WaitHandle.WaitOne(int)` abstract instead of virtual.
+- Status: CONFIRMED (ApiAudit run with its arguments swapped: 19 public types and 365 member signatures that the
+  reference does not declare, members of newer .NET versions included).
+- Examples: `DateTime.MinTicks/MaxTicks`; `MemberInfo.SetHandle`; `Assembly.GetTypeCore`; `WaitHandle.WaitOne(int)`
+  abstract instead of virtual.
 - ApiAudit (`tools/ApiAudit/ApiSurface.cs`) compares names and signatures one way only. It does not report extras, wrong
   namespace, base type, implemented interfaces, abstract/virtual/sealed, enum values, constants, or indexer names. It
   therefore missed `get_Item` vs `get_Chars`, `Type` not deriving from `MemberInfo`, primitives lacking
@@ -294,8 +320,7 @@ P0, blocks typical console programs and most libraries:
 - String: `Normalize`/`IsNormalized`, the `sbyte*` constructors.
 - Numbers: `BigInteger`, `BinaryPrimitives`, `Convert.ToDateTime` (with `DateTime` parsing), `Random.Shared`.
 - Console: `ReadKey`, `KeyAvailable`, colors, cursor and window members, `IsOutputRedirected` (needs `isatty`).
-- Core types: `ArraySegment<T>`, `Activator`,
-  `IAsyncResult`, `AsyncCallback`, `IServiceProvider`, `IProgress<T>`, `Uri`, `TimeZoneInfo`.
+- Core types: `ArraySegment<T>`, `Activator`, `IServiceProvider`, `IProgress<T>`, `Uri`, `TimeZoneInfo`.
 - Attributes the compilers and libraries emit: `ObsoleteAttribute`, `SerializableAttribute`, `STAThreadAttribute`,
   `Debugger*Attribute`, `Assembly*Attribute`, `TupleElementNamesAttribute`, `TypeForwardedToAttribute`.
   (`ThreadStaticAttribute` exists and the type loader gives the fields it marks one copy per thread;
@@ -307,14 +332,13 @@ P0, blocks typical console programs and most libraries:
   serialization (`GetObjectData`) is absent.
 - Array and List: `ConvertAll`, `Find*`/`Exists`/`TrueForAll` on `Array`, `Copy` with `long` indexes, `ConstrainedCopy`.
 - IO: `Path`, `File`, `Directory`, `FileStream`, `StreamReader/Writer`, `BinaryReader/Writer`, `Stream.BeginRead`/
-  `EndRead`/`BeginWrite`/`EndWrite` (they need `IAsyncResult`), `Environment.GetCommandLineArgs/OSVersion`. The async
+  `EndRead`/`BeginWrite`/`EndWrite`, `Environment.GetCommandLineArgs/OSVersion`. The async
   members of `TextReader`, `TextWriter`, `Stream` and their string and memory subclasses are in place
   (`examples/AsyncIoTest.cs`).
 
 P1, async and threading:
-- `ThreadPool.RegisterWaitForSingleObject` (and `RegisteredWaitHandle`), `TaskScheduler`, `TaskFactory`,
-  `TaskContinuationOptions`, `WhenAll/WhenAny(IEnumerable<>)`, `ContinueWith` overloads,
-  `Task.Id/CurrentId/Factory/CreationOptions`, `Parallel`.
+- `ThreadPool.RegisterWaitForSingleObject` (and `RegisteredWaitHandle`), `Parallel` and its option, state and result
+  types, `ConcurrentExclusiveSchedulerPair`.
 - `ThreadLocal<T>`, `[ThreadStatic]`, `ManualResetEventSlim`, `SpinWait`,
   `SpinLock`, `Volatile`, `LazyInitializer`, `ReaderWriterLockSlim`, `CountdownEvent`, `Barrier`,
   `WaitHandle.WaitAny/WaitAll`, `Thread.Yield/SpinWait`, `Timeout`.
@@ -395,9 +419,8 @@ split:
   listed above. Each file names its source path in its header and is listed in `THIRD-PARTY-NOTICES.md`.
 - Tier A, pure managed, low VM demand (import next): System.Collections.Concurrent, Tuple, Lazy, Random, BitConverter,
   `Decimal` (`Decimal.DecCalc.cs` is fully managed since .NET Core 3.0), DateTime/TimeSpan formatting and parsing,
-  Regex in interpreter mode (no Reflection.Emit), Uri, XML, the TPL (`Task.cs`, `TaskScheduler`, `TaskFactory`,
-  continuations), `PortableThreadPool` and `TimerQueue` (managed since .NET 6; need only threads, a semaphore and
-  Interlocked).
+  Regex in interpreter mode (no Reflection.Emit), Uri, XML, `Parallel`, `PortableThreadPool` and `TimerQueue`
+  (managed since .NET 6; need only threads, a semaphore and Interlocked).
 - Tier B, what that code demands from the VM: `Interlocked.CompareExchange<T>`, `Volatile`, `[ThreadStatic]`, `Unsafe`
   (IL-only bodies; the interpreter must support byref arithmetic and `localloc`), `Span<T>`, `RuntimeHelpers`
   (`IsReferenceOrContainsReferences`, `GetHashCode(object)`, `EnsureSufficientExecutionStack`, `InitializeArray`),
@@ -457,7 +480,7 @@ split:
 
 ## 5. Suggested order of work
 
-1. `TaskScheduler`, `TaskFactory` and the `ContinueWith` family.
+1. `Parallel`, `ConcurrentExclusiveSchedulerPair` and `ThreadPool.RegisterWaitForSingleObject`.
 2. `Decimal` (import), `IConvertible`/`TypeCode`/`Convert`/`BitConverter`, and the `decimal` members of `Console`,
    `TextWriter`, `StringBuilder` and `Math`.
 3. Enum parsing and formatting over a cached names-and-values primitive; `Tuple`/`Lazy<T>`.

@@ -86,6 +86,21 @@ static uintptr_t native_stack_limit(iron_thread_context_t *thread, uintptr_t her
     return thread->native_stack_limit;
 }
 
+static inline uintptr_t check_native_stack(iron_thread_context_t *thread)
+{
+    uintptr_t here = iron_thread_stack_address();
+
+    if (here < native_stack_limit(thread, here)) {
+        iron_fail_fast("Stack overflow.");
+    }
+    return here;
+}
+
+uintptr_t iron_exec_check_native_stack(iron_thread_context_t *thread)
+{
+    return check_native_stack(thread);
+}
+
 /* Managed calls nest native calls, so deep recursion exhausts the native stack before anything else; .NET treats a
  * stack overflow as fatal, and so does this check, made on every managed call. It also measures what a call made by
  * the thread's current old-interpreter frame took, into the running average native_call_bytes (weight 1/8, so a single
@@ -93,7 +108,7 @@ static uintptr_t native_stack_limit(iron_thread_context_t *thread, uintptr_t her
  * address. */
 static uintptr_t ensure_call_stack_space(iron_thread_context_t *thread, const iron_method_body_t *body)
 {
-    uintptr_t here = iron_thread_stack_address();
+    uintptr_t here = check_native_stack(thread);
     const iron_stack_frame_t *caller = thread->current_frame;
 
     /* A call from IronIR code has the activation's native frames between it and the old frame. */
@@ -102,7 +117,7 @@ static uintptr_t ensure_call_stack_space(iron_thread_context_t *thread, const ir
 
         thread->native_call_bytes = thread->native_call_bytes == 0 ? bytes : thread->native_call_bytes - thread->native_call_bytes / 8u + bytes / 8u;
     }
-    if (here < native_stack_limit(thread, here) || body->max_stack > thread->eval_stack.capacity - thread->eval_stack.size) {
+    if (body->max_stack > thread->eval_stack.capacity - thread->eval_stack.size) {
         iron_fail_fast("Stack overflow.");
     }
     return here;

@@ -36,7 +36,7 @@ namespace System.Threading
         {
         }
 
-        protected static void ValidateTimeout(int millisecondsTimeout)
+        internal static void ValidateTimeout(int millisecondsTimeout)
         {
             if (millisecondsTimeout < -1)
             {
@@ -44,7 +44,9 @@ namespace System.Threading
             }
         }
 
-        protected static int RemainingTimeout(int start, int millisecondsTimeout)
+        // What remains of a timeout of millisecondsTimeout started at Environment.TickCount start: -1 for an infinite one,
+        // 0 once it elapsed. The difference of two tick counts stays right across their wrap.
+        internal static int RemainingTimeout(int start, int millisecondsTimeout)
         {
             if (millisecondsTimeout < 0)
             {

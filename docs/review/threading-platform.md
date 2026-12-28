@@ -29,7 +29,7 @@ builds, and real .NET 8 for comparison. Big-endian and macOS/BSD/AIX findings ar
   and the GIL is dropped and retaken even when uncontended. `Wait` reports "signaled" after a timeout; misuse errors
   kill the process instead of throwing.
 - **Absent from the area:** `Volatile`, `SpinWait`, the `*Slim` primitives other than `SemaphoreSlim`,
-  `WaitAny`/`WaitAll`, `Interrupt`, `TaskScheduler`, and safepoints (section 3). The thread pool and timers are managed
+  `WaitAny`/`WaitAll`, `Interrupt`, and safepoints (section 3). The thread pool and timers are managed
   corlib code; finalizers run on a runtime finalizer thread ([design/gc.md](../design/gc.md) section 8).
   `ExecutionContext` and `AsyncLocal<T>` are ported from dotnet/runtime and flow at `Thread.Start`, `QueueUserWorkItem`,
   tasks, awaits, timers and `CancellationToken.Register`.
@@ -243,7 +243,7 @@ Checked with `tools/ApiAudit` against .NET Standard 2.0. `ThreadPool` queueing, 
 
 **Thread**
 - `Priority` has no effect. Absent: `ThreadState` (and its enum), `Interrupt`, `ThreadInterruptedException`, `Yield`,
-  `SpinWait`, `MemoryBarrier`, `VolatileRead`/`VolatileWrite`, `IsThreadPoolThread`, data slots,
+  `SpinWait`, `MemoryBarrier`, `VolatileRead`/`VolatileWrite`, data slots,
   apartment state, `Abort`/`ResetAbort`/`Suspend`/`Resume` (which throw `PlatformNotSupportedException` on .NET),
   `ThreadAbortException`, `ThreadStartException`, `ThreadExceptionEventArgs`/`Handler`, `Begin`/`EndCriticalRegion`,
   `Begin`/`EndThreadAffinity`, `CurrentPrincipal`, `GetDomain`/`GetDomainID`.
@@ -268,12 +268,7 @@ Checked with `tools/ApiAudit` against .NET Standard 2.0. `ThreadPool` queueing, 
 - `ThreadPool.RegisterWaitForSingleObject` and `UnsafeRegisterWaitForSingleObject` (with `RegisteredWaitHandle` and
   `WaitOrTimerCallback`), `BindHandle`, `UnsafeQueueNativeOverlapped`, `ThreadPoolBoundHandle`, `Overlapped`,
   `NativeOverlapped`, `PreAllocatedOverlapped`, `IOCompletionCallback`.
-- `TaskScheduler` (custom schedulers, `Current`, `Default`, `FromCurrentSynchronizationContext`,
-  `UnobservedTaskException`), `ConcurrentExclusiveSchedulerPair`, `TaskFactory`, `TaskFactory<T>`,
-  `TaskContinuationOptions`, `Parallel` and its option, state and result types. On `Task`: the constructors taking
-  `TaskCreationOptions`, `Start(TaskScheduler)`, `RunSynchronously(TaskScheduler)`, `Id`, `CurrentId`,
-  `CreationOptions`, `Factory`, `Dispose`, and the `ContinueWith` overloads with options or a scheduler; most of
-  `Task<T>`'s constructors and `ContinueWith` overloads.
+- `ConcurrentExclusiveSchedulerPair`, `Parallel` and its option, state and result types.
 - `CompressedStack` and `HostExecutionContext`.
 - `SynchronizationContext` wait notification (`Wait`, `WaitHelper`, `IsWaitNotificationRequired`,
   `SetWaitNotificationRequired`); the `CancellationToken.Register` overloads taking

@@ -209,6 +209,22 @@ typedef struct iron_ir_shape {
     iron_u32 value_count;
 } iron_ir_shape_t;
 
+/* An exception clause in IR units (design 9.1), in the order of the method's table, which puts nested clauses first
+ * (II.19). The try block is [try_start, try_end); the handler starts at handler_start and the filter of a filter
+ * clause at filter_start. slot is a hidden local: for a catch or filter clause, the exception its handler handles
+ * (for rethrow; a root of the frame descriptor), for a finally or fault clause, the return address of its handler
+ * (CALLFINALLY, ENDFINALLY). */
+typedef struct iron_ir_clause {
+    iron_u32 try_start;
+    iron_u32 try_end;
+    iron_u32 handler_start;
+    iron_u32 handler_end;
+    iron_u32 filter_start;
+    iron_u32 kind;                 /* IRON_EX_CLAUSE_* */
+    iron_runtime_type_t *catch_type;
+    iron_u16 slot;
+} iron_ir_clause_t;
+
 /* A translated method. One allocation holds this header, the code, the sites, the GC maps and the argument kinds. */
 struct iron_ir_method {
     iron_ir_unit_t *code;
@@ -234,6 +250,10 @@ struct iron_ir_method {
     iron_u16 *arg_offsets;         /* the first slot of each argument */
     iron_u8 *arg_reps;             /* iron_ir_rep_t of each argument, for entries from tagged values */
     iron_u8 return_rep;
+    iron_ir_clause_t *clauses;
+    iron_u32 clause_count;
+    iron_u16 handler_slot;         /* the temporary of depth 0, where a catch or filtered handler finds the exception */
+    iron_u16 filter_slot;          /* the same for filters, whose temporaries are the filter region (design 9.2) */
     iron_allocator_t *allocator;
     iron_ir_block_t memory;        /* the allocation holding all of the above */
 };
@@ -303,6 +323,24 @@ typedef struct iron_ir_frame {
 
 /* The record that started an activation (iron_ir_execute): its RET leaves the loop. */
 #define IR_FRAME_ENTRY 0x01u
+/* A filter's activation (design 9.2), also IR_FRAME_ENTRY: its fp is the frame of the filter's method, which lies
+ * below the frames the exception came from, so its callees' frames start at the end of its caller's frame (the
+ * innermost of those, never a filter's record), and its slot_chunk and slot_limit describe the chunk holding it. Its record_limit is the record itself plus one, which sends every
+ * call of filter code to place_frame. */
+#define IR_FRAME_FILTER 0x02u
+
+/* An exception dispatch in progress (design 9.1): the exception, the handler pass 1 found (target NULL when the
+ * exception leaves the activation), and how far pass 2 has come: the frame it reached, the IR unit of that frame where
+ * the exception passed, the next clause to consider there, and the finally or fault handler it runs. */
+typedef struct iron_ir_dispatch {
+    void *exception;
+    iron_ir_frame_t *target;
+    const iron_ir_clause_t *handler;
+    iron_ir_frame_t *frame;
+    iron_u32 offset;
+    iron_u32 next;
+    const iron_ir_clause_t *running;
+} iron_ir_dispatch_t;
 
 /* A chunk of a thread's frame stack: slots or frame records. Chunks never move, so a managed pointer to a slot stays
  * valid while its frame lives. */
@@ -313,14 +351,47 @@ struct iron_ir_chunk {
     iron_u8 *end;
 };
 
-/* The IronIR state of a thread: its frame stack. */
+/* The IronIR state of a thread: its frame stack and its exception dispatches, innermost last. A dispatch starts while
+ * others are suspended in the finally handlers they run or in the filters they test, so they nest; their exceptions
+ * are roots. */
 struct iron_ir_thread {
     iron_ir_frame_t *top;          /* the innermost record while the loop runs code outside IronIR, else stale */
     struct iron_ir_chunk *slot_chunks;
     struct iron_ir_chunk *record_chunks;
     iron_size reserved;            /* bytes of every chunk, against ctx->ir_stack_limit */
     iron_allocator_t *allocator;
+    iron_ir_dispatch_t *dispatches;
+    iron_u32 dispatch_count;
+    iron_u32 dispatch_capacity;
+    iron_u32 resume_budget;        /* nonzero: the loop left to resume state->top at a handler, with these polls left */
 };
+
+/* The end of the slots of record's frame: where the frames of its callees and of nested activations may start. */
+static inline iron_ir_slot_t *iron_ir_frame_end(const iron_ir_frame_t *record)
+{
+    const iron_ir_frame_t *frame = (record->flags & IR_FRAME_FILTER) != 0 ? record->caller : record;
+
+    return frame->fp + frame->ir->frame_slots;
+}
+
+/* Runs from entry, a record whose RET leaves the loop, until it returns or an exception leaves it (ir_run.c). */
+iron_result_t iron_ir_run(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *entry);
+
+/* The record above below (the first of the thread's records when below is NULL), with record_chunk and record_limit
+ * set; may open the next record chunk. */
+iron_ir_frame_t *iron_ir_place_record(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *below);
+
+/* Starts the dispatch of exception, raised in throwing, the innermost record of the thread, and runs pass 1 (design
+ * 9.1, ir_eh.c): the handler it finds, if any, is the target of the new innermost dispatch. */
+void iron_ir_dispatch_begin(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *throwing, void *exception);
+
+/* Continues pass 2 of the innermost dispatch: the record that resumes, at its pc, in a finally or fault handler or in
+ * the handler of the exception (the dispatch ends then); NULL when the exception leaves the activation whose
+ * dispatches start at index base, with the thread's current exception set. */
+iron_ir_frame_t *iron_ir_unwind(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_u32 base);
+
+/* Frees the dispatch stack of a thread's IronIR state. */
+void iron_ir_dispatch_release(struct iron_ir_thread *state);
 
 /* The type of argument index of method, `this` first for an instance method (its declaring type). */
 static inline iron_runtime_type_t *iron_ir_argument_type(const iron_runtime_method_t *method, iron_u32 index)
@@ -352,8 +423,8 @@ iron_ir_rep_t iron_ir_type_rep(iron_runtime_type_t *type);
  * it. */
 iron_ir_rep_t iron_ir_argument_rep(const iron_runtime_method_t *method, iron_u32 index);
 
-/* Whether method's signature alone rules out IronIR today (exception clauses, synchronized or vararg, an argument or
- * return value of a type frames do not hold); checked before the front end runs. NULL when not, else the reason. */
+/* Whether method's signature alone rules out IronIR today (synchronized or vararg, an argument or return value of a
+ * type frames do not hold); checked before the front end runs. NULL when not, else the reason. */
 const char *iron_ir_unsupported_signature(iron_runtime_method_t *method);
 
 /* Translates method (design section 3); NULL when it cannot be translated yet, with reason set to a static text. Runs

@@ -219,41 +219,47 @@ Baseline of the current interpreter (Release, GCC 16.2.1, i9-11900K, best of 3, 
 0.623, Calls 0.425, Fields 1.291, Arrays 0.740, Dispatch 0.869, Collections 1.257, Allocation 0.480, Strings 0.357,
 Exceptions 0.327, Structs 1.224. What each program runs is in [design/ironir.md](../design/ironir.md), section 2.1.
 
-### 2.6 IronIR, migration steps 2 and 3
+### 2.6 IronIR, migration steps 2 to 4
 
-IronIR runs the static and instance methods over numbers, object references, managed pointers and value types without
-exception clauses (design/ironir.md, section 14, step 2 and the object, managed-pointer and value-type parts of step
-3); every other method stays on the old interpreter. Both engines are in one binary (`--engine old|ir`), so the table
-compares them on the same build: Release, GCC 16.2.1, i9-11900K, computed-goto dispatch. User-mode instructions
+IronIR runs the static and instance methods over numbers, object references, managed pointers and value types, with
+or without exception clauses (design/ironir.md, section 14, steps 2 to 4, step 3 without delegates and thread
+statics); every other method stays on the old interpreter. Both engines are in one binary (`--engine old|ir`), so the
+table compares them on the same build: Release, GCC 16.2.1, i9-11900K, computed-goto dispatch. User-mode instructions
 (`perf stat -e instructions:u`, whole process, startup and the runtime's own threads included, the lower of two runs)
 are the figure that counts; wall times on the shared machine varied by up to 50 percent. The columns "step 2 subset",
-"step 3, objects" and "step 3, pointers" were measured on earlier trees (the step 2 subset with reference homes
-turned off in the translator); the last two columns are the current tree.
+"step 3, objects", "step 3, pointers" and "step 3, value types" were measured on earlier trees (the step 2 subset
+with reference homes turned off in the translator); the last three columns are the current tree.
 
-| Benchmark | Step 2 subset (M) | Step 3, objects (M) | Step 3, pointers (M) | Old engine (M) | IronIR (M) | IronIR / old |
-| --- | --- | --- | --- | --- | --- | --- |
-| Empty | 17 | 18 | 18 | 18 | 19 | 1.06 |
-| Arithmetic | 291 | 293 | 293 | 5,385 | 294 | 0.055 |
-| Calls | 284 | 285 | 285 | 3,778 | 286 | 0.076 |
-| Fields | 11,397 | 8,104 | 453 | 11,407 | 455 | 0.040 |
-| Arrays | 6,017 | 6,002 | 436 | 6,103 | 434 | 0.071 |
-| Dispatch | 6,383 | 5,419 | 5,241 | 6,288 | 5,378 | 0.86 |
-| Collections | 7,133 | 6,263 | 3,590 | 6,537 | 1,593 | 0.24 |
-| Allocation | 2,680 | 2,260 | 566 | 2,319 | 316 | 0.14 |
-| Strings | 2,470 | 1,491 | 625 | 2,484 | 616 | 0.25 |
-| Exceptions | 2,381 | 2,277 | 2,284 | 2,380 | 2,294 | 0.96 |
-| Structs | 6,670 | 6,662 | 5,970 | 4,593 | 251 | 0.055 |
+| Benchmark | Step 2 subset (M) | Step 3, objects (M) | Step 3, pointers (M) | Step 3, value types (M) | Old engine (M) | IronIR (M) | IronIR / old |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Empty | 17 | 18 | 18 | 19 | 18 | 19 | 1.06 |
+| Arithmetic | 291 | 293 | 293 | 294 | 5,384 | 294 | 0.055 |
+| Calls | 284 | 285 | 285 | 286 | 3,778 | 283 | 0.075 |
+| Fields | 11,397 | 8,104 | 453 | 455 | 11,436 | 455 | 0.040 |
+| Arrays | 6,017 | 6,002 | 436 | 434 | 6,107 | 434 | 0.071 |
+| Dispatch | 6,383 | 5,419 | 5,241 | 5,378 | 6,325 | 5,474 | 0.87 |
+| Collections | 7,133 | 6,263 | 3,590 | 1,593 | 6,539 | 477 | 0.073 |
+| Allocation | 2,680 | 2,260 | 566 | 316 | 2,319 | 306 | 0.13 |
+| Strings | 2,470 | 1,491 | 625 | 616 | 2,486 | 605 | 0.24 |
+| Exceptions | 2,381 | 2,277 | 2,284 | 2,294 | 2,380 | 179 | 0.075 |
+| Structs | 6,670 | 6,662 | 5,970 | 251 | 4,580 | 251 | 0.055 |
 
 Arithmetic and Calls run their loops in translated methods since step 2. The object part of step 3 moved the corlib
 methods over objects (`StringBuilder.Append`, linked lists, virtual and interface calls on classes) to IronIR; managed
 pointers then moved every method whose frames hold one: `ldloca`/`ldarga`, `ldflda`, `ldelema`, instance methods of
 value types (`Int32.ToString`, which the loops of Fields and Allocation call next to `ldflda`). Value types and
 `constrained. callvirt` then moved the methods whose frames hold a struct or that call through a constrained receiver:
-all of Structs, and the corlib methods of that kind that Collections and Allocation call. The gains are bounded by the methods that still run on the old interpreter: those with exception
-clauses (every `foreach` over a disposable enumerator, every `lock`: most of what is left of Collections) and the
-delegate calls of Dispatch (`ldftn`). Each call across the engine boundary marshals its arguments through tagged
-values (a value type as a boxed copy), which a loop that alternates between engines pays on every iteration; the
-internal calls `String.get_Length` and `String.get_Chars` of Strings take that path as well (`call_slow`).
+all of Structs, and the corlib methods of that kind that Collections and Allocation call. Step 4 moved the methods
+with exception clauses: every `foreach` over a disposable enumerator and every `lock` (most of what was left of
+Collections), and the throwing, filtering and unwinding methods of Exceptions, whose dispatch no longer re-walks the
+stack from every frame (section 4). An activation entered from the old interpreter costs about 15 instructions more
+since step 4 (the dispatch base and the re-entry check of `iron_ir_run`), which Dispatch, whose `Main` stays on the
+old interpreter and enters one activation per virtual, interface and delegate call, shows as 5,417 M before and
+5,474 M after when both are built from the same tree (the 5,378 of the previous column comes from an earlier tree).
+The gains are bounded by the methods that still run on the old interpreter, chiefly the delegate calls of Dispatch
+(`ldftn`). Each call across the engine boundary marshals its arguments through tagged values (a value type as a boxed
+copy), which a loop that alternates between engines pays on every iteration; the internal calls `String.get_Length`
+and `String.get_Chars` of Strings take that path as well (`call_slow`).
 With the `switch` dispatch
 (`IRON_ENABLE_COMPUTED_GOTO=OFF`) Arithmetic took 373 M and Calls 326 M instructions at step 2: computed goto saves 13
 to 16 percent. Per loop iteration, `IntLoop` (`s += i ^ (s >> 3)`, five IR instructions) costs 52 instructions; a call
@@ -393,6 +399,9 @@ sealed class into its own array took 4,400 M instructions with the walk alone an
 
 ### [MEDIUM] Exception dispatch is single-pass and re-walks the stack from every unwinding frame
 - Category: correctness-noticed-in-passing, performance
+- Scope: methods that run on the old interpreter. IronIR dispatches in two passes over its frame records, with catch
+  types resolved at translation (design/ironir.md, section 9; Exceptions fell from 2,294 to 179 million instructions,
+  section 2.6), but its pass 1 stops at an old-interpreter frame until step 6.
 - `src/runtime/exec_method.c` (`iron_exec_method`), `src/runtime/exec.c` (`iron_find_exception_handler`,
   `exception_matches_catch`)
 - CONFIRMED cost: about 0.7 us per unwound frame, slightly superlinear, because each frame calls

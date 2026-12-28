@@ -1,0 +1,89 @@
+-- Task.ContinueWith overloads
+Action: RanToCompletion
+Action, token: RanToCompletion
+Action, scheduler: RanToCompletion
+Action, options: RanToCompletion
+Action, all: RanToCompletion
+Action state: RanToCompletion state s1
+Action state, token: RanToCompletion state s2
+Action state, scheduler: RanToCompletion state s3
+Action state, options: RanToCompletion state s4
+Action state, all: RanToCompletion state s5
+Func: RanToCompletion = f1
+Func, token: RanToCompletion = f2
+Func, scheduler: RanToCompletion = f3
+Func, options: RanToCompletion = f4
+Func, all: RanToCompletion = f5
+Func state: RanToCompletion = g1 state 1
+Func state, token: RanToCompletion = g2 state 2
+Func state, scheduler: RanToCompletion = g3 state 3
+Func state, options: RanToCompletion = g4 state 4
+Func state, all: RanToCompletion = g5 state 5
+-- Task<TResult>.ContinueWith overloads
+Action: RanToCompletion
+Action, token: RanToCompletion
+Action, scheduler: RanToCompletion
+Action, options: RanToCompletion
+Action, all: RanToCompletion
+Action state: RanToCompletion state s1
+Action state, token: RanToCompletion state s2
+Action state, scheduler: RanToCompletion state s3
+Action state, options: RanToCompletion state s4
+Action state, all: RanToCompletion state s5
+Func: RanToCompletion = r7
+Func, token: RanToCompletion = r7
+Func, scheduler: RanToCompletion = r7
+Func, options: RanToCompletion = r7
+Func, all: RanToCompletion = r7
+Func state: RanToCompletion = a7 state a
+Func state, token: RanToCompletion = b7 state b
+Func state, scheduler: RanToCompletion = c7 state c
+Func state, options: RanToCompletion = d7 state d
+Func state, all: RanToCompletion = e7 state e
+-- arguments
+null action: continuationAction
+null function: continuationFunction
+null action of Task<int>: continuationAction
+null scheduler: scheduler
+524290: The specified TaskContinuationOptions combined LongRunning and ExecuteSynchronously.  Synchronous continuations should not be long running. (Parameter 'continuationOptions')
+458752: The specified TaskContinuationOptions excluded all continuation kinds. (Parameter 'continuationOptions')
+32768: Specified argument was out of the range of valid values. (Parameter 'continuationOptions')
+1048576: Specified argument was out of the range of valid values. (Parameter 'continuationOptions')
+-- NotOn and OnlyOn
+None: RanToCompletion RanToCompletion RanToCompletion
+OnlyOnRanToCompletion: RanToCompletion Canceled Canceled
+OnlyOnFaulted: Canceled RanToCompletion Canceled
+OnlyOnCanceled: Canceled Canceled RanToCompletion
+NotOnRanToCompletion: Canceled RanToCompletion RanToCompletion
+NotOnFaulted: RanToCompletion Canceled RanToCompletion
+NotOnCanceled: RanToCompletion RanToCompletion Canceled
+Wait on a skipped continuation: TaskCanceledException
+skipped continuation's Exception is null: True
+Result of a skipped continuation: TaskCanceledException
+continuation reads the antecedent's exception: boom
+continuation that throws: Faulted from continuation
+-- ExecuteSynchronously and creation options
+before completion: WaitingForActivation WaitingForActivation
+after SetResult: RanToCompletion RanToCompletion, order ab
+ran on the completing thread: True
+RunContinuationsAsynchronously keeps it off the completing thread: True
+creation options: PreferFairness, DenyChildAttach, HideScheduler
+creation options: LongRunning, RunContinuationsAsynchronously
+continuation of a pending task: WaitingForActivation
+-- cancellation
+canceled before the antecedent completes: Canceled
+ran after the antecedent completed: False
+LazyCancellation waits for the antecedent: WaitingForActivation
+then: Canceled
+token canceled before ContinueWith: Canceled
+Wait throws TaskCanceledException for the task: True
+OperationCanceledException for its own token: Canceled
+OperationCanceledException for another token: Faulted
+-- attached children
+parent waits for its child: WaitingForChildrenToComplete
+then: RanToCompletion, child RanToCompletion
+parent of failing children: Faulted, 2 exception
+flattened: 2
+parent that waited for its failing child: RanToCompletion
+DenyChildAttach parent: RanToCompletion
+Task.Run parent denies attachment: RanToCompletion

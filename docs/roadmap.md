@@ -91,11 +91,12 @@ Reports: [type-system](review/type-system.md), [pe-metadata](review/pe-metadata.
 
 Reports: [perf-interpreter](review/perf-interpreter.md), sections 4 and 5;
 [interpreter-semantics](review/interpreter-semantics.md), section 4. Design: [design/ironir.md](design/ironir.md),
-which also gives the migration order. State: migration steps 1 and 2 and the object-reference and managed-pointer
-parts of step 3 are in (the front end, the translator, the loop, the frame stack and the precise root maps, for static
-and instance methods over numbers, object references and managed pointers without exception clauses, beside the old
-interpreter, selected with `--engine`); items 1 to 3 below are done for that subset only. Next is the rest of step 3
-(value types in frames, delegates, thread statics), then step 4 (exception clauses).
+which also gives the migration order. State: migration steps 1 and 2, the object-reference, managed-pointer and
+value-type parts of step 3 and step 4 are in (the front end, the translator, the loop, the frame stack, the two-pass
+exception dispatcher and the precise root maps, for static and instance methods over numbers, object references,
+managed pointers and value types, with or without exception clauses, beside the old interpreter, selected with
+`--engine`); items 1 to 3 below are done for that subset only. Next is the rest of step 3 (delegates, thread
+statics), then step 5.
 
 1. Preparation pass: basic blocks, abstract stack typing, validation (operands, branch targets, stack depth, value
    categories, entry into exception regions, prefix combinations, `InvalidProgramException`), resolved operands
@@ -141,7 +142,9 @@ Reports: [threading-platform](review/threading-platform.md), [managed-corlib](re
 4. Runtime thread pool with work-stealing queues, one timer queue, an I/O poller (epoll, kqueue, IOCP, poll fallback).
 5. Task layer on the pool. Done: the state-machine box is the task, cached completed tasks, the first await
    continuation run inline behind a stack guard, `Timer`, `SemaphoreSlim`, `ExecutionContext` and `AsyncLocal<T>`
-   (managed-corlib section 2). Planned: `TaskScheduler`, `TaskFactory`, the other `*Slim` primitives.
+   (managed-corlib section 2), and dotnet/runtime's TPL: `TaskScheduler`, `TaskFactory`, continuation options,
+   attached children, `UnobservedTaskException`. Planned: `Parallel`, `ConcurrentExclusiveSchedulerPair`, the other
+   `*Slim` primitives.
 
 ## Stage 5: corlib
 

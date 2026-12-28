@@ -128,6 +128,49 @@ iron_bool iron_ir_front_target(ir_checker_t *checker, const ir_insn_t *insn, iro
 /* Whether control can continue after an instruction with opcode to the next one. */
 iron_bool iron_ir_front_falls_through(iron_opcode_t opcode);
 
+/* The innermost clause (the first in the table, II.19) of a finally or fault handler that is the innermost region
+ * around offset (endfinally, I.12.4.2.8.2.6); IRON_FALSE when the innermost region is anything else. */
+iron_bool iron_ir_front_finally_clause(const ir_checker_t *checker, iron_u32 offset, iron_u32 *clause_index);
+
+/* The innermost catch or filter clause whose handler encloses offset at any depth (rethrow, I.12.4.2.8.2.2). */
+iron_bool iron_ir_front_catch_clause(const ir_checker_t *checker, iron_u32 offset, iron_u32 *clause_index);
+
+/* The kind of an exception clause (IRON_EX_CLAUSE_*) and whether offset lies in its try block, its handler or its
+ * filter (II.25.4.6). */
+static inline iron_u32 iron_ir_clause_kind(const iron_exception_clause_t *clause)
+{
+    return clause->flags & (IRON_EX_CLAUSE_FILTER | IRON_EX_CLAUSE_FINALLY | IRON_EX_CLAUSE_FAULT);
+}
+
+/* Whether clause is a catch or filter clause, whose hidden local holds the exception its handler handles. */
+static inline iron_bool iron_ir_clause_catches(const iron_exception_clause_t *clause)
+{
+    iron_u32 kind = iron_ir_clause_kind(clause);
+
+    return kind == IRON_EX_CLAUSE_EXCEPTION || kind == IRON_EX_CLAUSE_FILTER;
+}
+
+static inline iron_bool iron_ir_in_range(iron_u32 offset, iron_u32 start, iron_u32 length)
+{
+    return offset >= start && offset - start < length;
+}
+
+static inline iron_bool iron_ir_in_try(const iron_exception_clause_t *clause, iron_u32 offset)
+{
+    return iron_ir_in_range(offset, clause->try_offset, clause->try_length);
+}
+
+static inline iron_bool iron_ir_in_handler(const iron_exception_clause_t *clause, iron_u32 offset)
+{
+    return iron_ir_in_range(offset, clause->handler_offset, clause->handler_length);
+}
+
+static inline iron_bool iron_ir_in_filter(const iron_exception_clause_t *clause, iron_u32 offset)
+{
+    return iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FILTER &&
+           iron_ir_in_range(offset, clause->u.filter_offset, clause->handler_offset - clause->u.filter_offset);
+}
+
 /* Whether type is void (a missing return type is void as well). */
 static inline iron_bool iron_ir_type_is_void(const iron_runtime_type_t *type)
 {

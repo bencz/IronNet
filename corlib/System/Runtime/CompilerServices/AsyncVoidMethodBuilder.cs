@@ -46,7 +46,7 @@ namespace System.Runtime.CompilerServices
                 }
                 catch (Exception exception)
                 {
-                    AsyncContinuation.ThrowAsync(exception, null);
+                    Task.ThrowAsync(exception, null);
                 }
             }
         }
@@ -60,7 +60,7 @@ namespace System.Runtime.CompilerServices
 
             try
             {
-                AsyncContinuation.ThrowAsync(exception, _context);
+                Task.ThrowAsync(exception, _context);
             }
             finally
             {

@@ -27,7 +27,7 @@ namespace System.Runtime.CompilerServices
 
         private Task<TResult> InitializeTaskAsPromise()
         {
-            _task = new Task<TResult>(true);
+            _task = new Task<TResult>();
             return _task;
         }
 
@@ -39,7 +39,7 @@ namespace System.Runtime.CompilerServices
             }
             else if (!_task.TrySetResult(result))
             {
-                throw new InvalidOperationException("An attempt was made to transition a task to a final state when it had already completed.");
+                throw new InvalidOperationException(SR.TaskT_TransitionToFinal_AlreadyCompleted);
             }
         }
 
@@ -47,7 +47,7 @@ namespace System.Runtime.CompilerServices
         {
             if (exception == null)
             {
-                throw new ArgumentNullException("exception");
+                throw new ArgumentNullException(nameof(exception));
             }
 
             Task<TResult> task = _task ?? InitializeTaskAsPromise();
@@ -55,7 +55,7 @@ namespace System.Runtime.CompilerServices
             bool completed = cancellation != null ? task.TrySetCanceled(cancellation.CancellationToken, cancellation) : task.TrySetException(exception);
             if (!completed)
             {
-                throw new InvalidOperationException("An attempt was made to transition a task to a final state when it had already completed.");
+                throw new InvalidOperationException(SR.TaskT_TransitionToFinal_AlreadyCompleted);
             }
         }
 

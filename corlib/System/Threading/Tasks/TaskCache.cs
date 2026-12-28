@@ -19,7 +19,7 @@ namespace System.Threading.Tasks
 
         internal static Task<TResult> CreateCacheableTask<TResult>(TResult result)
         {
-            return new Task<TResult>(true, result);
+            return new Task<TResult>(false, result, (TaskCreationOptions)InternalTaskOptions.DoNotDispose, default(CancellationToken));
         }
 
         private static Task<int>[] CreateInt32Tasks()
@@ -45,7 +45,7 @@ namespace System.Threading.Tasks
                 return s_int32Tasks[result - InclusiveInt32Min];
             }
 
-            return new Task<int>(false, result);
+            return new Task<int>(result);
         }
 
         internal static Task<VoidTaskResult> FromVoid(VoidTaskResult result)
@@ -90,12 +90,12 @@ namespace System.Threading.Tasks
         // The null of a reference type gets the cached task; boxing a reference is the identity, so this allocates nothing.
         private static Task<TResult> FromReference(TResult result)
         {
-            return (object)result == null ? s_defaultResultTask : new Task<TResult>(false, result);
+            return (object)result == null ? s_defaultResultTask : new Task<TResult>(result);
         }
 
         private static Task<TResult> FromValue(TResult result)
         {
-            return new Task<TResult>(false, result);
+            return new Task<TResult>(result);
         }
     }
 }

@@ -1,0 +1,82 @@
+-- defaults
+Default is not null: True
+Current is Default outside a task: True
+Default.MaximumConcurrencyLevel: 2147483647
+Default.Id positive and stable: True
+custom ids distinct: True
+custom MaximumConcurrencyLevel: 3
+Task.CurrentId outside a task: True
+Current inside Task.Run is Default: True
+-- Start on a custom scheduler
+status before Start: Created
+status after Start: WaitingToRun, queued 1, scheduled 1
+ran; Current is the scheduler: True, CurrentId is the task: True
+ran 1, status RanToCompletion
+TryExecuteTask again: False
+TryExecuteTask from another scheduler: InvalidOperationException: ExecuteTask may not be called for a task which was previously queued to a different TaskScheduler.
+Start of a completed task: InvalidOperationException: Start may not be called on a task that has completed.
+Start twice: InvalidOperationException: Start may not be called on a task that was already started.
+Start(null): scheduler
+-- factory, children and continuations
+factory.Scheduler is the scheduler: True
+queued before running: 1
+outer runs on the scheduler: True
+inner from Task.Factory runs on the scheduler: True
+continuation of a completed task runs on the scheduler: True
+HideScheduler child queued to the scheduler sees Default: True
+ran 4 tasks
+outer status: RanToCompletion
+HideScheduler task sees Default: True
+ran 1 tasks, hidden status RanToCompletion
+continuation queued: 1, status WaitingToRun
+ContinueWith(scheduler) runs on it: True
+continuation status: RanToCompletion
+-- inlining
+Wait(20) with inlining refused: False, inline calls 0
+Wait() asks to inline: True
+refused task ran
+inlined by Wait
+Wait inlined: calls 1, previously queued True, queued 0
+run synchronously, Current is the scheduler: True
+RunSynchronously: calls 1, previously queued False, status RanToCompletion
+RunSynchronously() on Default runs on this thread
+status RanToCompletion
+RunSynchronously with a scheduler that claims to inline: TaskSchedulerException: An exception was thrown by a TaskScheduler.
+  inner InvalidOperationException: The TryExecuteTaskInline call to the underlying scheduler succeeded, but the task body was not invoked.
+lied status: Faulted
+lied exception: TaskSchedulerException
+RunSynchronously(null): scheduler
+-- failures and cancellation
+Start with a failing QueueTask: TaskSchedulerException: An exception was thrown by a TaskScheduler.
+  inner InvalidOperationException: queue refused
+status Faulted, exception TaskSchedulerException
+StartNew with a failing QueueTask: TaskSchedulerException: An exception was thrown by a TaskScheduler.
+  inner InvalidOperationException: queue refused
+StartNew returned: False
+queued 1
+after Cancel: status Canceled, queued 0
+ran 0
+created with a canceled token: Canceled
+Start of a canceled task: InvalidOperationException: Start may not be called on a task that has completed.
+-- await on a custom scheduler
+async start on the scheduler: True
+ran 1
+SetResult(first)
+queued after SetResult: 1
+after await, on the scheduler: True
+ran 1
+SetResult(second)
+after ConfigureAwait(false), Current is Default: True, CurrentId null: True
+after SetResult(second), queued 0, inner status RanToCompletion
+Task.Yield resumes on the scheduler: 1
+-- FromCurrentSynchronizationContext
+without a context: InvalidOperationException: The current SynchronizationContext may not be used as a TaskScheduler.
+MaximumConcurrencyLevel: 1
+Id distinct from Default: True
+status before pumping: WaitingToRun
+posted task ran, Current is the scheduler: True
+pumped 1, status RanToCompletion
+RunSynchronously on the context scheduler runs inline
+pumped 0, status RanToCompletion
+continuation posted to the context
+pumped 1, status RanToCompletion

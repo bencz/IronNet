@@ -20,20 +20,18 @@ namespace System.Runtime.CompilerServices
         internal ExecutionContext Context;
         private Action _moveNextAction;
 
-        internal AsyncStateMachineBox() : base(true)
+        internal AsyncStateMachineBox()
         {
         }
 
-        internal Action MoveNextAction
+        internal Action MoveNextAction => _moveNextAction ?? CreateMoveNextAction();
+
+        // Creating the delegate (ldftn) sits in its own method so that reading the cached one stays on IronIR, which does not
+        // translate ldftn.
+        private Action CreateMoveNextAction()
         {
-            get
-            {
-                if (_moveNextAction == null)
-                {
-                    _moveNextAction = MoveNext;
-                }
-                return _moveNextAction;
-            }
+            _moveNextAction = MoveNext;
+            return _moveNextAction;
         }
 
         // Resumes the method under the context of its await and then puts back the thread's contexts, as

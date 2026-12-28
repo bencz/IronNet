@@ -69,6 +69,7 @@ void iron_ir_thread_destroy(iron_thread_context_t *thread)
     }
     free_chunks(state->allocator, state->slot_chunks);
     free_chunks(state->allocator, state->record_chunks);
+    iron_ir_dispatch_release(state);
     iron_free(state->allocator, state, sizeof(*state));
     thread->ir = NULL;
 }
@@ -80,6 +81,13 @@ static iron_size stack_limit(const iron_thread_context_t *thread)
     iron_size limit = thread->exec_ctx->ir_stack_limit;
 
     return thread->max_stack_size != 0 && thread->max_stack_size < limit ? thread->max_stack_size : limit;
+}
+
+/* The size of the chunks a list opens: default_bytes, or less under a small limit (a thread's maximum stack size),
+ * which both chunk lists share. */
+static iron_size chunk_bytes(iron_size default_bytes, iron_size limit)
+{
+    return default_bytes > limit / 8u ? limit / 8u : default_bytes;
 }
 
 /* The chunk after current (the first chunk when current is NULL), with at least bytes of room: the existing next
@@ -97,10 +105,7 @@ static ir_chunk_t *next_chunk(iron_thread_context_t *thread, struct iron_ir_thre
     if (next && (iron_size)(next->end - next->base) >= bytes) {
         return next;
     }
-    /* A small limit (a thread's maximum stack size) is shared by both chunk lists in smaller chunks. */
-    if (default_bytes > limit / 8u) {
-        default_bytes = limit / 8u;
-    }
+    default_bytes = chunk_bytes(default_bytes, limit);
     size = bytes > default_bytes ? bytes : default_bytes;
     if (size > limit || state->reserved > limit - size) {
         iron_fail_fast("Stack overflow.");
@@ -135,38 +140,91 @@ static iron_size chunk_room(const ir_chunk_t *chunk, const iron_u8 *used)
     return room;
 }
 
+/* The bytes of the chunks a list with room bytes free needs to take bytes more, in chunks of default_bytes as
+ * next_chunk opens them. */
+static iron_size chunks_needed(iron_size room, iron_size bytes, iron_size default_bytes, iron_size limit)
+{
+    iron_size chunk = chunk_bytes(default_bytes, limit);
+
+    if (room >= bytes) {
+        return 0;
+    }
+    if (chunk == 0) {
+        return SIZE_MAX;
+    }
+    return ((bytes - room + chunk - 1u) / chunk) * chunk;
+}
+
 iron_bool iron_ir_stack_sufficient(const iron_thread_context_t *thread, iron_size bytes)
 {
     const struct iron_ir_thread *state = thread->ir;
     const iron_ir_frame_t *top = state ? state->top : NULL;
     iron_size limit = stack_limit(thread);
-    iron_size room;
+    iron_size free_bytes = state && state->reserved < limit ? limit - state->reserved : 0;
+    iron_size slots;
+    iron_size records;
 
     /* Code outside the loop runs with top at its innermost IronIR record, or NULL when it has none. */
     if (!top) {
         return limit >= bytes;
     }
-    /* The slot and record lists share the limit, so their rooms and the unreserved part of the limit add up. */
-    room = chunk_room(top->slot_chunk, (const iron_u8 *)(const void *)(top->fp + top->ir->frame_slots)) +
-           chunk_room(top->record_chunk, (const iron_u8 *)(const void *)(top + 1));
-    if (state->reserved < limit) {
-        room += limit - state->reserved;
+    /* Every frame takes room in both lists, which share the limit: each list takes half of bytes more in the room it
+     * has and in whole new chunks, which must all fit in the unreserved part of the limit. */
+    slots = chunks_needed(chunk_room(top->slot_chunk, (const iron_u8 *)(const void *)iron_ir_frame_end(top)), bytes / 2u, IR_SLOT_CHUNK_BYTES,
+                          limit);
+    records = chunks_needed(chunk_room(top->record_chunk, (const iron_u8 *)(const void *)(top + 1)), bytes / 2u,
+                            (iron_size)IR_RECORD_CHUNK_RECORDS * sizeof(iron_ir_frame_t), limit);
+    return slots <= free_bytes && records <= free_bytes - slots;
+}
+
+/* The end of the records a record chunk holds. */
+static iron_ir_frame_t *records_end(const ir_chunk_t *chunk)
+{
+    return (iron_ir_frame_t *)(void *)chunk->base + (iron_size)(chunk->end - chunk->base) / sizeof(iron_ir_frame_t);
+}
+
+static inline iron_ir_frame_t *place_record(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *below)
+{
+    ir_chunk_t *chunk = below ? below->record_chunk : NULL;
+    iron_ir_frame_t *limit = NULL;
+    iron_ir_frame_t *record;
+
+    /* A filter's record_limit is not its chunk's (IR_FRAME_FILTER), so its limit comes from the chunk. */
+    if (below) {
+        limit = (below->flags & IR_FRAME_FILTER) != 0 ? records_end(chunk) : below->record_limit;
     }
-    return room >= bytes;
+    if (!below || below + 1 == limit) {
+        chunk = next_chunk(thread, state, &state->record_chunks, chunk, sizeof(iron_ir_frame_t), (iron_size)IR_RECORD_CHUNK_RECORDS * sizeof(iron_ir_frame_t));
+        record = (iron_ir_frame_t *)(void *)chunk->base;
+        limit = records_end(chunk);
+    } else {
+        record = below + 1;
+    }
+    record->record_chunk = chunk;
+    record->record_limit = limit;
+    return record;
+}
+
+iron_ir_frame_t *iron_ir_place_record(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *below)
+{
+    return place_record(thread, state, below);
 }
 
 /* A record and a frame for ir above the record below (NULL: the bottom of the thread's stack). The frame starts at fp
  * when ir's frame fits in below's chunk from there, else at the start of the next chunk, where the arguments at args
- * (when not NULL) are copied: the copying call form of section 4.3. */
+ * (when not NULL) are copied: the copying call form of section 4.3. Above a filter's record the frame starts past the
+ * frames the filter interrupts, and the arguments, in the filter region, are always copied (design 9.2). */
 static iron_ir_frame_t *place_frame(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *below,
                                     iron_ir_slot_t *fp, const iron_ir_slot_t *args, struct iron_ir_method *ir)
 {
+    iron_bool filter = below && (below->flags & IR_FRAME_FILTER) != 0;
     iron_ir_slot_t *slot_limit = below ? below->slot_limit : NULL;
-    iron_ir_frame_t *record_limit = below ? below->record_limit : NULL;
     ir_chunk_t *slot_chunk = below ? below->slot_chunk : NULL;
-    ir_chunk_t *record_chunk = below ? below->record_chunk : NULL;
     iron_ir_frame_t *record;
 
+    if (filter) {
+        fp = iron_ir_frame_end(below);
+    }
     if (!fp || (iron_size)(slot_limit - fp) < ir->frame_slots) {
         slot_chunk = next_chunk(thread, state, &state->slot_chunks, slot_chunk, (iron_size)ir->frame_slots * sizeof(iron_ir_slot_t),
                                 IR_SLOT_CHUNK_BYTES);
@@ -175,24 +233,17 @@ static iron_ir_frame_t *place_frame(iron_thread_context_t *thread, struct iron_i
         if (args && ir->arg_slots != 0) {
             memcpy(fp, args, (iron_size)ir->arg_slots * sizeof(iron_ir_slot_t));
         }
+    } else if (filter && args && ir->arg_slots != 0) {
+        memcpy(fp, args, (iron_size)ir->arg_slots * sizeof(iron_ir_slot_t));
     }
-    if (!below || below + 1 == record_limit) {
-        record_chunk = next_chunk(thread, state, &state->record_chunks, record_chunk, sizeof(iron_ir_frame_t),
-                                  (iron_size)IR_RECORD_CHUNK_RECORDS * sizeof(iron_ir_frame_t));
-        record = (iron_ir_frame_t *)(void *)record_chunk->base;
-        record_limit = record + (iron_size)(record_chunk->end - record_chunk->base) / sizeof(iron_ir_frame_t);
-    } else {
-        record = below + 1;
-    }
+    record = place_record(thread, state, below);
     record->ir = ir;
     record->fp = fp;
     record->pc = ir->code;
     record->caller = below;
     record->ret = NULL;
     record->slot_limit = slot_limit;
-    record->record_limit = record_limit;
     record->slot_chunk = slot_chunk;
-    record->record_chunk = record_chunk;
     record->flags = 0;
     return record;
 }
@@ -693,14 +744,17 @@ static inline void set_native(iron_ir_slot_t *slot, iron_i64 value)
         }                                                                                                              \
     }
 
-/* Runs from entry, a record whose RET leaves the loop, until it returns or an exception leaves it. */
-static iron_result_t run(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *entry)
+/* Runs from start, a record of the activation whose dispatches start at index base, with budget polls left, until the
+ * activation returns or an exception leaves it; or, when the unwinder resumes a frame at a handler, returns with
+ * state->top at that record and state->resume_budget set to the polls left, for run_activation to enter again, so no
+ * dispatch follows the unwinder (design 9.1). */
+static IRON_NOINLINE iron_result_t run(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *start, iron_u32 base,
+                                        iron_u32 budget)
 {
-    iron_ir_frame_t *record = entry;
-    iron_ir_unit_t *pc = entry->pc;
-    iron_ir_slot_t *fp = entry->fp;
+    iron_ir_frame_t *record = start;
+    iron_ir_unit_t *pc = start->pc;
+    iron_ir_slot_t *fp = start->fp;
     iron_exec_context_t *ctx = thread->exec_ctx;
-    iron_u32 budget = IRON_EXECUTION_QUANTUM;
     int fault = IR_ARITH_OK;
     iron_result_t failure = IRON_SUCCESS;
     iron_ir_call_site_t *site;
@@ -1275,8 +1329,9 @@ ir_enter:
             {
                 iron_ir_frame_t *next;
 
-                /* place_frame inlined for the common case: the callee's frame and record fit the current chunks. */
-                if ((iron_size)(record->slot_limit - args) < callee->frame_slots || record + 1 == record->record_limit) {
+                /* place_frame inlined for the common case: the callee's frame and record fit the current chunks. The record
+                 * test comes first: a filter's record fails it, and its slot_limit may lie in another chunk than args. */
+                if (record + 1 == record->record_limit || (iron_size)(record->slot_limit - args) < callee->frame_slots) {
                     next = place_frame(thread, state, record, args, args, callee);
                 } else {
                     next = record + 1;
@@ -1311,6 +1366,30 @@ ir_enter:
             IR_STORE_VALUE(record->ret, &fp[IR_A], IR_C);
             goto ir_return;
         }
+        IR_CASE(CALLFINALLY) {
+            S(IR_A).p = pc + 1;
+            IR_JUMP(ir_s16(IR_C));
+        }
+        IR_CASE(ENDFINALLY) {
+            iron_ir_unit_t *next = (iron_ir_unit_t *)S(IR_A).p;
+
+            if (next) {
+                pc = next;
+                IR_DISPATCH();
+            }
+            /* Entered by pass 2 of the innermost dispatch, which the activation started (no other code reaches a
+             * finally or fault handler without CALLFINALLY). */
+            if (state->dispatch_count == base) {
+                IR_THROW(IR_FAULT_INVALID_PROGRAM);
+            }
+            goto ir_unwind;
+        }
+        IR_CASE(RETHROW) {
+            IR_SAVE_PC();
+            iron_throw(thread, (iron_exception_t *)S(IR_A).p);
+            thread->exception_state.is_rethrow = IRON_TRUE;
+            goto ir_exception;
+        }
 #if !defined(IRON_HAVE_COMPUTED_GOTO)
         case IR_OP_COUNT:
         default:
@@ -1320,6 +1399,7 @@ ir_enter:
 #endif
 
 ir_return:
+    /* Every dispatch the activation started has ended: a handler took it, or it left the activation. */
     if ((record->flags & IR_FRAME_ENTRY) != 0) {
         return IRON_SUCCESS;
     }
@@ -1333,12 +1413,59 @@ ir_fault:
     IR_SAVE_PC();
     raise_fault(thread, fault);
 ir_exception:
-    /* Translated methods have no exception clauses yet: the exception leaves every frame of this activation. A
-     * failure that raised no exception (an internal error of a call out of IronIR) is returned as it is. */
-    if (thread->exception_state.current_exception) {
+    {
+        iron_exception_t *exception = thread->exception_state.current_exception;
+
+        record->pc = pc;
+        state->top = record;
+        /* A failure that raised no exception (an internal error of a call out of IronIR) is reported as the old
+         * interpreter reports it, so a handler can catch it; only failing to create that exception is returned. */
+        if (!exception) {
+            if (ctx->gc.allocation_failed) {
+                (void)iron_throw_out_of_memory(thread);
+            } else {
+                (void)iron_throw_new(thread, "System.InvalidProgramException", "Common Language Runtime detected an invalid program.");
+            }
+            exception = thread->exception_state.current_exception;
+            if (!exception) {
+                state->dispatch_count = base;
+                return IRON_RESULT_OK(failure) ? IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Cannot create the exception") : failure;
+            }
+        }
+        /* The exception lives in its dispatch until a handler takes it or it leaves the activation. */
+        thread->exception_state.current_exception = NULL;
+        iron_ir_dispatch_begin(thread, state, record, exception);
+    }
+ir_unwind:
+    record = iron_ir_unwind(thread, state, base);
+    if (!record) {
+        state->dispatch_count = base;
         return IRON_ERROR(IRON_ERR_EXCEPTION, "Unhandled exception");
     }
-    return IRON_RESULT_OK(failure) ? IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Cannot create the exception") : failure;
+    state->top = record;
+    state->resume_budget = budget;
+    return IRON_SUCCESS;
+}
+
+/* iron_ir_run, inlined into iron_ir_execute, the path of every activation. */
+static inline iron_result_t run_activation(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *entry)
+{
+    /* The dispatches this activation starts; those below belong to its callers. */
+    const iron_u32 base = state->dispatch_count;
+    iron_result_t status = run(thread, state, entry, base, IRON_EXECUTION_QUANTUM);
+
+    while (state->resume_budget != 0) {
+        iron_u32 budget = state->resume_budget;
+
+        state->resume_budget = 0;
+        status = run(thread, state, state->top, base, budget);
+    }
+    return status;
+}
+
+iron_result_t iron_ir_run(iron_thread_context_t *thread, struct iron_ir_thread *state, iron_ir_frame_t *entry)
+{
+    return run_activation(thread, state, entry);
 }
 
 iron_bool iron_ir_arguments_supported(const struct iron_ir_method *ir, const iron_stack_value_t *args, iron_u32 arg_count)
@@ -1397,7 +1524,7 @@ iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_meth
         return IRON_ERROR(IRON_ERR_OUT_OF_MEMORY, "Cannot allocate the IronIR thread state");
     }
     below = state->top;
-    entry = place_frame(thread, state, below, below ? below->fp + below->ir->frame_slots : NULL, NULL, ir);
+    entry = place_frame(thread, state, below, below ? iron_ir_frame_end(below) : NULL, NULL, ir);
     for (index = 0; index < arg_count; index++) {
         if (!tagged_to_slots(thread->exec_ctx, &args[index], iron_ir_argument_type(ir->method, index), ir->arg_reps[index],
                              &entry->fp[ir->arg_offsets[index]])) {
@@ -1435,7 +1562,7 @@ iron_result_t iron_ir_execute(iron_thread_context_t *thread, struct iron_ir_meth
     }
     outer_entry_frame = thread->ir_entry_frame;
     thread->ir_entry_frame = thread->current_frame;
-    status = run(thread, state, entry);
+    status = run_activation(thread, state, entry);
     thread->ir_entry_frame = outer_entry_frame;
     state->top = below;
     if (ir->return_rep == IR_REP_VT) {

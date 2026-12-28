@@ -70,6 +70,7 @@ set(IRON_SOURCES
     src/runtime/token_cache.c
     src/runtime/ir/ir_check.c
     src/runtime/ir/ir_emit.c
+    src/runtime/ir/ir_eh.c
     src/runtime/ir/ir_gcmap.c
     src/runtime/ir/ir_run.c
     src/gc/gc.c

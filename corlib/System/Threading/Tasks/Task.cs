@@ -1,230 +1,1179 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+// Origin: https://github.com/dotnet/runtime, tag v10.0.0, src/libraries/System.Private.CoreLib/src/System/Threading/Tasks/Task.cs
+// (adapted for IronNet: no event tracing, debugger support, WaitAsync, WhenEach, span or TimeProvider members; the
+// current task is a field of Thread; a waiter blocks on a monitor the task pulses instead of a ManualResetEventSlim;
+// an await continuation is an AsyncContinuation; exceptions are kept without ExceptionDispatchInfo, as the runtime
+// records no stack traces to preserve).
+
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 
 namespace System.Threading.Tasks
 {
-    public class Task : IDisposable, IThreadPoolWorkItem
+    public class Task : IAsyncResult, IDisposable, IThreadPoolWorkItem
     {
-        private static readonly Task _completedTask = TaskCache.CreateCacheableTask(default(VoidTaskResult));
+        private static int s_taskIdCounter;
 
-        // _continuationObject once the task completed: no continuation can be added any more.
-        private static readonly object s_completionSentinel = new object();
+        private int m_taskId;
+        internal Delegate m_action;
+        private protected object m_stateObject;
+        internal TaskScheduler m_taskScheduler;
+        internal volatile int m_stateFlags;
 
-        // _state holds the TaskStatus in its low bits, with CompletionReserved set by the one thread that wins the right
-        // to complete the task (it stays set in every final status), DoNotDispose on the cached tasks and
-        // RunContinuationsAsynchronously from the creation options, as in .NET.
-        private const int StatusMask = 0xFF;
-        private const int CompletionReserved = 0x100;
-        private const int DoNotDispose = 0x200;
-        private const int RunContinuationsAsynchronously = 0x400;
+        // m_stateFlags holds the TaskCreationOptions and InternalTaskOptions in OptionsMask and these state bits above it.
+        [Flags]
+        internal enum TaskStateFlags
+        {
+            Started = 0x10000,
+            DelegateInvoked = 0x20000,
+            Disposed = 0x40000,
+            ExceptionObservedByParent = 0x80000,
+            CancellationAcknowledged = 0x100000,
+            Faulted = 0x200000,
+            Canceled = 0x400000,
+            WaitingOnChildren = 0x800000,
+            RanToCompletion = 0x1000000,
+            WaitingForActivation = 0x2000000,
+            CompletionReserved = 0x4000000,
+            ExecutionContextIsNull = 0x20000000,
+            CompletedMask = Canceled | Faulted | RanToCompletion,
+            OptionsMask = 0xFFFF,
+        }
 
-        private readonly Action _action;
-        private readonly object _asyncState;
-        private CancellationToken _cancellationToken;
-        private volatile int _state;
+        // ContingentProperties.m_internalCancellationRequested once the task was asked to cancel.
+        private const int CANCELLATION_REQUESTED = 0x1;
 
-        // null, one continuation (an Action or an AsyncContinuation), a List<object> of them guarded by its own monitor,
-        // or s_completionSentinel (.NET's m_continuationObject).
-        private volatile object _continuationObject;
+        // null, one continuation, a List<object> of them, or s_taskCompletionSentinel once the task completed. A
+        // continuation is an AsyncContinuation (an await), a TaskContinuation (ContinueWith) or an ITaskCompletionAction.
+        private volatile object m_continuationObject;
+        private static readonly object s_taskCompletionSentinel = new object();
 
-        // The monitor of Wait, created by the first waiter; completion pulses it when it exists.
-        private volatile object _gate;
-        private Exception[] _exceptions;
+        // The monitor a waiter blocks on, created by the first one; completion pulses it.
+        private volatile object m_waitGate;
 
-        // The OperationCanceledException that canceled an async method, which awaiting the task rethrows.
-        private OperationCanceledException _cancellationException;
-        private bool _disposed;
+        // The properties most tasks never need, created on first use.
+        internal sealed class ContingentProperties
+        {
+            internal ExecutionContext m_capturedContext;
+            internal volatile ManualResetEvent m_completionEvent;
+            internal volatile TaskExceptionHolder m_exceptionsHolder;
+            internal CancellationToken m_cancellationToken;
+            internal CancellationTokenRegistration m_cancellationRegistration;
+            internal volatile int m_internalCancellationRequested;
+            internal volatile int m_completionCountdown = 1;
+            internal volatile List<Task> m_exceptionalChildren;
+            internal Task m_parent;
 
-        // The ExecutionContext the delegate runs under, captured at construction; null when its flow was suppressed.
-        private readonly ExecutionContext _capturedContext;
+            internal void SetCompleted()
+            {
+                ManualResetEvent completionEvent = m_completionEvent;
+                if (completionEvent != null)
+                {
+                    SetEvent(completionEvent);
+                }
+            }
 
-        public Task(Action action) : this(action, CancellationToken.None)
+            internal static void SetEvent(ManualResetEvent completionEvent)
+            {
+                try
+                {
+                    completionEvent.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            internal void UnregisterCancellationCallback()
+            {
+                CancellationTokenRegistration registration = m_cancellationRegistration;
+                m_cancellationRegistration = default(CancellationTokenRegistration);
+                registration.Dispose();
+            }
+        }
+
+        internal volatile ContingentProperties m_contingentProperties;
+
+        // A task completed when it is created: canceled with ct, or ran to completion.
+        internal Task(bool canceled, TaskCreationOptions creationOptions, CancellationToken ct)
+        {
+            int optionFlags = (int)creationOptions;
+            if (canceled)
+            {
+                m_stateFlags = (int)TaskStateFlags.Canceled | (int)TaskStateFlags.CancellationAcknowledged | optionFlags;
+                ContingentProperties props = new ContingentProperties();
+                props.m_cancellationToken = ct;
+                props.m_internalCancellationRequested = CANCELLATION_REQUESTED;
+                m_contingentProperties = props;
+            }
+            else
+            {
+                m_stateFlags = (int)TaskStateFlags.RanToCompletion | optionFlags;
+            }
+        }
+
+        // A promise, completed through TrySetResult, TrySetException or TrySetCanceled.
+        internal Task()
+        {
+            m_stateFlags = (int)TaskStateFlags.WaitingForActivation | (int)InternalTaskOptions.PromiseTask;
+        }
+
+        // A promise with the options of TaskCompletionSource: AttachedToParent and RunContinuationsAsynchronously.
+        internal Task(object state, TaskCreationOptions creationOptions, bool promiseStyle)
+        {
+            if ((creationOptions & ~(TaskCreationOptions.AttachedToParent | TaskCreationOptions.RunContinuationsAsynchronously)) != 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(creationOptions));
+            }
+
+            if ((creationOptions & TaskCreationOptions.AttachedToParent) != 0)
+            {
+                Task parent = InternalCurrent;
+                if (parent != null)
+                {
+                    EnsureContingentPropertiesInitializedUnsafe().m_parent = parent;
+                }
+            }
+
+            TaskConstructorCore(null, state, default(CancellationToken), creationOptions, InternalTaskOptions.PromiseTask, null);
+        }
+
+        public Task(Action action)
+            : this(action, null, null, default(CancellationToken), TaskCreationOptions.None, InternalTaskOptions.None, null)
         {
         }
 
-        public Task(Action action, CancellationToken cancellationToken) : this(action, cancellationToken, null)
+        public Task(Action action, CancellationToken cancellationToken)
+            : this(action, null, null, cancellationToken, TaskCreationOptions.None, InternalTaskOptions.None, null)
         {
         }
 
-        public Task(Action<object> action, object state) : this(action, state, CancellationToken.None)
+        public Task(Action action, TaskCreationOptions creationOptions)
+            : this(action, null, InternalCurrentIfAttached(creationOptions), default(CancellationToken), creationOptions, InternalTaskOptions.None, null)
+        {
+        }
+
+        public Task(Action action, CancellationToken cancellationToken, TaskCreationOptions creationOptions)
+            : this(action, null, InternalCurrentIfAttached(creationOptions), cancellationToken, creationOptions, InternalTaskOptions.None, null)
+        {
+        }
+
+        public Task(Action<object> action, object state)
+            : this(action, state, null, default(CancellationToken), TaskCreationOptions.None, InternalTaskOptions.None, null)
         {
         }
 
         public Task(Action<object> action, object state, CancellationToken cancellationToken)
-            : this(CreateAction(action, state), cancellationToken, state)
+            : this(action, state, null, cancellationToken, TaskCreationOptions.None, InternalTaskOptions.None, null)
         {
         }
 
-        private Task(Action action, CancellationToken cancellationToken, object asyncState)
+        public Task(Action<object> action, object state, TaskCreationOptions creationOptions)
+            : this(action, state, InternalCurrentIfAttached(creationOptions), default(CancellationToken), creationOptions, InternalTaskOptions.None, null)
+        {
+        }
+
+        public Task(Action<object> action, object state, CancellationToken cancellationToken, TaskCreationOptions creationOptions)
+            : this(action, state, InternalCurrentIfAttached(creationOptions), cancellationToken, creationOptions, InternalTaskOptions.None, null)
+        {
+        }
+
+        internal Task(Delegate action, object state, Task parent, CancellationToken cancellationToken,
+            TaskCreationOptions creationOptions, InternalTaskOptions internalOptions, TaskScheduler scheduler)
         {
             if (action == null)
             {
-                throw new ArgumentNullException("action");
+                throw new ArgumentNullException(nameof(action));
             }
 
-            _action = action;
-            _asyncState = asyncState;
-            _cancellationToken = cancellationToken;
-            _state = (int)TaskStatus.Created;
-            _capturedContext = ExecutionContext.Capture();
-        }
-
-        internal Task(bool promiseStyle) : this(promiseStyle, null)
-        {
-        }
-
-        internal Task(bool promiseStyle, object asyncState)
-        {
-            _asyncState = asyncState;
-            _state = (int)(promiseStyle ? TaskStatus.WaitingForActivation : TaskStatus.Created);
-        }
-
-        // Records TaskCreationOptions.RunContinuationsAsynchronously; called before the new task is shared.
-        internal void SetContinuationOptions(TaskCreationOptions creationOptions)
-        {
-            if ((creationOptions & TaskCreationOptions.RunContinuationsAsynchronously) != 0)
+            if (parent != null && (creationOptions & TaskCreationOptions.AttachedToParent) != 0)
             {
-                _state |= RunContinuationsAsynchronously;
+                EnsureContingentPropertiesInitializedUnsafe().m_parent = parent;
             }
+
+            TaskConstructorCore(action, state, cancellationToken, creationOptions, internalOptions, scheduler);
+            CapturedContext = ExecutionContext.Capture();
         }
 
-        // A task that ran to completion when it was created; a cacheable one is never disposed.
-        private protected Task(bool cacheable, TaskStatus completedStatus)
+        internal void TaskConstructorCore(Delegate action, object state, CancellationToken cancellationToken,
+            TaskCreationOptions creationOptions, InternalTaskOptions internalOptions, TaskScheduler scheduler)
         {
-            _state = (int)completedStatus | CompletionReserved | (cacheable ? DoNotDispose : 0);
-            _continuationObject = s_completionSentinel;
-        }
+            m_action = action;
+            m_stateObject = state;
+            m_taskScheduler = scheduler;
 
-        public static Task CompletedTask => _completedTask;
-
-        // A task started on the thread pool for state, as Task.Factory.StartNew(action, state, cancellationToken,
-        // TaskCreationOptions.DenyChildAttach, TaskScheduler.Default) does for the async members of the IO classes.
-        internal static Task StartOnPool(Action<object> action, object state, CancellationToken cancellationToken)
-        {
-            Task task = new Task(action, state, cancellationToken);
-            task.Start();
-            return task;
-        }
-
-        internal static Task<TResult> StartOnPool<TResult>(Func<object, TResult> function, object state)
-        {
-            Task<TResult> task = new Task<TResult>(() => function(state));
-            task.Start();
-            return task;
-        }
-        public object AsyncState => _asyncState;
-        public TaskStatus Status => (TaskStatus)(_state & StatusMask);
-        public bool IsCompleted => IsFinalStatus(Status);
-        public bool IsCompletedSuccessfully => Status == TaskStatus.RanToCompletion;
-        public bool IsCanceled => Status == TaskStatus.Canceled;
-        public bool IsFaulted => Status == TaskStatus.Faulted;
-        public AggregateException Exception => _exceptions == null ? null : new AggregateException(_exceptions);
-        internal CancellationToken CancellationToken => _cancellationToken;
-
-        public void Start()
-        {
-            ThrowIfDisposed();
-
-            if (Interlocked.CompareExchange(ref _state, (int)TaskStatus.WaitingToRun, (int)TaskStatus.Created) != (int)TaskStatus.Created)
+            if ((creationOptions & ~(TaskCreationOptions.AttachedToParent | TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach |
+                                     TaskCreationOptions.HideScheduler | TaskCreationOptions.PreferFairness | TaskCreationOptions.RunContinuationsAsynchronously)) != 0)
             {
-                throw new InvalidOperationException("Start may not be called on a task that has already started or is promise-based.");
+                throw new ArgumentOutOfRangeException(nameof(creationOptions));
             }
+
+            int tmpFlags = (int)creationOptions | (int)internalOptions;
+            m_stateFlags = m_action == null || (internalOptions & InternalTaskOptions.ContinuationTask) != 0
+                ? tmpFlags | (int)TaskStateFlags.WaitingForActivation
+                : tmpFlags;
+
+            ContingentProperties props = m_contingentProperties;
+            if (props != null)
+            {
+                Task parent = props.m_parent;
+                if (parent != null && (creationOptions & TaskCreationOptions.AttachedToParent) != 0 && (parent.CreationOptions & TaskCreationOptions.DenyChildAttach) == 0)
+                {
+                    parent.AddNewChild();
+                }
+            }
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                AssignCancellationToken(cancellationToken, null, null);
+            }
+        }
+
+        // Cancels the task when the token is canceled before the task runs; a continuation is also removed from its
+        // antecedent then.
+        private void AssignCancellationToken(CancellationToken cancellationToken, Task antecedent, TaskContinuation continuation)
+        {
+            ContingentProperties props = EnsureContingentPropertiesInitializedUnsafe();
+            props.m_cancellationToken = cancellationToken;
 
             try
             {
-                ThreadPool.UnsafeQueueUserWorkItemInternal(this);
+                if (((InternalTaskOptions)Options & (InternalTaskOptions.QueuedByRuntime | InternalTaskOptions.PromiseTask | InternalTaskOptions.LazyCancellation)) == 0)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        InternalCancel();
+                    }
+                    else if (antecedent == null)
+                    {
+                        props.m_cancellationRegistration = cancellationToken.UnsafeRegister(s_cancelCallback, this);
+                    }
+                    else
+                    {
+                        props.m_cancellationRegistration = cancellationToken.UnsafeRegister(s_cancelContinuationCallback, new ContinuationCancellation(this, antecedent, continuation));
+                    }
+                }
             }
-            catch (Exception e)
+            catch
             {
-                // The task could not be queued: it faults with the failure, which Start throws too, as in .NET.
-                TaskSchedulerException failure = new TaskSchedulerException(e);
-                Finish(TaskStatus.Faulted, new Exception[] { failure }, CancellationToken.None);
-                throw failure;
+                Task parent = m_contingentProperties?.m_parent;
+                if (parent != null && (Options & TaskCreationOptions.AttachedToParent) != 0 && (parent.Options & TaskCreationOptions.DenyChildAttach) == 0)
+                {
+                    parent.DisregardChild();
+                }
+
+                throw;
             }
         }
 
-        // Run by a thread-pool worker once Start queued the task.
-        void IThreadPoolWorkItem.Execute()
+        private static readonly Action<object> s_cancelCallback = state => ((Task)state).InternalCancel();
+
+        private static readonly Action<object> s_cancelContinuationCallback = state =>
         {
-            ExecuteEntry();
+            ContinuationCancellation cancellation = (ContinuationCancellation)state;
+            cancellation.Antecedent.RemoveContinuation(cancellation.Continuation);
+            cancellation.Target.InternalCancel();
+        };
+
+        private sealed class ContinuationCancellation
+        {
+            internal readonly Task Target;
+            internal readonly Task Antecedent;
+            internal readonly TaskContinuation Continuation;
+
+            internal ContinuationCancellation(Task target, Task antecedent, TaskContinuation continuation)
+            {
+                Target = target;
+                Antecedent = antecedent;
+                Continuation = continuation;
+            }
+        }
+
+        internal TaskCreationOptions Options => OptionsMethod(m_stateFlags);
+
+        internal static TaskCreationOptions OptionsMethod(int flags)
+        {
+            return (TaskCreationOptions)(flags & (int)TaskStateFlags.OptionsMask);
+        }
+
+        // Sets newBits unless one of illegalBits is set; false then.
+        internal bool AtomicStateUpdate(int newBits, int illegalBits)
+        {
+            int flags = m_stateFlags;
+            while (true)
+            {
+                if ((flags & illegalBits) != 0)
+                {
+                    return false;
+                }
+
+                int oldFlags = Interlocked.CompareExchange(ref m_stateFlags, flags | newBits, flags);
+                if (oldFlags == flags)
+                {
+                    return true;
+                }
+
+                flags = oldFlags;
+            }
+        }
+
+        internal bool AtomicStateUpdate(int newBits, int illegalBits, ref int oldFlags)
+        {
+            int flags = oldFlags = m_stateFlags;
+            while (true)
+            {
+                if ((flags & illegalBits) != 0)
+                {
+                    return false;
+                }
+
+                oldFlags = Interlocked.CompareExchange(ref m_stateFlags, flags | newBits, flags);
+                if (oldFlags == flags)
+                {
+                    return true;
+                }
+
+                flags = oldFlags;
+            }
+        }
+
+        internal bool MarkStarted()
+        {
+            return AtomicStateUpdate((int)TaskStateFlags.Started, (int)TaskStateFlags.Canceled | (int)TaskStateFlags.Started);
+        }
+
+        internal void AddNewChild()
+        {
+            ContingentProperties props = EnsureContingentPropertiesInitialized();
+            if (props.m_completionCountdown == 1)
+            {
+                props.m_completionCountdown++;
+            }
+            else
+            {
+                Interlocked.Increment(ref props.m_completionCountdown);
+            }
+        }
+
+        internal void DisregardChild()
+        {
+            ContingentProperties props = EnsureContingentPropertiesInitialized();
+            Interlocked.Decrement(ref props.m_completionCountdown);
+        }
+
+        public void Start()
+        {
+            Start(TaskScheduler.Current);
+        }
+
+        public void Start(TaskScheduler scheduler)
+        {
+            int flags = m_stateFlags;
+            if (IsCompletedMethod(flags))
+            {
+                throw new InvalidOperationException(SR.Task_Start_TaskCompleted);
+            }
+            if (scheduler == null)
+            {
+                throw new ArgumentNullException(nameof(scheduler));
+            }
+
+            TaskCreationOptions options = OptionsMethod(flags);
+            if ((options & (TaskCreationOptions)InternalTaskOptions.PromiseTask) != 0)
+            {
+                throw new InvalidOperationException(SR.Task_Start_Promise);
+            }
+            if ((options & (TaskCreationOptions)InternalTaskOptions.ContinuationTask) != 0)
+            {
+                throw new InvalidOperationException(SR.Task_Start_ContinuationTask);
+            }
+            if (Interlocked.CompareExchange(ref m_taskScheduler, scheduler, null) != null)
+            {
+                throw new InvalidOperationException(SR.Task_Start_AlreadyStarted);
+            }
+
+            ScheduleAndStart(true);
         }
 
         public void RunSynchronously()
         {
-            ThrowIfDisposed();
+            InternalRunSynchronously(TaskScheduler.Current, true);
+        }
 
-            if (Interlocked.CompareExchange(ref _state, (int)TaskStatus.WaitingToRun, (int)TaskStatus.Created) != (int)TaskStatus.Created)
+        public void RunSynchronously(TaskScheduler scheduler)
+        {
+            if (scheduler == null)
             {
-                throw new InvalidOperationException("RunSynchronously may only be called on a task in the Created state.");
+                throw new ArgumentNullException(nameof(scheduler));
             }
 
-            ExecuteEntry();
+            InternalRunSynchronously(scheduler, true);
         }
 
-        public void Wait()
+        internal void InternalRunSynchronously(TaskScheduler scheduler, bool waitForCompletion)
         {
-            Wait(-1);
-        }
-
-        public void Wait(CancellationToken cancellationToken)
-        {
-            Wait(-1, cancellationToken);
-        }
-
-        public bool Wait(int millisecondsTimeout)
-        {
-            return Wait(millisecondsTimeout, CancellationToken.None);
-        }
-
-        public bool Wait(int millisecondsTimeout, CancellationToken cancellationToken)
-        {
-            if (millisecondsTimeout < -1)
+            int flags = m_stateFlags;
+            TaskCreationOptions options = OptionsMethod(flags);
+            if ((options & (TaskCreationOptions)InternalTaskOptions.ContinuationTask) != 0)
             {
-                throw new ArgumentOutOfRangeException("millisecondsTimeout");
+                throw new InvalidOperationException(SR.Task_RunSynchronously_Continuation);
+            }
+            if ((options & (TaskCreationOptions)InternalTaskOptions.PromiseTask) != 0)
+            {
+                throw new InvalidOperationException(SR.Task_RunSynchronously_Promise);
+            }
+            if (IsCompletedMethod(flags))
+            {
+                throw new InvalidOperationException(SR.Task_RunSynchronously_TaskCompleted);
+            }
+            if (Interlocked.CompareExchange(ref m_taskScheduler, scheduler, null) != null)
+            {
+                throw new InvalidOperationException(SR.Task_RunSynchronously_AlreadyStarted);
             }
 
-            bool completed = WaitWithoutThrow(millisecondsTimeout, cancellationToken);
-            if (!completed)
+            if (MarkStarted())
+            {
+                bool taskQueued = false;
+                try
+                {
+                    if (!scheduler.TryRunInline(this, false))
+                    {
+                        scheduler.InternalQueueTask(this);
+                        taskQueued = true;
+                    }
+
+                    if (waitForCompletion && !IsCompleted)
+                    {
+                        SpinThenBlockingWait(Timeout.Infinite, default(CancellationToken));
+                    }
+                }
+                catch (Exception e)
+                {
+                    if (taskQueued)
+                    {
+                        throw;
+                    }
+
+                    // The scheduler failed to run or queue the task: it faults with the failure, which is thrown too.
+                    TaskSchedulerException tse = new TaskSchedulerException(e);
+                    AddException(tse);
+                    Finish(false);
+                    m_contingentProperties.m_exceptionsHolder.MarkAsHandled(false);
+                    throw tse;
+                }
+            }
+            else
+            {
+                throw new InvalidOperationException(SR.Task_RunSynchronously_TaskCompleted);
+            }
+        }
+
+        internal static Task InternalStartNew(Task creatingTask, Delegate action, object state, CancellationToken cancellationToken, TaskScheduler scheduler,
+            TaskCreationOptions options, InternalTaskOptions internalOptions)
+        {
+            if (scheduler == null)
+            {
+                throw new ArgumentNullException(nameof(scheduler));
+            }
+
+            Task t = new Task(action, state, creatingTask, cancellationToken, options, internalOptions | InternalTaskOptions.QueuedByRuntime, scheduler);
+            t.ScheduleAndStart(false);
+            return t;
+        }
+
+        // Task.Factory.StartNew(action, state, cancellationToken, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default),
+        // which the async members of the IO classes use.
+        internal static Task StartOnPool(Action<object> action, object state, CancellationToken cancellationToken)
+        {
+            return InternalStartNew(null, action, state, cancellationToken, TaskScheduler.Default, TaskCreationOptions.DenyChildAttach, InternalTaskOptions.None);
+        }
+
+        internal static Task<TResult> StartOnPool<TResult>(Func<object, TResult> function, object state)
+        {
+            return Task<TResult>.StartNew(null, function, state, default(CancellationToken), TaskCreationOptions.DenyChildAttach, InternalTaskOptions.None, TaskScheduler.Default);
+        }
+
+        internal static int NewId()
+        {
+            int newId;
+            do
+            {
+                newId = Interlocked.Increment(ref s_taskIdCounter);
+            }
+            while (newId == 0);
+
+            return newId;
+        }
+
+        public int Id
+        {
+            get
+            {
+                if (m_taskId == 0)
+                {
+                    int newId = NewId();
+                    Interlocked.CompareExchange(ref m_taskId, newId, 0);
+                }
+
+                return m_taskId;
+            }
+        }
+
+        public static int? CurrentId
+        {
+            get
+            {
+                Task currentTask = InternalCurrent;
+                if (currentTask != null)
+                {
+                    return currentTask.Id;
+                }
+
+                return null;
+            }
+        }
+
+        internal static Task InternalCurrent => Thread.CurrentThread._currentTask;
+
+        internal static Task InternalCurrentIfAttached(TaskCreationOptions creationOptions)
+        {
+            return (creationOptions & TaskCreationOptions.AttachedToParent) != 0 ? InternalCurrent : null;
+        }
+
+        public AggregateException Exception
+        {
+            get
+            {
+                AggregateException e = null;
+                if (IsFaulted)
+                {
+                    e = GetExceptions(false);
+                }
+
+                return e;
+            }
+        }
+
+        public TaskStatus Status
+        {
+            get
+            {
+                int sf = m_stateFlags;
+                if ((sf & (int)TaskStateFlags.Faulted) != 0)
+                {
+                    return TaskStatus.Faulted;
+                }
+                if ((sf & (int)TaskStateFlags.Canceled) != 0)
+                {
+                    return TaskStatus.Canceled;
+                }
+                if ((sf & (int)TaskStateFlags.RanToCompletion) != 0)
+                {
+                    return TaskStatus.RanToCompletion;
+                }
+                if ((sf & (int)TaskStateFlags.WaitingOnChildren) != 0)
+                {
+                    return TaskStatus.WaitingForChildrenToComplete;
+                }
+                if ((sf & (int)TaskStateFlags.DelegateInvoked) != 0)
+                {
+                    return TaskStatus.Running;
+                }
+                if ((sf & (int)TaskStateFlags.Started) != 0)
+                {
+                    return TaskStatus.WaitingToRun;
+                }
+                if ((sf & (int)TaskStateFlags.WaitingForActivation) != 0)
+                {
+                    return TaskStatus.WaitingForActivation;
+                }
+
+                return TaskStatus.Created;
+            }
+        }
+
+        public bool IsCanceled => (m_stateFlags & ((int)TaskStateFlags.Canceled | (int)TaskStateFlags.Faulted)) == (int)TaskStateFlags.Canceled;
+
+        internal bool IsCancellationRequested
+        {
+            get
+            {
+                ContingentProperties props = m_contingentProperties;
+                return props != null && (props.m_internalCancellationRequested == CANCELLATION_REQUESTED || props.m_cancellationToken.IsCancellationRequested);
+            }
+        }
+
+        internal ContingentProperties EnsureContingentPropertiesInitialized()
+        {
+            ContingentProperties props = m_contingentProperties;
+            if (props == null)
+            {
+                Interlocked.CompareExchange(ref m_contingentProperties, new ContingentProperties(), null);
+                props = m_contingentProperties;
+            }
+
+            return props;
+        }
+
+        // For a task not yet visible to another thread.
+        internal ContingentProperties EnsureContingentPropertiesInitializedUnsafe()
+        {
+            ContingentProperties props = m_contingentProperties;
+            if (props == null)
+            {
+                props = new ContingentProperties();
+                m_contingentProperties = props;
+            }
+
+            return props;
+        }
+
+        internal CancellationToken CancellationToken
+        {
+            get
+            {
+                ContingentProperties props = m_contingentProperties;
+                return props == null ? default(CancellationToken) : props.m_cancellationToken;
+            }
+        }
+
+        internal bool IsCancellationAcknowledged => (m_stateFlags & (int)TaskStateFlags.CancellationAcknowledged) != 0;
+
+        public bool IsCompleted => IsCompletedMethod(m_stateFlags);
+
+        private static bool IsCompletedMethod(int flags)
+        {
+            return (flags & (int)TaskStateFlags.CompletedMask) != 0;
+        }
+
+        public bool IsCompletedSuccessfully => (m_stateFlags & (int)TaskStateFlags.CompletedMask) == (int)TaskStateFlags.RanToCompletion;
+
+        public TaskCreationOptions CreationOptions => Options & (TaskCreationOptions)(~InternalTaskOptions.InternalOptionsMask);
+
+        WaitHandle IAsyncResult.AsyncWaitHandle
+        {
+            get
+            {
+                if ((m_stateFlags & (int)TaskStateFlags.Disposed) != 0)
+                {
+                    throw new ObjectDisposedException(null, SR.Task_ThrowIfDisposed);
+                }
+
+                return CompletedEvent;
+            }
+        }
+
+        public object AsyncState => (m_stateFlags & (int)InternalTaskOptions.HiddenState) == 0 ? m_stateObject : null;
+
+        bool IAsyncResult.CompletedSynchronously => false;
+
+        internal TaskScheduler ExecutingTaskScheduler => m_taskScheduler;
+
+        public static TaskFactory Factory { get; } = new TaskFactory();
+
+        internal static readonly Task<VoidTaskResult> s_cachedCompleted = new Task<VoidTaskResult>(false, default(VoidTaskResult), (TaskCreationOptions)InternalTaskOptions.DoNotDispose, default(CancellationToken));
+
+        public static Task CompletedTask => s_cachedCompleted;
+
+        // The event of IAsyncResult.AsyncWaitHandle, created on first use and set on completion.
+        internal ManualResetEvent CompletedEvent
+        {
+            get
+            {
+                ContingentProperties contingentProps = EnsureContingentPropertiesInitialized();
+                if (contingentProps.m_completionEvent == null)
+                {
+                    bool wasCompleted = IsCompleted;
+                    ManualResetEvent newEvent = new ManualResetEvent(wasCompleted);
+                    if (Interlocked.CompareExchange(ref contingentProps.m_completionEvent, newEvent, null) != null)
+                    {
+                        newEvent.Dispose();
+                    }
+                    else if (!wasCompleted && IsCompleted)
+                    {
+                        ContingentProperties.SetEvent(newEvent);
+                    }
+                }
+
+                return contingentProps.m_completionEvent;
+            }
+        }
+
+        internal bool ExceptionRecorded
+        {
+            get
+            {
+                ContingentProperties props = m_contingentProperties;
+                return props != null && props.m_exceptionsHolder != null && props.m_exceptionsHolder.ContainsFaultList;
+            }
+        }
+
+        public bool IsFaulted => (m_stateFlags & (int)TaskStateFlags.Faulted) != 0;
+
+        // The ExecutionContext the delegate runs under: null when its flow was suppressed, the Default instance when
+        // nothing was set.
+        internal ExecutionContext CapturedContext
+        {
+            get
+            {
+                if ((m_stateFlags & (int)TaskStateFlags.ExecutionContextIsNull) == (int)TaskStateFlags.ExecutionContextIsNull)
+                {
+                    return null;
+                }
+
+                return m_contingentProperties?.m_capturedContext ?? ExecutionContext.Default;
+            }
+            set
+            {
+                if (value == null)
+                {
+                    m_stateFlags |= (int)TaskStateFlags.ExecutionContextIsNull;
+                }
+                else if (value != ExecutionContext.Default)
+                {
+                    EnsureContingentPropertiesInitializedUnsafe().m_capturedContext = value;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if ((Options & (TaskCreationOptions)InternalTaskOptions.DoNotDispose) != 0)
+                {
+                    return;
+                }
+
+                if (!IsCompleted)
+                {
+                    throw new InvalidOperationException(SR.Task_Dispose_NotCompleted);
+                }
+
+                ContingentProperties cp = m_contingentProperties;
+                if (cp != null)
+                {
+                    ManualResetEvent completionEvent = cp.m_completionEvent;
+                    if (completionEvent != null)
+                    {
+                        cp.m_completionEvent = null;
+                        ContingentProperties.SetEvent(completionEvent);
+                        completionEvent.Dispose();
+                    }
+                }
+            }
+
+            m_stateFlags |= (int)TaskStateFlags.Disposed;
+        }
+
+        internal void ScheduleAndStart(bool needsProtection)
+        {
+            if (needsProtection)
+            {
+                if (!MarkStarted())
+                {
+                    return;
+                }
+            }
+            else
+            {
+                m_stateFlags |= (int)TaskStateFlags.Started;
+            }
+
+            try
+            {
+                m_taskScheduler.InternalQueueTask(this);
+            }
+            catch (Exception e)
+            {
+                // The task could not be queued: it faults with the failure, which the caller sees too.
+                TaskSchedulerException tse = new TaskSchedulerException(e);
+                AddException(tse);
+                Finish(false);
+                if ((Options & (TaskCreationOptions)InternalTaskOptions.ContinuationTask) == 0)
+                {
+                    m_contingentProperties.m_exceptionsHolder.MarkAsHandled(false);
+                }
+
+                throw tse;
+            }
+        }
+
+        // exceptionObject is an Exception or an IEnumerable<Exception>; representsCancellation marks the
+        // OperationCanceledException that canceled the task.
+        internal void AddException(object exceptionObject)
+        {
+            AddException(exceptionObject, false);
+        }
+
+        internal void AddException(object exceptionObject, bool representsCancellation)
+        {
+            ContingentProperties props = EnsureContingentPropertiesInitialized();
+            if (props.m_exceptionsHolder == null)
+            {
+                TaskExceptionHolder holder = new TaskExceptionHolder(this);
+                if (Interlocked.CompareExchange(ref props.m_exceptionsHolder, holder, null) != null)
+                {
+                    holder.MarkAsHandled(false);
+                }
+            }
+
+            lock (props)
+            {
+                props.m_exceptionsHolder.Add(exceptionObject, representsCancellation);
+            }
+        }
+
+        private AggregateException GetExceptions(bool includeTaskCanceledExceptions)
+        {
+            Exception canceledException = null;
+            if (includeTaskCanceledExceptions && IsCanceled)
+            {
+                canceledException = new TaskCanceledException(this);
+            }
+
+            if (ExceptionRecorded)
+            {
+                return m_contingentProperties.m_exceptionsHolder.CreateExceptionObject(false, canceledException);
+            }
+            if (canceledException != null)
+            {
+                return new AggregateException(canceledException);
+            }
+
+            return null;
+        }
+
+        // The exceptions of a faulted task, marked as observed (.NET's GetExceptionDispatchInfos).
+        internal List<Exception> GetExceptionList()
+        {
+            return m_contingentProperties.m_exceptionsHolder.GetExceptions();
+        }
+
+        // The OperationCanceledException that canceled the task, or null (.NET's GetCancellationExceptionDispatchInfo).
+        internal OperationCanceledException GetCancellationException()
+        {
+            return m_contingentProperties?.m_exceptionsHolder?.GetCancellationException();
+        }
+
+        internal void ThrowIfExceptional(bool includeTaskCanceledExceptions)
+        {
+            Exception exception = GetExceptions(includeTaskCanceledExceptions);
+            if (exception != null)
+            {
+                UpdateExceptionObservedStatus();
+                throw exception;
+            }
+        }
+
+        // Throws exception where nothing can catch it: on targetContext, or on a thread-pool thread, which ends the
+        // process as an unhandled exception.
+        internal static void ThrowAsync(Exception exception, SynchronizationContext targetContext)
+        {
+            if (targetContext != null)
+            {
+                try
+                {
+                    targetContext.Post(state => throw (Exception)state, exception);
+                    return;
+                }
+                catch (Exception postException)
+                {
+                    exception = new AggregateException(exception, postException);
+                }
+            }
+
+            ThreadPool.QueueUserWorkItem(state => throw (Exception)state, exception);
+        }
+
+        // An attached child whose exception its parent observed does not fault the parent.
+        internal void UpdateExceptionObservedStatus()
+        {
+            Task parent = m_contingentProperties?.m_parent;
+            if (parent != null && (Options & TaskCreationOptions.AttachedToParent) != 0 && (parent.CreationOptions & TaskCreationOptions.DenyChildAttach) == 0 && InternalCurrent == parent)
+            {
+                m_stateFlags |= (int)TaskStateFlags.ExceptionObservedByParent;
+            }
+        }
+
+        internal bool IsExceptionObservedByParent => (m_stateFlags & (int)TaskStateFlags.ExceptionObservedByParent) != 0;
+
+        internal bool IsDelegateInvoked => (m_stateFlags & (int)TaskStateFlags.DelegateInvoked) != 0;
+
+        // Completes the task once its delegate ran (userDelegateExecute) and its attached children completed.
+        internal void Finish(bool userDelegateExecute)
+        {
+            if (m_contingentProperties == null)
+            {
+                FinishStageTwo();
+            }
+            else
+            {
+                FinishSlow(userDelegateExecute);
+            }
+        }
+
+        private void FinishSlow(bool userDelegateExecute)
+        {
+            if (!userDelegateExecute)
+            {
+                FinishStageTwo();
+            }
+            else
+            {
+                ContingentProperties props = m_contingentProperties;
+                if (props.m_completionCountdown == 1 || Interlocked.Decrement(ref props.m_completionCountdown) == 0)
+                {
+                    FinishStageTwo();
+                }
+                else
+                {
+                    AtomicStateUpdate((int)TaskStateFlags.WaitingOnChildren, (int)TaskStateFlags.Faulted | (int)TaskStateFlags.Canceled | (int)TaskStateFlags.RanToCompletion);
+                }
+
+                List<Task> exceptionalChildren = props.m_exceptionalChildren;
+                if (exceptionalChildren != null)
+                {
+                    lock (exceptionalChildren)
+                    {
+                        exceptionalChildren.RemoveAll(s_isExceptionObservedByParentPredicate);
+                    }
+                }
+            }
+        }
+
+        private static readonly Predicate<Task> s_isExceptionObservedByParentPredicate = t => t.IsExceptionObservedByParent;
+
+        private void FinishStageTwo()
+        {
+            ContingentProperties cp = m_contingentProperties;
+            if (cp != null)
+            {
+                AddExceptionsFromChildren(cp);
+            }
+
+            int completionState;
+            if (ExceptionRecorded)
+            {
+                completionState = (int)TaskStateFlags.Faulted;
+            }
+            else if (IsCancellationRequested && IsCancellationAcknowledged)
+            {
+                completionState = (int)TaskStateFlags.Canceled;
+            }
+            else
+            {
+                completionState = (int)TaskStateFlags.RanToCompletion;
+            }
+
+            Interlocked.Exchange(ref m_stateFlags, m_stateFlags | completionState);
+
+            cp = m_contingentProperties;
+            if (cp != null)
+            {
+                cp.SetCompleted();
+                cp.UnregisterCancellationCallback();
+            }
+
+            FinishStageThree();
+        }
+
+        internal void FinishStageThree()
+        {
+            m_action = null;
+            ContingentProperties cp = m_contingentProperties;
+            if (cp != null)
+            {
+                cp.m_capturedContext = null;
+                NotifyParentIfPotentiallyAttachedTask();
+            }
+
+            FinishContinuations();
+        }
+
+        internal void NotifyParentIfPotentiallyAttachedTask()
+        {
+            Task parent = m_contingentProperties?.m_parent;
+            if (parent != null && (parent.CreationOptions & TaskCreationOptions.DenyChildAttach) == 0 &&
+                (((TaskCreationOptions)(m_stateFlags & (int)TaskStateFlags.OptionsMask)) & TaskCreationOptions.AttachedToParent) != 0)
+            {
+                parent.ProcessChildCompletion(this);
+            }
+        }
+
+        internal void ProcessChildCompletion(Task childTask)
+        {
+            ContingentProperties props = m_contingentProperties;
+            if (childTask.IsFaulted && !childTask.IsExceptionObservedByParent)
+            {
+                if (props.m_exceptionalChildren == null)
+                {
+                    Interlocked.CompareExchange(ref props.m_exceptionalChildren, new List<Task>(), null);
+                }
+
+                List<Task> exceptionalChildren = props.m_exceptionalChildren;
+                if (exceptionalChildren != null)
+                {
+                    lock (exceptionalChildren)
+                    {
+                        exceptionalChildren.Add(childTask);
+                    }
+                }
+            }
+
+            if (Interlocked.Decrement(ref props.m_completionCountdown) == 0)
+            {
+                FinishStageTwo();
+            }
+        }
+
+        internal void AddExceptionsFromChildren(ContingentProperties props)
+        {
+            List<Task> exceptionalChildren = props.m_exceptionalChildren;
+            if (exceptionalChildren != null)
+            {
+                lock (exceptionalChildren)
+                {
+                    foreach (Task task in exceptionalChildren)
+                    {
+                        if (task.IsFaulted && !task.IsExceptionObservedByParent)
+                        {
+                            TaskExceptionHolder exceptionHolder = task.m_contingentProperties.m_exceptionsHolder;
+                            AddException(exceptionHolder.CreateExceptionObject(false, null));
+                        }
+                    }
+                }
+
+                props.m_exceptionalChildren = null;
+            }
+        }
+
+        // Runs the task unless it already ran or was canceled; false when another caller ran it (TaskScheduler.TryExecuteTask).
+        internal bool ExecuteEntry()
+        {
+            int previousState = 0;
+            if (!AtomicStateUpdate((int)TaskStateFlags.DelegateInvoked, (int)TaskStateFlags.DelegateInvoked | (int)TaskStateFlags.CompletedMask, ref previousState) &&
+                (previousState & (int)TaskStateFlags.Canceled) == 0)
             {
                 return false;
             }
 
-            ThrowIfExceptional(true);
+            if (!IsCancellationRequested & !IsCanceled)
+            {
+                ExecuteWithThreadLocal();
+            }
+            else
+            {
+                ExecuteEntryCancellationRequestedOrCanceled();
+            }
+
             return true;
         }
 
-        public bool Wait(TimeSpan timeout)
+        // Run by a thread-pool worker once the default scheduler queued the task.
+        void IThreadPoolWorkItem.Execute()
         {
-            return Wait(timeout, CancellationToken.None);
+            ExecuteEntryUnsafe();
         }
 
-        public bool Wait(TimeSpan timeout, CancellationToken cancellationToken)
+        // ExecuteEntry for a task that only its scheduler runs, so it cannot run twice.
+        internal void ExecuteEntryUnsafe()
         {
-            return Wait(GetMillisecondsTimeout(timeout, "timeout"), cancellationToken);
-        }
+            m_stateFlags |= (int)TaskStateFlags.DelegateInvoked;
 
-        public Task ContinueWith(Action<Task> continuationAction)
-        {
-            if (continuationAction == null)
+            if (!IsCancellationRequested & !IsCanceled)
             {
-                throw new ArgumentNullException("continuationAction");
+                ExecuteWithThreadLocal();
+            }
+            else
+            {
+                ExecuteEntryCancellationRequestedOrCanceled();
+            }
+        }
+
+        internal void ExecuteEntryCancellationRequestedOrCanceled()
+        {
+            if (!IsCanceled)
+            {
+                int prevState = Interlocked.Exchange(ref m_stateFlags, m_stateFlags | (int)TaskStateFlags.Canceled);
+                if ((prevState & (int)TaskStateFlags.Canceled) == 0)
+                {
+                    CancellationCleanupLogic();
+                }
+            }
+        }
+
+        // The delegate runs as the thread's current task and under the captured context; the thread's contexts are back
+        // before completion runs the continuations, and the current task after it, as in .NET. The contexts are
+        // restored without .NET's try/finally while IronIR does not translate finally clauses (managed-corlib.md, async);
+        // InnerInvoke's exceptions are caught, so only a failing completion leaves them changed.
+        private void ExecuteWithThreadLocal()
+        {
+            Thread currentThread = Thread.CurrentThread;
+            Task previousTask = currentThread._currentTask;
+            ExecutionContext previousExecutionContext = currentThread._executionContext;
+            SynchronizationContext previousSynchronizationContext = currentThread._synchronizationContext;
+            currentThread._currentTask = this;
+
+            ExecutionContext context = CapturedContext;
+            if (context != null)
+            {
+                ExecutionContext.RestoreInternal(currentThread, context);
             }
 
-            Task continuationTask = new Task(() => continuationAction(this));
-            RegisterContinuation(continuationTask.Start);
-            return continuationTask;
-        }
-
-        public Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction)
-        {
-            if (continuationFunction == null)
+            try
             {
-                throw new ArgumentNullException("continuationFunction");
+                InnerInvoke();
+            }
+            catch (Exception exception)
+            {
+                HandleException(exception);
             }
 
-            Task<TResult> continuationTask = new Task<TResult>(() => continuationFunction(this));
-            RegisterContinuation(continuationTask.Start);
-            return continuationTask;
+            if (context != null)
+            {
+                ExecutionContext.RestoreContexts(currentThread, previousExecutionContext, previousSynchronizationContext);
+            }
+
+            Finish(true);
+            currentThread._currentTask = previousTask;
+        }
+
+        internal virtual void InnerInvoke()
+        {
+            if (m_action is Action action)
+            {
+                action();
+                return;
+            }
+
+            if (m_action is Action<object> actionWithState)
+            {
+                actionWithState(m_stateObject);
+            }
+        }
+
+        // Only an OperationCanceledException for the task's own token, once it is canceled, cancels the task; any other
+        // exception faults it.
+        private void HandleException(Exception unhandledException)
+        {
+            if (unhandledException is OperationCanceledException exceptionAsOce && IsCancellationRequested &&
+                m_contingentProperties.m_cancellationToken == exceptionAsOce.CancellationToken)
+            {
+                SetCancellationAcknowledged();
+                AddException(exceptionAsOce, true);
+            }
+            else
+            {
+                AddException(unhandledException);
+            }
         }
 
         public TaskAwaiter GetAwaiter()
@@ -237,136 +1186,1091 @@ namespace System.Threading.Tasks
             return new ConfiguredTaskAwaitable(this, continueOnCapturedContext);
         }
 
-        public static Task Run(Action action)
+        // .NET's SetContinuationForAwait: the continuation runs on the captured SynchronizationContext, else on the current
+        // non-default TaskScheduler, else on the thread pool.
+        internal void RegisterAwaitContinuation(Action continuation, bool continueOnCapturedContext, bool flowExecutionContext)
         {
-            return Run(action, CancellationToken.None);
-        }
-
-        public static Task Run(Action action, CancellationToken cancellationToken)
-        {
-            Task task = new Task(action, cancellationToken);
-            task.Start();
-            return task;
-        }
-
-        public static Task<TResult> Run<TResult>(Func<TResult> function)
-        {
-            return Run(function, CancellationToken.None);
-        }
-
-        public static Task<TResult> Run<TResult>(Func<TResult> function, CancellationToken cancellationToken)
-        {
-            Task<TResult> task = new Task<TResult>(function, cancellationToken);
-            task.Start();
-            return task;
-        }
-
-        public static Task Run(Func<Task> function)
-        {
-            return RunUnwrapped(function, CancellationToken.None);
-        }
-
-        public static Task Run(Func<Task> function, CancellationToken cancellationToken)
-        {
-            return RunUnwrapped(function, cancellationToken);
-        }
-
-        private static Task RunUnwrapped(Func<Task> function, CancellationToken cancellationToken)
-        {
-            if (function == null)
+            AsyncContinuation registration = new AsyncContinuation(continuation, continueOnCapturedContext, flowExecutionContext);
+            if (!AddTaskContinuation(registration, false))
             {
-                throw new ArgumentNullException("function");
+                registration.Schedule();
             }
-            if (cancellationToken.IsCancellationRequested)
+        }
+
+        // .NET's TaskAwaiter.ValidateEnd: a task that ran to completion costs one test of its state.
+        internal void GetResultForAwaiter()
+        {
+            if (IsCompletedSuccessfully)
             {
-                return FromCanceled(cancellationToken);
+                return;
+            }
+            if (!IsCompleted)
+            {
+                InternalWait(Timeout.Infinite, default(CancellationToken));
+            }
+            if (!IsCompletedSuccessfully)
+            {
+                ThrowForAwait();
+            }
+        }
+
+        // What awaiting a task that did not run to completion throws: its first exception, or the
+        // OperationCanceledException that canceled it, or a TaskCanceledException (.NET's TaskAwaiter.ThrowForNonSuccess).
+        internal void ThrowForAwait()
+        {
+            if (IsFaulted)
+            {
+                throw GetExceptionList()[0];
             }
 
-            TaskCompletionSource<object> source = new TaskCompletionSource<object>();
-            Task launcher = new Task(() =>
+            OperationCanceledException cancellation = GetCancellationException();
+            if (cancellation != null)
             {
-                try
+                throw cancellation;
+            }
+
+            throw new TaskCanceledException(this);
+        }
+
+        public static YieldAwaitable Yield()
+        {
+            return new YieldAwaitable();
+        }
+
+        public void Wait()
+        {
+            Wait(Timeout.Infinite, default(CancellationToken));
+        }
+
+        public bool Wait(TimeSpan timeout)
+        {
+            return Wait(timeout, default(CancellationToken));
+        }
+
+        // Public in .NET 5 and later, absent from .NET Standard 2.0.
+        internal bool Wait(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            long totalMilliseconds = (long)timeout.TotalMilliseconds;
+            if (totalMilliseconds < -1 || totalMilliseconds > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(timeout));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return Wait((int)totalMilliseconds, cancellationToken);
+        }
+
+        public void Wait(CancellationToken cancellationToken)
+        {
+            Wait(Timeout.Infinite, cancellationToken);
+        }
+
+        public bool Wait(int millisecondsTimeout)
+        {
+            return Wait(millisecondsTimeout, default(CancellationToken));
+        }
+
+        public bool Wait(int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            if (millisecondsTimeout < -1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
+            }
+
+            if (IsCompletedSuccessfully)
+            {
+                return true;
+            }
+
+            if (!InternalWait(millisecondsTimeout, cancellationToken))
+            {
+                return false;
+            }
+
+            if (!IsCompletedSuccessfully)
+            {
+                if (IsCanceled)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    Task inner = function();
-                    if (inner == null)
-                    {
-                        source.TrySetCanceled();
-                    }
-                    else
-                    {
-                        inner.RegisterContinuation(() => PropagateCompletion(inner, source));
-                    }
                 }
-                catch (Exception exception)
+
+                ThrowIfExceptional(true);
+            }
+
+            return true;
+        }
+
+        private bool WrappedTryRunInline()
+        {
+            if (m_taskScheduler == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                return m_taskScheduler.TryRunInline(this, true);
+            }
+            catch (Exception e)
+            {
+                throw new TaskSchedulerException(e);
+            }
+        }
+
+        // Runs the task here when its scheduler allows it before blocking (.NET's InternalWaitCore).
+        internal bool InternalWait(int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            if (IsCompleted)
+            {
+                return true;
+            }
+
+            if (millisecondsTimeout == Timeout.Infinite && !cancellationToken.CanBeCanceled && WrappedTryRunInline() && IsCompleted)
+            {
+                return true;
+            }
+
+            return SpinThenBlockingWait(millisecondsTimeout, cancellationToken);
+        }
+
+        private object WaitGate
+        {
+            get
+            {
+                object gate = m_waitGate;
+                if (gate == null)
                 {
-                    if (exception is OperationCanceledException canceled && cancellationToken.IsCancellationRequested &&
-                        canceled.CancellationToken == cancellationToken)
+                    gate = new object();
+                    object existing = Interlocked.CompareExchange(ref m_waitGate, gate, null);
+                    if (existing != null)
                     {
-                        source.TrySetCanceled(cancellationToken);
-                    }
-                    else
-                    {
-                        source.TrySetException(exception);
+                        gate = existing;
                     }
                 }
-            });
-            launcher.Start();
-            return source.Task;
-        }
 
-        public static Task<TResult> Run<TResult>(Func<Task<TResult>> function)
-        {
-            return RunUnwrapped(function, CancellationToken.None);
-        }
-
-        public static Task<TResult> Run<TResult>(Func<Task<TResult>> function, CancellationToken cancellationToken)
-        {
-            return RunUnwrapped(function, cancellationToken);
-        }
-
-        private static Task<TResult> RunUnwrapped<TResult>(Func<Task<TResult>> function, CancellationToken cancellationToken)
-        {
-            if (function == null)
-            {
-                throw new ArgumentNullException("function");
+                return gate;
             }
-            if (cancellationToken.IsCancellationRequested)
+        }
+
+        // Blocks until the task completes, the timeout elapses (false) or the token is canceled (an
+        // OperationCanceledException). The waiter creates the gate before it reads the state, and completion publishes
+        // the state before it reads the gate; both are full fences, so either the waiter sees the final state or
+        // completion pulses the gate.
+        private bool SpinThenBlockingWait(int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            if (IsCompleted)
             {
-                return FromCanceled<TResult>(cancellationToken);
+                return true;
             }
 
-            TaskCompletionSource<TResult> source = new TaskCompletionSource<TResult>();
-            Task launcher = new Task(() =>
+            int start = Environment.TickCount;
+            CancellationTokenRegistration registration = cancellationToken.CanBeCanceled
+                ? cancellationToken.UnsafeRegister(s_pulseWaiters, this)
+                : default(CancellationTokenRegistration);
+
+            try
             {
+                object gate = WaitGate;
+                Monitor.Enter(gate);
                 try
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    Task<TResult> inner = function();
-                    if (inner == null)
+                    while (!IsCompleted)
                     {
-                        source.TrySetCanceled();
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        int remaining = WaitHandle.RemainingTimeout(start, millisecondsTimeout);
+                        if (remaining == 0 || !Monitor.Wait(gate, remaining))
+                        {
+                            return IsCompleted;
+                        }
                     }
-                    else
-                    {
-                        inner.RegisterContinuation(() => PropagateCompletion(inner, source));
-                    }
+
+                    return true;
                 }
-                catch (Exception exception)
+                finally
                 {
-                    if (exception is OperationCanceledException canceled && cancellationToken.IsCancellationRequested &&
-                        canceled.CancellationToken == cancellationToken)
+                    Monitor.Exit(gate);
+                }
+            }
+            finally
+            {
+                registration.Dispose();
+            }
+        }
+
+        // Waits for a completion another thread reserved (.NET spins; completion pulses the gate after it published the
+        // final state, so blocking on it is equivalent).
+        internal void SpinUntilCompleted()
+        {
+            SpinThenBlockingWait(Timeout.Infinite, default(CancellationToken));
+        }
+
+        private static readonly Action<object> s_pulseWaiters = state => ((Task)state).PulseWaiters();
+
+        private void PulseWaiters()
+        {
+            object gate = m_waitGate;
+            if (gate == null)
+            {
+                return;
+            }
+
+            Monitor.Enter(gate);
+            try
+            {
+                Monitor.PulseAll(gate);
+            }
+            finally
+            {
+                Monitor.Exit(gate);
+            }
+        }
+
+        // Cancels a task that has not started running: one that was not started, or that its scheduler gave back.
+        internal void InternalCancel()
+        {
+            TaskSchedulerException tse = null;
+            bool popped = false;
+
+            if ((m_stateFlags & (int)TaskStateFlags.Started) != 0)
+            {
+                TaskScheduler ts = m_taskScheduler;
+                try
+                {
+                    popped = ts != null && ts.TryDequeue(this);
+                }
+                catch (Exception e)
+                {
+                    tse = new TaskSchedulerException(e);
+                }
+            }
+
+            RecordInternalCancellationRequest();
+
+            bool mustCleanup = false;
+            if (popped)
+            {
+                mustCleanup = AtomicStateUpdate((int)TaskStateFlags.Canceled, (int)TaskStateFlags.Canceled | (int)TaskStateFlags.DelegateInvoked);
+            }
+            else if ((m_stateFlags & (int)TaskStateFlags.Started) == 0)
+            {
+                mustCleanup = AtomicStateUpdate((int)TaskStateFlags.Canceled,
+                    (int)TaskStateFlags.Canceled | (int)TaskStateFlags.Started | (int)TaskStateFlags.RanToCompletion | (int)TaskStateFlags.Faulted | (int)TaskStateFlags.DelegateInvoked);
+            }
+
+            if (mustCleanup)
+            {
+                CancellationCleanupLogic();
+            }
+
+            if (tse != null)
+            {
+                throw tse;
+            }
+        }
+
+        // Cancels a continuation whose antecedent did not complete the way its options require; no other thread can
+        // reach the continuation yet.
+        internal void InternalCancelContinueWithInitialState()
+        {
+            m_stateFlags |= (int)TaskStateFlags.Canceled;
+            CancellationCleanupLogic();
+        }
+
+        internal void RecordInternalCancellationRequest()
+        {
+            EnsureContingentPropertiesInitialized().m_internalCancellationRequested = CANCELLATION_REQUESTED;
+        }
+
+        internal void RecordInternalCancellationRequest(CancellationToken tokenToRecord, OperationCanceledException cancellationException)
+        {
+            RecordInternalCancellationRequest();
+
+            if (tokenToRecord != default(CancellationToken))
+            {
+                m_contingentProperties.m_cancellationToken = tokenToRecord;
+            }
+
+            if (cancellationException != null)
+            {
+                AddException(cancellationException, true);
+            }
+        }
+
+        internal void CancellationCleanupLogic()
+        {
+            Interlocked.Exchange(ref m_stateFlags, m_stateFlags | (int)TaskStateFlags.Canceled);
+
+            ContingentProperties cp = m_contingentProperties;
+            if (cp != null)
+            {
+                cp.SetCompleted();
+                cp.UnregisterCancellationCallback();
+            }
+
+            FinishStageThree();
+        }
+
+        private void SetCancellationAcknowledged()
+        {
+            m_stateFlags |= (int)TaskStateFlags.CancellationAcknowledged;
+        }
+
+        internal bool TrySetResult()
+        {
+            if (AtomicStateUpdate((int)TaskStateFlags.CompletionReserved | (int)TaskStateFlags.RanToCompletion,
+                (int)TaskStateFlags.CompletionReserved | (int)TaskStateFlags.RanToCompletion | (int)TaskStateFlags.Faulted | (int)TaskStateFlags.Canceled))
+            {
+                ContingentProperties props = m_contingentProperties;
+                if (props != null)
+                {
+                    NotifyParentIfPotentiallyAttachedTask();
+                    props.SetCompleted();
+                }
+
+                FinishContinuations();
+                return true;
+            }
+
+            return false;
+        }
+
+        // exceptionObject is an Exception or an IEnumerable<Exception>.
+        internal bool TrySetException(object exceptionObject)
+        {
+            EnsureContingentPropertiesInitialized();
+            if (AtomicStateUpdate((int)TaskStateFlags.CompletionReserved,
+                (int)TaskStateFlags.CompletionReserved | (int)TaskStateFlags.RanToCompletion | (int)TaskStateFlags.Faulted | (int)TaskStateFlags.Canceled))
+            {
+                AddException(exceptionObject);
+                Finish(false);
+                return true;
+            }
+
+            return false;
+        }
+
+        internal bool TrySetCanceled(CancellationToken tokenToRecord)
+        {
+            return TrySetCanceled(tokenToRecord, null);
+        }
+
+        // cancellationException is the OperationCanceledException that awaiting the task rethrows, or null.
+        internal bool TrySetCanceled(CancellationToken tokenToRecord, OperationCanceledException cancellationException)
+        {
+            if (AtomicStateUpdate((int)TaskStateFlags.CompletionReserved,
+                (int)TaskStateFlags.CompletionReserved | (int)TaskStateFlags.Canceled | (int)TaskStateFlags.Faulted | (int)TaskStateFlags.RanToCompletion))
+            {
+                RecordInternalCancellationRequest(tokenToRecord, cancellationException);
+                CancellationCleanupLogic();
+                return true;
+            }
+
+            return false;
+        }
+
+        // Wakes the waiters and runs the continuations; the final state is already published.
+        internal void FinishContinuations()
+        {
+            PulseWaiters();
+
+            object continuationObject = Interlocked.Exchange(ref m_continuationObject, s_taskCompletionSentinel);
+            if (continuationObject != null)
+            {
+                RunContinuations(continuationObject);
+            }
+        }
+
+        // The ContinueWith tasks without ExecuteSynchronously are queued first, and of the await continuations only the
+        // first may run inline, the others are scheduled before it; then the rest run in order.
+        private void RunContinuations(object continuationObject)
+        {
+            bool canInlineContinuations = (m_stateFlags & (int)TaskCreationOptions.RunContinuationsAsynchronously) == 0 && RuntimeHelpers.TryEnsureSufficientExecutionStack();
+
+            List<object> list = continuationObject as List<object>;
+            if (list == null)
+            {
+                RunContinuation(continuationObject, canInlineContinuations);
+                return;
+            }
+
+            // Waits for an add or remove in progress; after it no add can succeed (AddTaskContinuationComplex checks the
+            // sentinel).
+            Monitor.Enter(list);
+            Monitor.Exit(list);
+
+            int count = list.Count;
+            if (canInlineContinuations)
+            {
+                bool forceContinuationsAsync = false;
+                for (int i = 0; i < count; i++)
+                {
+                    object currentContinuation = list[i];
+                    if (currentContinuation == null)
                     {
-                        source.TrySetCanceled(cancellationToken);
+                        continue;
+                    }
+
+                    if (currentContinuation is ContinueWithTaskContinuation stc)
+                    {
+                        if ((stc.m_options & TaskContinuationOptions.ExecuteSynchronously) == 0)
+                        {
+                            list[i] = null;
+                            stc.Run(this, false);
+                        }
+                    }
+                    else if (!(currentContinuation is ITaskCompletionAction))
+                    {
+                        if (forceContinuationsAsync)
+                        {
+                            list[i] = null;
+                            RunContinuation(currentContinuation, false);
+                        }
+
+                        forceContinuationsAsync = true;
+                    }
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                object currentContinuation = list[i];
+                if (currentContinuation != null)
+                {
+                    list[i] = null;
+                    RunContinuation(currentContinuation, canInlineContinuations);
+                }
+            }
+        }
+
+        private void RunContinuation(object continuation, bool canInline)
+        {
+            if (continuation is AsyncContinuation awaitContinuation)
+            {
+                awaitContinuation.RunOrSchedule(canInline);
+            }
+            else if (continuation is TaskContinuation taskContinuation)
+            {
+                taskContinuation.Run(this, canInline);
+            }
+            else
+            {
+                ITaskCompletionAction completionAction = (ITaskCompletionAction)continuation;
+                if (canInline || !completionAction.InvokeMayRunArbitraryCode)
+                {
+                    completionAction.Invoke(this);
+                }
+                else
+                {
+                    ThreadPool.UnsafeQueueUserWorkItemInternal(new CompletionActionInvoker(completionAction, this));
+                }
+            }
+        }
+
+        public Task ContinueWith(Action<Task> continuationAction)
+        {
+            return ContinueWith(continuationAction, TaskScheduler.Current, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task ContinueWith(Action<Task> continuationAction, CancellationToken cancellationToken)
+        {
+            return ContinueWith(continuationAction, TaskScheduler.Current, cancellationToken, TaskContinuationOptions.None);
+        }
+
+        public Task ContinueWith(Action<Task> continuationAction, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationAction, scheduler, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task ContinueWith(Action<Task> continuationAction, TaskContinuationOptions continuationOptions)
+        {
+            return ContinueWith(continuationAction, TaskScheduler.Current, default(CancellationToken), continuationOptions);
+        }
+
+        public Task ContinueWith(Action<Task> continuationAction, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationAction, scheduler, cancellationToken, continuationOptions);
+        }
+
+        internal Task ContinueWith(Action<Task> continuationAction, TaskScheduler scheduler, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions)
+        {
+            if (continuationAction == null)
+            {
+                throw new ArgumentNullException(nameof(continuationAction));
+            }
+            if (scheduler == null)
+            {
+                throw new ArgumentNullException(nameof(scheduler));
+            }
+
+            CreationOptionsFromContinuationOptions(continuationOptions, out TaskCreationOptions creationOptions, out InternalTaskOptions internalOptions);
+            Task continuationTask = new ContinuationTaskFromTask(this, continuationAction, null, creationOptions, internalOptions);
+            ContinueWithCore(continuationTask, scheduler, cancellationToken, continuationOptions);
+            return continuationTask;
+        }
+
+        public Task ContinueWith(Action<Task, object> continuationAction, object state)
+        {
+            return ContinueWith(continuationAction, state, TaskScheduler.Current, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task ContinueWith(Action<Task, object> continuationAction, object state, CancellationToken cancellationToken)
+        {
+            return ContinueWith(continuationAction, state, TaskScheduler.Current, cancellationToken, TaskContinuationOptions.None);
+        }
+
+        public Task ContinueWith(Action<Task, object> continuationAction, object state, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationAction, state, scheduler, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task ContinueWith(Action<Task, object> continuationAction, object state, TaskContinuationOptions continuationOptions)
+        {
+            return ContinueWith(continuationAction, state, TaskScheduler.Current, default(CancellationToken), continuationOptions);
+        }
+
+        public Task ContinueWith(Action<Task, object> continuationAction, object state, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationAction, state, scheduler, cancellationToken, continuationOptions);
+        }
+
+        internal Task ContinueWith(Action<Task, object> continuationAction, object state, TaskScheduler scheduler, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions)
+        {
+            if (continuationAction == null)
+            {
+                throw new ArgumentNullException(nameof(continuationAction));
+            }
+            if (scheduler == null)
+            {
+                throw new ArgumentNullException(nameof(scheduler));
+            }
+
+            CreationOptionsFromContinuationOptions(continuationOptions, out TaskCreationOptions creationOptions, out InternalTaskOptions internalOptions);
+            Task continuationTask = new ContinuationTaskFromTask(this, continuationAction, state, creationOptions, internalOptions);
+            ContinueWithCore(continuationTask, scheduler, cancellationToken, continuationOptions);
+            return continuationTask;
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction)
+        {
+            return ContinueWith(continuationFunction, TaskScheduler.Current, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction, CancellationToken cancellationToken)
+        {
+            return ContinueWith(continuationFunction, TaskScheduler.Current, cancellationToken, TaskContinuationOptions.None);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationFunction, scheduler, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction, TaskContinuationOptions continuationOptions)
+        {
+            return ContinueWith(continuationFunction, TaskScheduler.Current, default(CancellationToken), continuationOptions);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationFunction, scheduler, cancellationToken, continuationOptions);
+        }
+
+        internal Task<TResult> ContinueWith<TResult>(Func<Task, TResult> continuationFunction, TaskScheduler scheduler, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions)
+        {
+            if (continuationFunction == null)
+            {
+                throw new ArgumentNullException(nameof(continuationFunction));
+            }
+            if (scheduler == null)
+            {
+                throw new ArgumentNullException(nameof(scheduler));
+            }
+
+            CreationOptionsFromContinuationOptions(continuationOptions, out TaskCreationOptions creationOptions, out InternalTaskOptions internalOptions);
+            Task<TResult> continuationTask = new ContinuationResultTaskFromTask<TResult>(this, continuationFunction, null, creationOptions, internalOptions);
+            ContinueWithCore(continuationTask, scheduler, cancellationToken, continuationOptions);
+            return continuationTask;
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, object, TResult> continuationFunction, object state)
+        {
+            return ContinueWith(continuationFunction, state, TaskScheduler.Current, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, object, TResult> continuationFunction, object state, CancellationToken cancellationToken)
+        {
+            return ContinueWith(continuationFunction, state, TaskScheduler.Current, cancellationToken, TaskContinuationOptions.None);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, object, TResult> continuationFunction, object state, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationFunction, state, scheduler, default(CancellationToken), TaskContinuationOptions.None);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, object, TResult> continuationFunction, object state, TaskContinuationOptions continuationOptions)
+        {
+            return ContinueWith(continuationFunction, state, TaskScheduler.Current, default(CancellationToken), continuationOptions);
+        }
+
+        public Task<TResult> ContinueWith<TResult>(Func<Task, object, TResult> continuationFunction, object state, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions, TaskScheduler scheduler)
+        {
+            return ContinueWith(continuationFunction, state, scheduler, cancellationToken, continuationOptions);
+        }
+
+        internal Task<TResult> ContinueWith<TResult>(Func<Task, object, TResult> continuationFunction, object state, TaskScheduler scheduler, CancellationToken cancellationToken, TaskContinuationOptions continuationOptions)
+        {
+            if (continuationFunction == null)
+            {
+                throw new ArgumentNullException(nameof(continuationFunction));
+            }
+            if (scheduler == null)
+            {
+                throw new ArgumentNullException(nameof(scheduler));
+            }
+
+            CreationOptionsFromContinuationOptions(continuationOptions, out TaskCreationOptions creationOptions, out InternalTaskOptions internalOptions);
+            Task<TResult> continuationTask = new ContinuationResultTaskFromTask<TResult>(this, continuationFunction, state, creationOptions, internalOptions);
+            ContinueWithCore(continuationTask, scheduler, cancellationToken, continuationOptions);
+            return continuationTask;
+        }
+
+        internal static void CreationOptionsFromContinuationOptions(TaskContinuationOptions continuationOptions, out TaskCreationOptions creationOptions, out InternalTaskOptions internalOptions)
+        {
+            const TaskContinuationOptions NotOnAnything = TaskContinuationOptions.NotOnCanceled | TaskContinuationOptions.NotOnFaulted | TaskContinuationOptions.NotOnRanToCompletion;
+            const TaskContinuationOptions CreationOptionsMask = TaskContinuationOptions.PreferFairness | TaskContinuationOptions.LongRunning | TaskContinuationOptions.DenyChildAttach |
+                TaskContinuationOptions.HideScheduler | TaskContinuationOptions.AttachedToParent | TaskContinuationOptions.RunContinuationsAsynchronously;
+            const TaskContinuationOptions IllegalMask = TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.LongRunning;
+
+            if ((continuationOptions & IllegalMask) == IllegalMask)
+            {
+                throw new ArgumentOutOfRangeException(nameof(continuationOptions), SR.Task_ContinueWith_ESandLR);
+            }
+            if ((continuationOptions & ~(CreationOptionsMask | NotOnAnything | TaskContinuationOptions.LazyCancellation | TaskContinuationOptions.ExecuteSynchronously)) != 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(continuationOptions));
+            }
+            if ((continuationOptions & NotOnAnything) == NotOnAnything)
+            {
+                throw new ArgumentOutOfRangeException(nameof(continuationOptions), SR.Task_ContinueWith_NotOnAnything);
+            }
+
+            creationOptions = (TaskCreationOptions)(continuationOptions & CreationOptionsMask);
+            internalOptions = (continuationOptions & TaskContinuationOptions.LazyCancellation) != 0
+                ? InternalTaskOptions.ContinuationTask | InternalTaskOptions.LazyCancellation
+                : InternalTaskOptions.ContinuationTask;
+        }
+
+        internal void ContinueWithCore(Task continuationTask, TaskScheduler scheduler, CancellationToken cancellationToken, TaskContinuationOptions options)
+        {
+            ContinueWithTaskContinuation continuation = new ContinueWithTaskContinuation(continuationTask, options, scheduler);
+
+            if (cancellationToken.CanBeCanceled)
+            {
+                if (IsCompleted || cancellationToken.IsCancellationRequested)
+                {
+                    continuationTask.AssignCancellationToken(cancellationToken, null, null);
+                }
+                else
+                {
+                    continuationTask.AssignCancellationToken(cancellationToken, this, continuation);
+                }
+            }
+
+            if (!continuationTask.IsCompleted)
+            {
+                if (!AddTaskContinuation(continuation, false))
+                {
+                    continuation.Run(this, true);
+                }
+            }
+        }
+
+        // Adds an internal completion action, run when the task completes (at once when it already did).
+        internal void AddCompletionAction(ITaskCompletionAction action, bool addBeforeOthers = false)
+        {
+            if (!AddTaskContinuation(action, addBeforeOthers))
+            {
+                action.Invoke(this);
+            }
+        }
+
+        private bool AddTaskContinuationComplex(object tc, bool addBeforeOthers)
+        {
+            object oldValue = m_continuationObject;
+            if (oldValue == s_taskCompletionSentinel)
+            {
+                return false;
+            }
+
+            List<object> list = oldValue as List<object>;
+            if (list == null)
+            {
+                list = new List<object>();
+                if (addBeforeOthers)
+                {
+                    list.Add(tc);
+                    list.Add(oldValue);
+                }
+                else
+                {
+                    list.Add(oldValue);
+                    list.Add(tc);
+                }
+
+                object expected = oldValue;
+                oldValue = Interlocked.CompareExchange(ref m_continuationObject, list, expected);
+                if (oldValue == expected)
+                {
+                    return true;
+                }
+
+                list = oldValue as List<object>;
+                if (list == null)
+                {
+                    return false;
+                }
+            }
+
+            lock (list)
+            {
+                if (m_continuationObject == s_taskCompletionSentinel)
+                {
+                    return false;
+                }
+
+                if (list.Count == list.Capacity)
+                {
+                    list.RemoveAll(s_isNullPredicate);
+                }
+
+                if (addBeforeOthers)
+                {
+                    list.Insert(0, tc);
+                }
+                else
+                {
+                    list.Add(tc);
+                }
+            }
+
+            return true;
+        }
+
+        private static readonly Predicate<object> s_isNullPredicate = l => l == null;
+
+        // Adds tc for completion to run; false when the task already completed.
+        private bool AddTaskContinuation(object tc, bool addBeforeOthers)
+        {
+            if (IsCompleted)
+            {
+                return false;
+            }
+
+            if (m_continuationObject != null || Interlocked.CompareExchange(ref m_continuationObject, tc, null) != null)
+            {
+                return AddTaskContinuationComplex(tc, addBeforeOthers);
+            }
+
+            return true;
+        }
+
+        internal void RemoveContinuation(object continuationObject)
+        {
+            object continuationsLocalRef = m_continuationObject;
+            if (continuationsLocalRef == s_taskCompletionSentinel)
+            {
+                return;
+            }
+
+            List<object> continuationsLocalListRef = continuationsLocalRef as List<object>;
+            if (continuationsLocalListRef == null)
+            {
+                continuationsLocalRef = Interlocked.CompareExchange(ref m_continuationObject, new List<object>(), continuationObject);
+                if (continuationsLocalRef != continuationObject)
+                {
+                    continuationsLocalListRef = continuationsLocalRef as List<object>;
+                    if (continuationsLocalListRef == null)
+                    {
+                        return;
+                    }
+                }
+                else
+                {
+                    return;
+                }
+            }
+
+            lock (continuationsLocalListRef)
+            {
+                if (m_continuationObject == s_taskCompletionSentinel)
+                {
+                    return;
+                }
+
+                int index = continuationsLocalListRef.IndexOf(continuationObject);
+                if (index >= 0)
+                {
+                    continuationsLocalListRef[index] = null;
+                }
+            }
+        }
+
+        public static void WaitAll(params Task[] tasks)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            WaitAllCore(tasks, Timeout.Infinite, default(CancellationToken));
+        }
+
+        public static bool WaitAll(Task[] tasks, TimeSpan timeout)
+        {
+            long totalMilliseconds = (long)timeout.TotalMilliseconds;
+            if (totalMilliseconds < -1 || totalMilliseconds > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(timeout));
+            }
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            return WaitAllCore(tasks, (int)totalMilliseconds, default(CancellationToken));
+        }
+
+        public static bool WaitAll(Task[] tasks, int millisecondsTimeout)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            return WaitAllCore(tasks, millisecondsTimeout, default(CancellationToken));
+        }
+
+        public static void WaitAll(Task[] tasks, CancellationToken cancellationToken)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            WaitAllCore(tasks, Timeout.Infinite, cancellationToken);
+        }
+
+        public static bool WaitAll(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            return WaitAllCore(tasks, millisecondsTimeout, cancellationToken);
+        }
+
+        // The tasks are checked last to first, each incomplete one inlined when it can be; the others are waited for in
+        // turn. Failures are reported once all completed: an OperationCanceledException when the token is canceled and no
+        // task faulted, otherwise one AggregateException of every task's exceptions and a TaskCanceledException for each
+        // canceled task.
+        private static bool WaitAllCore(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            if (millisecondsTimeout < -1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            List<Task> waitedOnTaskList = null;
+            bool exceptionSeen = false;
+            bool cancellationSeen = false;
+            bool returnValue = true;
+
+            for (int i = tasks.Length - 1; i >= 0; i--)
+            {
+                Task task = tasks[i];
+                if (task == null)
+                {
+                    throw new ArgumentException(SR.Task_WaitMulti_NullTask, nameof(tasks));
+                }
+
+                bool taskIsCompleted = task.IsCompleted;
+                if (!taskIsCompleted)
+                {
+                    if (millisecondsTimeout != Timeout.Infinite || cancellationToken.CanBeCanceled)
+                    {
+                        AddToList(task, ref waitedOnTaskList, tasks.Length);
                     }
                     else
                     {
-                        source.TrySetException(exception);
+                        taskIsCompleted = task.WrappedTryRunInline() && task.IsCompleted;
+                        if (!taskIsCompleted)
+                        {
+                            AddToList(task, ref waitedOnTaskList, tasks.Length);
+                        }
                     }
                 }
-            });
-            launcher.Start();
-            return source.Task;
+
+                if (taskIsCompleted)
+                {
+                    if (task.IsFaulted)
+                    {
+                        exceptionSeen = true;
+                    }
+                    else if (task.IsCanceled)
+                    {
+                        cancellationSeen = true;
+                    }
+                }
+            }
+
+            if (waitedOnTaskList != null)
+            {
+                int start = Environment.TickCount;
+                for (int i = 0; i < waitedOnTaskList.Count && returnValue; i++)
+                {
+                    returnValue = waitedOnTaskList[i].SpinThenBlockingWait(WaitHandle.RemainingTimeout(start, millisecondsTimeout), cancellationToken);
+                }
+
+                if (returnValue)
+                {
+                    foreach (Task task in waitedOnTaskList)
+                    {
+                        if (task.IsFaulted)
+                        {
+                            exceptionSeen = true;
+                        }
+                        else if (task.IsCanceled)
+                        {
+                            cancellationSeen = true;
+                        }
+                    }
+                }
+            }
+
+            if (returnValue && (exceptionSeen || cancellationSeen))
+            {
+                if (!exceptionSeen)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                List<Exception> exceptions = null;
+                foreach (Task task in tasks)
+                {
+                    AddExceptionsForCompletedTask(ref exceptions, task);
+                }
+
+                throw new AggregateException(exceptions);
+            }
+
+            return returnValue;
+        }
+
+        private static void AddToList<T>(T item, ref List<T> list, int initSize)
+        {
+            if (list == null)
+            {
+                list = new List<T>(initSize);
+            }
+
+            list.Add(item);
+        }
+
+        internal static void AddExceptionsForCompletedTask(ref List<Exception> exceptions, Task t)
+        {
+            AggregateException ex = t.GetExceptions(true);
+            if (ex != null)
+            {
+                // A parent that waits for an attached child observes the child's exceptions.
+                t.UpdateExceptionObservedStatus();
+                if (exceptions == null)
+                {
+                    exceptions = new List<Exception>(ex.InnerExceptions.Count);
+                }
+
+                exceptions.AddRange(ex.InnerExceptions);
+            }
+        }
+
+        public static int WaitAny(params Task[] tasks)
+        {
+            return WaitAnyCore(tasks, Timeout.Infinite, default(CancellationToken));
+        }
+
+        public static int WaitAny(Task[] tasks, TimeSpan timeout)
+        {
+            long totalMilliseconds = (long)timeout.TotalMilliseconds;
+            if (totalMilliseconds < -1 || totalMilliseconds > int.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(timeout));
+            }
+
+            return WaitAnyCore(tasks, (int)totalMilliseconds, default(CancellationToken));
+        }
+
+        public static int WaitAny(Task[] tasks, CancellationToken cancellationToken)
+        {
+            return WaitAnyCore(tasks, Timeout.Infinite, cancellationToken);
+        }
+
+        public static int WaitAny(Task[] tasks, int millisecondsTimeout)
+        {
+            return WaitAnyCore(tasks, millisecondsTimeout, default(CancellationToken));
+        }
+
+        public static int WaitAny(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            return WaitAnyCore(tasks, millisecondsTimeout, cancellationToken);
+        }
+
+        private static int WaitAnyCore(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+            if (millisecondsTimeout < -1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int signaledTaskIndex = -1;
+            for (int taskIndex = 0; taskIndex < tasks.Length; taskIndex++)
+            {
+                Task task = tasks[taskIndex];
+                if (task == null)
+                {
+                    throw new ArgumentException(SR.Task_WaitMulti_NullTask, nameof(tasks));
+                }
+
+                if (signaledTaskIndex == -1 && task.IsCompleted)
+                {
+                    signaledTaskIndex = taskIndex;
+                }
+            }
+
+            if (signaledTaskIndex == -1 && tasks.Length != 0)
+            {
+                Task<Task> firstCompleted = TaskFactory.CommonCWAnyLogic(tasks, true);
+                bool waitCompleted = firstCompleted.Wait(millisecondsTimeout, cancellationToken);
+                if (waitCompleted)
+                {
+                    signaledTaskIndex = Array.IndexOf(tasks, firstCompleted.Result);
+                }
+                else
+                {
+                    TaskFactory.CommonCWAnyLogicCleanup(firstCompleted);
+                }
+            }
+
+            GC.KeepAlive(tasks);
+            return signaledTaskIndex;
         }
 
         public static Task<TResult> FromResult<TResult>(TResult result)
@@ -378,10 +2282,10 @@ namespace System.Threading.Tasks
         {
             if (exception == null)
             {
-                throw new ArgumentNullException("exception");
+                throw new ArgumentNullException(nameof(exception));
             }
 
-            Task task = new Task(true);
+            Task task = new Task();
             task.TrySetException(exception);
             return task;
         }
@@ -390,10 +2294,10 @@ namespace System.Threading.Tasks
         {
             if (exception == null)
             {
-                throw new ArgumentNullException("exception");
+                throw new ArgumentNullException(nameof(exception));
             }
 
-            Task<TResult> task = new Task<TResult>(true);
+            Task<TResult> task = new Task<TResult>();
             task.TrySetException(exception);
             return task;
         }
@@ -402,45 +2306,112 @@ namespace System.Threading.Tasks
         {
             if (!cancellationToken.IsCancellationRequested)
             {
-                throw new ArgumentOutOfRangeException("cancellationToken");
+                throw new ArgumentOutOfRangeException(nameof(cancellationToken));
             }
 
-            Task task = new Task(true);
-            task.TrySetCanceled(cancellationToken);
-            return task;
+            return new Task(true, TaskCreationOptions.None, cancellationToken);
         }
 
         public static Task<TResult> FromCanceled<TResult>(CancellationToken cancellationToken)
         {
             if (!cancellationToken.IsCancellationRequested)
             {
-                throw new ArgumentOutOfRangeException("cancellationToken");
+                throw new ArgumentOutOfRangeException(nameof(cancellationToken));
             }
 
-            Task<TResult> task = new Task<TResult>(true);
-            task.TrySetCanceled(cancellationToken);
+            return new Task<TResult>(true, default(TResult), TaskCreationOptions.None, cancellationToken);
+        }
+
+        // A task canceled by exception, which awaiting it rethrows.
+        internal static Task FromCanceled(OperationCanceledException exception)
+        {
+            Task task = new Task();
+            task.TrySetCanceled(exception.CancellationToken, exception);
             return task;
         }
 
-        public static Task Delay(int millisecondsDelay)
+        internal static Task<TResult> FromCanceled<TResult>(OperationCanceledException exception)
         {
-            return Delay(millisecondsDelay, CancellationToken.None);
+            Task<TResult> task = new Task<TResult>();
+            task.TrySetCanceled(exception.CancellationToken, exception);
+            return task;
+        }
+
+        public static Task Run(Action action)
+        {
+            return InternalStartNew(null, action, null, default(CancellationToken), TaskScheduler.Default, TaskCreationOptions.DenyChildAttach, InternalTaskOptions.None);
+        }
+
+        public static Task Run(Action action, CancellationToken cancellationToken)
+        {
+            return InternalStartNew(null, action, null, cancellationToken, TaskScheduler.Default, TaskCreationOptions.DenyChildAttach, InternalTaskOptions.None);
+        }
+
+        public static Task<TResult> Run<TResult>(Func<TResult> function)
+        {
+            return Task<TResult>.StartNew(null, function, default(CancellationToken), TaskCreationOptions.DenyChildAttach, InternalTaskOptions.None, TaskScheduler.Default);
+        }
+
+        public static Task<TResult> Run<TResult>(Func<TResult> function, CancellationToken cancellationToken)
+        {
+            return Task<TResult>.StartNew(null, function, cancellationToken, TaskCreationOptions.DenyChildAttach, InternalTaskOptions.None, TaskScheduler.Default);
+        }
+
+        public static Task Run(Func<Task> function)
+        {
+            return Run(function, default(CancellationToken));
+        }
+
+        // The outer task's failure, or the inner task's outcome, becomes the returned task's; an
+        // OperationCanceledException thrown by the function cancels it (lookForOce).
+        public static Task Run(Func<Task> function, CancellationToken cancellationToken)
+        {
+            if (function == null)
+            {
+                throw new ArgumentNullException(nameof(function));
+            }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return FromCanceled(cancellationToken);
+            }
+
+            Task<Task> task1 = Task<Task>.Factory.StartNew(function, cancellationToken, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+            return new UnwrapPromise<VoidTaskResult>(task1, true);
+        }
+
+        public static Task<TResult> Run<TResult>(Func<Task<TResult>> function)
+        {
+            return Run(function, default(CancellationToken));
+        }
+
+        public static Task<TResult> Run<TResult>(Func<Task<TResult>> function, CancellationToken cancellationToken)
+        {
+            if (function == null)
+            {
+                throw new ArgumentNullException(nameof(function));
+            }
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return FromCanceled<TResult>(cancellationToken);
+            }
+
+            Task<Task<TResult>> task1 = Task<Task<TResult>>.Factory.StartNew(function, cancellationToken, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+            return new UnwrapPromise<TResult>(task1, true);
         }
 
         public static Task Delay(TimeSpan delay)
         {
-            return Delay(delay, CancellationToken.None);
+            return Delay(delay, default(CancellationToken));
         }
 
         public static Task Delay(TimeSpan delay, CancellationToken cancellationToken)
         {
-            long milliseconds = (long)delay.TotalMilliseconds;
-            if (milliseconds < -1 || milliseconds > Timer.MaxSupportedTimeout)
-            {
-                throw new ArgumentOutOfRangeException(nameof(delay), SR.Task_InvalidTimerTimeSpan);
-            }
+            return Delay(ValidateTimeout(delay, nameof(delay)), cancellationToken);
+        }
 
-            return Delay((uint)milliseconds, cancellationToken);
+        public static Task Delay(int millisecondsDelay)
+        {
+            return Delay(millisecondsDelay, default(CancellationToken));
         }
 
         public static Task Delay(int millisecondsDelay, CancellationToken cancellationToken)
@@ -465,1176 +2436,734 @@ namespace System.Threading.Tasks
                 return CompletedTask;
             }
 
-            if (millisecondsDelay == Timeout.UnsignedInfinite && !cancellationToken.CanBeCanceled)
-            {
-                return new TaskCompletionSource<object>().Task;
-            }
-
-            return new DelayPromise(millisecondsDelay, cancellationToken).Task;
+            return cancellationToken.CanBeCanceled
+                ? new DelayPromiseWithCancellation(millisecondsDelay, cancellationToken)
+                : new DelayPromise(millisecondsDelay);
         }
 
-        // The task of Task.Delay: completed by a timer of the timer queue, or canceled by the token, whichever comes
-        // first; the other one is then stopped.
-        private sealed class DelayPromise
+        internal static uint ValidateTimeout(TimeSpan timeout, string argument)
         {
-            private readonly TaskCompletionSource<object> _source = new TaskCompletionSource<object>();
-            private readonly CancellationToken _cancellationToken;
-            private readonly TimerQueueTimer _timer;
-            private CancellationTokenRegistration _registration;
-
-            private static readonly TimerCallback s_timerCallback = state => ((DelayPromise)state).Complete();
-
-            internal DelayPromise(uint millisecondsDelay, CancellationToken cancellationToken)
+            long totalMilliseconds = (long)timeout.TotalMilliseconds;
+            if (totalMilliseconds < -1 || totalMilliseconds > Timer.MaxSupportedTimeout)
             {
-                _cancellationToken = cancellationToken;
+                throw new ArgumentOutOfRangeException(argument, SR.Task_InvalidTimerTimeSpan);
+            }
+
+            return (uint)totalMilliseconds;
+        }
+
+        // The task of Task.Delay, completed by a timer of the timer queue.
+        private class DelayPromise : Task
+        {
+            private static readonly TimerCallback s_timerCallback = state => ((DelayPromise)state).CompleteTimedOut();
+            private readonly TimerQueueTimer _timer;
+
+            internal DelayPromise(uint millisecondsDelay)
+            {
                 if (millisecondsDelay != Timeout.UnsignedInfinite)
                 {
-                    _timer = new TimerQueueTimer(s_timerCallback, this);
-                    _timer.Change(millisecondsDelay, Timeout.UnsignedInfinite);
-                }
-                if (cancellationToken.CanBeCanceled)
-                {
-                    _registration = cancellationToken.UnsafeRegister(state => ((DelayPromise)state).Cancel(), this);
+                    TimerQueueTimer timer = new TimerQueueTimer(s_timerCallback, this);
+                    _timer = timer;
+                    timer.Change(millisecondsDelay, Timeout.UnsignedInfinite);
                 }
             }
 
-            internal Task Task => _source.Task;
-
-            private void Complete()
+            private void CompleteTimedOut()
             {
-                if (_source.TrySetResult(null))
+                if (TrySetResult())
+                {
+                    Cleanup();
+                }
+            }
+
+            protected virtual void Cleanup()
+            {
+                _timer?.Dispose();
+            }
+        }
+
+        // A delay canceled by a token. Its continuations then run asynchronously, so that they do not run inside the
+        // Cancel call; a timer firing on its own thread runs them inline.
+        private sealed class DelayPromiseWithCancellation : DelayPromise
+        {
+            private readonly CancellationTokenRegistration _registration;
+            private readonly CancellationToken _token;
+
+            internal DelayPromiseWithCancellation(uint millisecondsDelay, CancellationToken token) : base(millisecondsDelay)
+            {
+                _token = token;
+                _registration = token.UnsafeRegister(s_delayCanceledCallback, this);
+                if (IsCompleted)
                 {
                     _registration.Dispose();
                 }
             }
 
-            private void Cancel()
+            private static readonly Action<object> s_delayCanceledCallback = state =>
             {
-                if (_source.TrySetCanceled(_cancellationToken))
+                DelayPromiseWithCancellation thisRef = (DelayPromiseWithCancellation)state;
+                thisRef.AtomicStateUpdate((int)TaskCreationOptions.RunContinuationsAsynchronously, 0);
+                if (thisRef.TrySetCanceled(thisRef._token))
                 {
-                    _timer?.Dispose();
+                    thisRef.Cleanup();
                 }
-            }
-        }
+            };
 
-        public static void WaitAll(params Task[] tasks)
-        {
-            WaitAllCore(tasks, -1);
-        }
-
-        public static bool WaitAll(Task[] tasks, int millisecondsTimeout)
-        {
-            if (millisecondsTimeout < -1)
+            protected override void Cleanup()
             {
-                throw new ArgumentOutOfRangeException("millisecondsTimeout");
+                _registration.Dispose();
+                base.Cleanup();
             }
-
-            return WaitAllCore(tasks, millisecondsTimeout);
-        }
-
-        public static bool WaitAll(Task[] tasks, TimeSpan timeout)
-        {
-            return WaitAll(tasks, GetMillisecondsTimeout(timeout, "timeout"));
-        }
-
-        public static void WaitAll(Task[] tasks, CancellationToken cancellationToken)
-        {
-            WaitAllCore(tasks, -1, cancellationToken);
-        }
-
-        public static bool WaitAll(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
-        {
-            if (millisecondsTimeout < -1)
-            {
-                throw new ArgumentOutOfRangeException("millisecondsTimeout");
-            }
-
-            return WaitAllCore(tasks, millisecondsTimeout, cancellationToken);
-        }
-
-        private static bool WaitAllCore(Task[] tasks, int millisecondsTimeout)
-        {
-            return WaitAllCore(tasks, millisecondsTimeout, CancellationToken.None);
-        }
-
-        private static bool WaitAllCore(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
-        {
-            Task[] copy = ValidateTaskArray(tasks, true, true);
-            List<Exception> exceptions = null;
-            bool canceled = false;
-            int start = Environment.TickCount;
-            for (int i = 0; i < copy.Length; i++)
-            {
-                int remaining = RemainingTimeout(start, millisecondsTimeout);
-                if (!copy[i].WaitWithoutThrow(remaining, cancellationToken))
-                {
-                    return false;
-                }
-
-                Exception[] taskExceptions = copy[i]._exceptions;
-                if (taskExceptions != null)
-                {
-                    if (exceptions == null)
-                    {
-                        exceptions = new List<Exception>();
-                    }
-
-                    for (int exceptionIndex = 0; exceptionIndex < taskExceptions.Length; exceptionIndex++)
-                    {
-                        exceptions.Add(taskExceptions[exceptionIndex]);
-                    }
-                }
-
-                canceled |= copy[i].IsCanceled;
-            }
-
-            if (exceptions != null)
-            {
-                throw new AggregateException(exceptions.ToArray());
-            }
-            if (canceled)
-            {
-                throw new AggregateException(new TaskCanceledException());
-            }
-
-            return true;
-        }
-
-        public static Task WhenAll(params Task[] tasks)
-        {
-            Task[] copy = ValidateTaskArray(tasks, true);
-
-            if (copy.Length == 0)
-            {
-                return CompletedTask;
-            }
-
-            TaskCompletionSource<object> source = new TaskCompletionSource<object>();
-            WhenAllCoordinator coordinator = new WhenAllCoordinator(copy.Length, source);
-            for (int i = 0; i < copy.Length; i++)
-            {
-                int taskIndex = i;
-                Task observedTask = copy[i];
-                observedTask.RegisterContinuation(() => coordinator.Complete(observedTask, taskIndex));
-            }
-
-            return source.Task;
-        }
-
-        public static Task<TResult[]> WhenAll<TResult>(params Task<TResult>[] tasks)
-        {
-            Task<TResult>[] copy = ValidateTaskArray(tasks, true);
-            if (copy.Length == 0)
-            {
-                return FromResult(new TResult[0]);
-            }
-
-            TaskCompletionSource<TResult[]> source = new TaskCompletionSource<TResult[]>();
-            WhenAllCoordinator<TResult> coordinator = new WhenAllCoordinator<TResult>(copy, source);
-            for (int i = 0; i < copy.Length; i++)
-            {
-                int resultIndex = i;
-                Task<TResult> observedTask = copy[i];
-                observedTask.RegisterContinuation(() => coordinator.Complete(observedTask, resultIndex));
-            }
-
-            return source.Task;
-        }
-
-        public static Task<Task> WhenAny(params Task[] tasks)
-        {
-            Task[] copy = ValidateTaskArray(tasks, false);
-            TaskCompletionSource<Task> source = new TaskCompletionSource<Task>();
-            WhenAnyCoordinator coordinator = new WhenAnyCoordinator(source);
-            for (int i = 0; i < copy.Length; i++)
-            {
-                Task observedTask = copy[i];
-                observedTask.RegisterContinuation(() => coordinator.Complete(observedTask));
-            }
-
-            return source.Task;
-        }
-
-        public static Task<Task<TResult>> WhenAny<TResult>(params Task<TResult>[] tasks)
-        {
-            Task<TResult>[] copy = ValidateTaskArray(tasks, false);
-            TaskCompletionSource<Task<TResult>> source = new TaskCompletionSource<Task<TResult>>();
-            WhenAnyCoordinator<TResult> coordinator = new WhenAnyCoordinator<TResult>(source);
-            for (int i = 0; i < copy.Length; i++)
-            {
-                Task<TResult> observedTask = copy[i];
-                observedTask.RegisterContinuation(() => coordinator.Complete(observedTask));
-            }
-
-            return source.Task;
         }
 
         public static Task WhenAll(IEnumerable<Task> tasks)
         {
-            ArgumentNullException.ThrowIfNull(tasks);
-            return WhenAll(new List<Task>(tasks).ToArray());
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            if (tasks is Task[] taskArray)
+            {
+                return WhenAllCore(taskArray, taskArray.Length);
+            }
+
+            List<Task> taskList = tasks as List<Task> ?? new List<Task>(tasks);
+            return WhenAllCore(taskList, taskList.Count);
+        }
+
+        public static Task WhenAll(params Task[] tasks)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            return WhenAllCore(tasks, tasks.Length);
+        }
+
+        private static Task WhenAllCore(IList<Task> tasks, int count)
+        {
+            switch (count)
+            {
+                case 0:
+                    return CompletedTask;
+                case 1:
+                    Task t = tasks[0];
+                    if (t == null)
+                    {
+                        throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                    }
+
+                    return t;
+                default:
+                    return new WhenAllPromise(tasks, count);
+            }
+        }
+
+        // The task of WhenAll: completes when its count of tasks did. m_stateObject keeps the first failed or canceled
+        // task, then a list of them, in completion order.
+        private sealed class WhenAllPromise : Task, ITaskCompletionAction
+        {
+            private int _remainingToComplete;
+
+            internal WhenAllPromise(IList<Task> tasks, int count)
+            {
+                m_stateFlags |= (int)InternalTaskOptions.HiddenState;
+
+                for (int i = 0; i < count; i++)
+                {
+                    if (tasks[i] == null)
+                    {
+                        throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                    }
+                }
+
+                _remainingToComplete = count;
+                for (int i = 0; i < count; i++)
+                {
+                    Task task = tasks[i];
+                    if (task == null || task.IsCompleted)
+                    {
+                        Invoke(task);
+                    }
+                    else
+                    {
+                        task.AddCompletionAction(this);
+                    }
+                }
+            }
+
+            public void Invoke(Task completedTask)
+            {
+                if (completedTask != null && !completedTask.IsCompletedSuccessfully)
+                {
+                    object failedOrCanceled = Interlocked.CompareExchange(ref m_stateObject, completedTask, null);
+                    if (failedOrCanceled != null)
+                    {
+                        while (true)
+                        {
+                            if (failedOrCanceled is List<Task> list)
+                            {
+                                lock (list)
+                                {
+                                    list.Add(completedTask);
+                                }
+
+                                break;
+                            }
+
+                            Task first = (Task)failedOrCanceled;
+                            List<Task> newList = new List<Task>();
+                            newList.Add(first);
+                            newList.Add(completedTask);
+                            failedOrCanceled = Interlocked.CompareExchange(ref m_stateObject, newList, first);
+                            if (failedOrCanceled == first)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (Interlocked.Decrement(ref _remainingToComplete) == 0)
+                {
+                    object failedOrCanceled = m_stateObject;
+                    if (failedOrCanceled == null)
+                    {
+                        TrySetResult();
+                    }
+                    else
+                    {
+                        List<Exception> observedExceptions = null;
+                        Task canceledTask = null;
+                        if (failedOrCanceled is List<Task> list)
+                        {
+                            foreach (Task task in list)
+                            {
+                                HandleTask(task, ref observedExceptions, ref canceledTask);
+                            }
+                        }
+                        else
+                        {
+                            HandleTask((Task)failedOrCanceled, ref observedExceptions, ref canceledTask);
+                        }
+
+                        if (observedExceptions != null)
+                        {
+                            TrySetException(observedExceptions);
+                        }
+                        else if (canceledTask != null)
+                        {
+                            TrySetCanceled(canceledTask.CancellationToken, canceledTask.GetCancellationException());
+                        }
+                    }
+                }
+            }
+
+            // Any fault faults the result; without one, the first canceled task cancels it.
+            private static void HandleTask(Task task, ref List<Exception> observedExceptions, ref Task canceledTask)
+            {
+                if (task.IsFaulted)
+                {
+                    if (observedExceptions == null)
+                    {
+                        observedExceptions = new List<Exception>();
+                    }
+
+                    observedExceptions.AddRange(task.GetExceptionList());
+                }
+                else if (task.IsCanceled)
+                {
+                    if (canceledTask == null)
+                    {
+                        canceledTask = task;
+                    }
+                }
+            }
+
+            public bool InvokeMayRunArbitraryCode => true;
         }
 
         public static Task<TResult[]> WhenAll<TResult>(IEnumerable<Task<TResult>> tasks)
         {
-            ArgumentNullException.ThrowIfNull(tasks);
-            return WhenAll(new List<Task<TResult>>(tasks).ToArray());
+            if (tasks is Task<TResult>[] taskArray)
+            {
+                return WhenAll(taskArray);
+            }
+
+            if (tasks is ICollection<Task<TResult>> taskCollection)
+            {
+                int count = taskCollection.Count;
+                if (count == 0)
+                {
+                    return new Task<TResult[]>(false, Array.Empty<TResult>(), TaskCreationOptions.None, default(CancellationToken));
+                }
+
+                taskArray = new Task<TResult>[count];
+                taskCollection.CopyTo(taskArray, 0);
+                foreach (Task<TResult> task in taskArray)
+                {
+                    if (task == null)
+                    {
+                        throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                    }
+                }
+
+                return new WhenAllPromise<TResult>(taskArray);
+            }
+
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            List<Task<TResult>> taskList = new List<Task<TResult>>();
+            foreach (Task<TResult> task in tasks)
+            {
+                if (task == null)
+                {
+                    throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                }
+
+                taskList.Add(task);
+            }
+
+            return taskList.Count == 0
+                ? new Task<TResult[]>(false, Array.Empty<TResult>(), TaskCreationOptions.None, default(CancellationToken))
+                : new WhenAllPromise<TResult>(taskList.ToArray());
+        }
+
+        public static Task<TResult[]> WhenAll<TResult>(params Task<TResult>[] tasks)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+            if (tasks.Length == 0)
+            {
+                return new Task<TResult[]>(false, Array.Empty<TResult>(), TaskCreationOptions.None, default(CancellationToken));
+            }
+
+            Task<TResult>[] tasksCopy = (Task<TResult>[])tasks.Clone();
+            foreach (Task<TResult> task in tasksCopy)
+            {
+                if (task == null)
+                {
+                    throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                }
+            }
+
+            return new WhenAllPromise<TResult>(tasksCopy);
+        }
+
+        // The task of WhenAll<TResult>: the results in task order, the exceptions in task order too.
+        private sealed class WhenAllPromise<T> : Task<T[]>, ITaskCompletionAction
+        {
+            private readonly Task<T>[] m_tasks;
+            private int m_count;
+
+            internal WhenAllPromise(Task<T>[] tasks)
+            {
+                m_tasks = tasks;
+                m_count = tasks.Length;
+
+                foreach (Task<T> task in tasks)
+                {
+                    if (task.IsCompleted)
+                    {
+                        Invoke(task);
+                    }
+                    else
+                    {
+                        task.AddCompletionAction(this);
+                    }
+                }
+            }
+
+            public void Invoke(Task ignored)
+            {
+                if (Interlocked.Decrement(ref m_count) == 0)
+                {
+                    T[] results = new T[m_tasks.Length];
+                    List<Exception> observedExceptions = null;
+                    Task canceledTask = null;
+
+                    for (int i = 0; i < m_tasks.Length; i++)
+                    {
+                        Task<T> task = m_tasks[i];
+                        if (task.IsFaulted)
+                        {
+                            if (observedExceptions == null)
+                            {
+                                observedExceptions = new List<Exception>();
+                            }
+
+                            observedExceptions.AddRange(task.GetExceptionList());
+                        }
+                        else if (task.IsCanceled)
+                        {
+                            if (canceledTask == null)
+                            {
+                                canceledTask = task;
+                            }
+                        }
+                        else
+                        {
+                            results[i] = task.ResultOnSuccess;
+                        }
+
+                        m_tasks[i] = null;
+                    }
+
+                    if (observedExceptions != null)
+                    {
+                        TrySetException(observedExceptions);
+                    }
+                    else if (canceledTask != null)
+                    {
+                        TrySetCanceled(canceledTask.CancellationToken, canceledTask.GetCancellationException());
+                    }
+                    else
+                    {
+                        TrySetResult(results);
+                    }
+                }
+            }
+
+            public bool InvokeMayRunArbitraryCode => true;
+        }
+
+        public static Task<Task> WhenAny(params Task[] tasks)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            return WhenAnyCore(tasks);
+        }
+
+        private static Task<TTask> WhenAnyCore<TTask>(TTask[] tasks) where TTask : Task
+        {
+            if (tasks.Length == 2)
+            {
+                return WhenAny(tasks[0], tasks[1]);
+            }
+            if (tasks.Length == 0)
+            {
+                throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
+            }
+
+            TTask[] tasksCopy = (TTask[])tasks.Clone();
+            foreach (TTask task in tasksCopy)
+            {
+                if (task == null)
+                {
+                    throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                }
+            }
+
+            return TaskFactory.CommonCWAnyLogic(tasksCopy);
+        }
+
+        // Public in .NET 6 and later, absent from .NET Standard 2.0; WhenAny of two tasks runs here.
+        private static Task<TTask> WhenAny<TTask>(TTask task1, TTask task2) where TTask : Task
+        {
+            if (task1 == null)
+            {
+                throw new ArgumentNullException(nameof(task1));
+            }
+            if (task2 == null)
+            {
+                throw new ArgumentNullException(nameof(task2));
+            }
+
+            return task1.IsCompleted ? FromResult(task1) :
+                task2.IsCompleted ? FromResult(task2) :
+                new TwoTaskWhenAnyPromise<TTask>(task1, task2);
+        }
+
+        private sealed class TwoTaskWhenAnyPromise<TTask> : Task<TTask>, ITaskCompletionAction where TTask : Task
+        {
+            private TTask _task1;
+            private TTask _task2;
+
+            public TwoTaskWhenAnyPromise(TTask task1, TTask task2)
+            {
+                _task1 = task1;
+                _task2 = task2;
+
+                task1.AddCompletionAction(this);
+                task2.AddCompletionAction(this);
+                if (task1.IsCompleted)
+                {
+                    task2.RemoveContinuation(this);
+                }
+            }
+
+            public void Invoke(Task completingTask)
+            {
+                Task task1 = Interlocked.Exchange(ref _task1, null);
+                if (task1 != null)
+                {
+                    Task task2 = _task2;
+                    _task2 = null;
+
+                    if (!task1.IsCompleted)
+                    {
+                        task1.RemoveContinuation(this);
+                    }
+                    else
+                    {
+                        task2.RemoveContinuation(this);
+                    }
+
+                    TrySetResult((TTask)completingTask);
+                }
+            }
+
+            public bool InvokeMayRunArbitraryCode => true;
         }
 
         public static Task<Task> WhenAny(IEnumerable<Task> tasks)
         {
-            ArgumentNullException.ThrowIfNull(tasks);
-            return WhenAny(new List<Task>(tasks).ToArray());
+            return WhenAny<Task>(tasks);
+        }
+
+        private static Task<TTask> WhenAny<TTask>(IEnumerable<TTask> tasks) where TTask : Task
+        {
+            if (tasks is TTask[] tasksAsArray)
+            {
+                return WhenAnyCore(tasksAsArray);
+            }
+
+            if (tasks is ICollection<TTask> tasksAsCollection)
+            {
+                int count = tasksAsCollection.Count;
+                if (count <= 0)
+                {
+                    throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
+                }
+
+                TTask[] taskArray = new TTask[count];
+                tasksAsCollection.CopyTo(taskArray, 0);
+                if (tasks.GetType() == typeof(List<TTask>))
+                {
+                    return WhenAnyCore(taskArray);
+                }
+
+                foreach (TTask task in taskArray)
+                {
+                    if (task == null)
+                    {
+                        throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                    }
+                }
+
+                return TaskFactory.CommonCWAnyLogic(taskArray);
+            }
+
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            List<TTask> taskList = new List<TTask>();
+            foreach (TTask task in tasks)
+            {
+                if (task == null)
+                {
+                    throw new ArgumentException(SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
+                }
+
+                taskList.Add(task);
+            }
+
+            if (taskList.Count == 0)
+            {
+                throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
+            }
+
+            return TaskFactory.CommonCWAnyLogic(taskList);
+        }
+
+        public static Task<Task<TResult>> WhenAny<TResult>(params Task<TResult>[] tasks)
+        {
+            if (tasks == null)
+            {
+                throw new ArgumentNullException(nameof(tasks));
+            }
+
+            return WhenAnyCore(tasks);
         }
 
         public static Task<Task<TResult>> WhenAny<TResult>(IEnumerable<Task<TResult>> tasks)
         {
-            ArgumentNullException.ThrowIfNull(tasks);
-            return WhenAny(new List<Task<TResult>>(tasks).ToArray());
+            return WhenAny<Task<TResult>>(tasks);
+        }
+    }
+
+    // A completion action of the runtime's own: WhenAll, WhenAny, Unwrap, ContinueWhenAll and ContinueWhenAny. It runs
+    // inline when the task completes unless the task's continuations must run asynchronously and it may run arbitrary
+    // code.
+    internal interface ITaskCompletionAction
+    {
+        void Invoke(Task completingTask);
+
+        bool InvokeMayRunArbitraryCode { get; }
+    }
+
+    internal sealed class CompletionActionInvoker : IThreadPoolWorkItem
+    {
+        private readonly ITaskCompletionAction m_action;
+        private readonly Task m_completingTask;
+
+        internal CompletionActionInvoker(ITaskCompletionAction action, Task completingTask)
+        {
+            m_action = action;
+            m_completingTask = completingTask;
         }
 
-        public static int WaitAny(params Task[] tasks)
+        void IThreadPoolWorkItem.Execute()
         {
-            return WaitAny(tasks, -1);
+            m_action.Invoke(m_completingTask);
         }
+    }
 
-        public static int WaitAny(Task[] tasks, TimeSpan timeout)
+    // The task of Unwrap and of Run(Func<Task>): the outer task's failure, or the inner task's outcome, becomes its own.
+    internal sealed class UnwrapPromise<TResult> : Task<TResult>, ITaskCompletionAction
+    {
+        private const byte STATE_WAITING_ON_OUTER_TASK = 0;
+        private const byte STATE_WAITING_ON_INNER_TASK = 1;
+        private const byte STATE_DONE = 2;
+
+        private byte _state;
+        private readonly bool _lookForOce;
+
+        public UnwrapPromise(Task outerTask, bool lookForOce)
+            : base((object)null, outerTask.CreationOptions & TaskCreationOptions.AttachedToParent)
         {
-            return WaitAny(tasks, GetMillisecondsTimeout(timeout, "timeout"));
-        }
+            _lookForOce = lookForOce;
 
-        public static int WaitAny(Task[] tasks, CancellationToken cancellationToken)
-        {
-            return WaitAny(tasks, -1, cancellationToken);
-        }
-
-        public static int WaitAny(Task[] tasks, int millisecondsTimeout)
-        {
-            return WaitAny(tasks, millisecondsTimeout, CancellationToken.None);
-        }
-
-        public static int WaitAny(Task[] tasks, int millisecondsTimeout, CancellationToken cancellationToken)
-        {
-            if (millisecondsTimeout < -1)
+            if (outerTask.IsCompleted)
             {
-                throw new ArgumentOutOfRangeException("millisecondsTimeout");
-            }
-
-            Task[] copy = ValidateTaskArray(tasks, true, true);
-            if (copy.Length == 0)
-            {
-                return -1;
-            }
-            Task<Task> completion = WhenAny(copy);
-            if (!completion.Wait(millisecondsTimeout, cancellationToken))
-            {
-                return -1;
-            }
-
-            Task completedTask = completion.Result;
-            for (int i = 0; i < copy.Length; i++)
-            {
-                if (object.ReferenceEquals(copy[i], completedTask))
-                {
-                    return i;
-                }
-            }
-
-            throw new InvalidOperationException("The completed task was not present in the input array.");
-        }
-
-        internal static Task Unwrap(Task<Task> task)
-        {
-            if (task == null)
-            {
-                throw new ArgumentNullException("task");
-            }
-
-            TaskCompletionSource<object> source = new TaskCompletionSource<object>();
-            task.RegisterContinuation(() =>
-            {
-                if (!TryPropagateUnwrapFailure(task, source))
-                {
-                    Task inner = task.GetResultValue();
-                    if (inner == null)
-                    {
-                        source.TrySetCanceled();
-                    }
-                    else
-                    {
-                        inner.RegisterContinuation(() => PropagateCompletion(inner, source));
-                    }
-                }
-            });
-            return source.Task;
-        }
-
-        internal static Task<TResult> Unwrap<TResult>(Task<Task<TResult>> task)
-        {
-            if (task == null)
-            {
-                throw new ArgumentNullException("task");
-            }
-
-            TaskCompletionSource<TResult> source = new TaskCompletionSource<TResult>();
-            task.RegisterContinuation(() =>
-            {
-                if (!TryPropagateUnwrapFailure(task, source))
-                {
-                    Task<TResult> inner = task.GetResultValue();
-                    if (inner == null)
-                    {
-                        source.TrySetCanceled();
-                    }
-                    else
-                    {
-                        inner.RegisterContinuation(() => PropagateCompletion(inner, source));
-                    }
-                }
-            });
-            return source.Task;
-        }
-
-        private static bool TryPropagateUnwrapFailure<TResult>(Task task, TaskCompletionSource<TResult> source)
-        {
-            if (task._exceptions != null)
-            {
-                source.TrySetException(task._exceptions);
-                return true;
-            }
-            if (task.IsCanceled)
-            {
-                source.TrySetCanceled(task._cancellationToken);
-                return true;
-            }
-
-            return false;
-        }
-
-        private static void PropagateCompletion(Task task, TaskCompletionSource<object> source)
-        {
-            if (!TryPropagateUnwrapFailure(task, source))
-            {
-                source.TrySetResult(null);
-            }
-        }
-
-        private static void PropagateCompletion<TResult>(Task<TResult> task, TaskCompletionSource<TResult> source)
-        {
-            if (!TryPropagateUnwrapFailure(task, source))
-            {
-                source.TrySetResult(task.GetResultValue());
-            }
-        }
-
-        public static YieldAwaitable Yield()
-        {
-            return new YieldAwaitable();
-        }
-
-        public void Dispose()
-        {
-            if (!IsCompleted)
-            {
-                throw new InvalidOperationException("A task may only be disposed after it has completed.");
-            }
-
-            if ((_state & DoNotDispose) == 0)
-            {
-                _disposed = true;
-            }
-        }
-
-        internal void GetResultForAwaiter()
-        {
-            if (!IsCompleted)
-            {
-                WaitWithoutThrow(-1);
-            }
-            if (Status != TaskStatus.RanToCompletion)
-            {
-                ThrowIfExceptional(false);
-            }
-        }
-
-        internal void WaitForResult()
-        {
-            if (!IsCompleted)
-            {
-                WaitWithoutThrow(-1);
-            }
-            if (Status != TaskStatus.RanToCompletion)
-            {
-                ThrowIfExceptional(true);
-            }
-        }
-
-        internal bool TrySetResult()
-        {
-            return Finish(TaskStatus.RanToCompletion, null, CancellationToken.None);
-        }
-
-        internal bool TrySetException(Exception exception)
-        {
-            if (exception == null)
-            {
-                throw new ArgumentNullException("exception");
-            }
-
-            return TrySetExceptions(new Exception[] { exception });
-        }
-
-        internal bool TrySetExceptions(Exception[] exceptions)
-        {
-            ValidateExceptions(exceptions);
-            return Finish(TaskStatus.Faulted, exceptions, CancellationToken.None);
-        }
-
-        internal bool TrySetCanceled(CancellationToken cancellationToken)
-        {
-            return Finish(TaskStatus.Canceled, null, cancellationToken);
-        }
-
-        // Cancels the task of an async method that threw exception: awaiting the task rethrows it, as in .NET.
-        internal bool TrySetCanceled(CancellationToken cancellationToken, OperationCanceledException exception)
-        {
-            if (!TryReserveCompletion())
-            {
-                return false;
-            }
-
-            _cancellationException = exception;
-            CompleteReserved(TaskStatus.Canceled, null, cancellationToken);
-            return true;
-        }
-
-        protected virtual void Execute()
-        {
-            _action();
-        }
-
-        // Moves a queued task to Running, as .NET's TrySetStarted; false when it already completed, so it never runs.
-        private bool TrySetRunning()
-        {
-            return Interlocked.CompareExchange(ref _state, (int)TaskStatus.Running, (int)TaskStatus.WaitingToRun) == (int)TaskStatus.WaitingToRun;
-        }
-
-        private void ExecuteEntry()
-        {
-            if (_cancellationToken.IsCancellationRequested)
-            {
-                Finish(TaskStatus.Canceled, null, _cancellationToken);
-                return;
-            }
-
-            if (!TrySetRunning())
-            {
-                return;
-            }
-
-            // The delegate runs under the captured context; the thread's contexts are back before completion runs the
-            // continuations, as with .NET's ExecutionContext.RunInternal around InnerInvoke.
-            Thread currentThread = Thread.CurrentThread;
-            ExecutionContext previousExecutionContext = currentThread._executionContext;
-            SynchronizationContext previousSynchronizationContext = currentThread._synchronizationContext;
-            ExecutionContext context = _capturedContext;
-            if (context != null)
-            {
-                ExecutionContext.RestoreInternal(currentThread, context);
-            }
-
-            Exception failure = null;
-            try
-            {
-                Execute();
-            }
-            catch (Exception exception)
-            {
-                failure = exception;
-            }
-
-            if (context != null)
-            {
-                ExecutionContext.RestoreContexts(currentThread, previousExecutionContext, previousSynchronizationContext);
-            }
-
-            if (failure == null)
-            {
-                Finish(TaskStatus.RanToCompletion, null, CancellationToken.None);
-            }
-            // Only an OperationCanceledException for the task's own token, once it is canceled, cancels the task; any
-            // other exception faults it, as in .NET.
-            else if (failure is OperationCanceledException canceled && _cancellationToken.IsCancellationRequested &&
-                     canceled.CancellationToken == _cancellationToken)
-            {
-                Finish(TaskStatus.Canceled, null, _cancellationToken);
+                ProcessCompletedOuterTask(outerTask);
             }
             else
             {
-                Finish(TaskStatus.Faulted, new Exception[] { failure }, CancellationToken.None);
+                outerTask.AddCompletionAction(this);
             }
         }
 
-        private bool Finish(TaskStatus finalStatus, Exception[] exceptions, CancellationToken cancellationToken)
+        public void Invoke(Task completingTask)
         {
-            if (!TryReserveCompletion())
+            if (RuntimeHelpers.TryEnsureSufficientExecutionStack())
             {
-                return false;
-            }
-
-            CompleteReserved(finalStatus, exceptions, cancellationToken);
-            return true;
-        }
-
-        // Wins the right to complete the task, which then completes only through CompleteReserved; false when another
-        // thread won it (.NET's AtomicStateUpdate with TASK_STATE_COMPLETION_RESERVED).
-        private protected bool TryReserveCompletion()
-        {
-            while (true)
-            {
-                int state = _state;
-                if ((state & CompletionReserved) != 0)
-                {
-                    return false;
-                }
-                if (Interlocked.CompareExchange(ref _state, state | CompletionReserved, state) == state)
-                {
-                    return true;
-                }
-            }
-        }
-
-        // Publishes the final status, then runs the continuations and wakes the waiters. The status is written before the
-        // continuation slot is exchanged and the gate is read, and a waiter creates the gate before it reads the status;
-        // both sides are full fences, so either the waiter sees the final status or completion sees the gate.
-        private protected void CompleteReserved(TaskStatus finalStatus, Exception[] exceptions, CancellationToken cancellationToken)
-        {
-            _exceptions = exceptions;
-            if (finalStatus == TaskStatus.Canceled)
-            {
-                _cancellationToken = cancellationToken;
-            }
-            _state = (_state & ~StatusMask) | (int)finalStatus;
-
-            object continuations = Interlocked.Exchange(ref _continuationObject, s_completionSentinel);
-            object gate = _gate;
-            if (gate != null)
-            {
-                Monitor.Enter(gate);
-                try
-                {
-                    Monitor.PulseAll(gate);
-                }
-                finally
-                {
-                    Monitor.Exit(gate);
-                }
-            }
-
-            if (continuations == null)
-            {
-                return;
-            }
-
-            // .NET's RunContinuations: an await continuation runs on this thread unless the task asked for asynchronous
-            // continuations or the thread lacks stack.
-            bool canInline = (_state & RunContinuationsAsynchronously) == 0 && RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            List<object> list = continuations as List<object>;
-            if (list == null)
-            {
-                RunContinuation(continuations, canInline);
-                return;
-            }
-
-            // Waits for an add in progress; after it no add can succeed (TryAddContinuation checks the sentinel).
-            Monitor.Enter(list);
-            Monitor.Exit(list);
-
-            // Only the first await continuation may run inline: the others are scheduled first, so that they do not wait
-            // behind it, as in .NET.
-            if (canInline)
-            {
-                bool forceAsync = false;
-                for (int i = 0; i < list.Count; i++)
-                {
-                    AsyncContinuation awaitContinuation = list[i] as AsyncContinuation;
-                    if (awaitContinuation == null)
-                    {
-                        continue;
-                    }
-                    if (forceAsync)
-                    {
-                        list[i] = null;
-                        awaitContinuation.Schedule();
-                    }
-                    else
-                    {
-                        forceAsync = true;
-                    }
-                }
-            }
-            for (int i = 0; i < list.Count; i++)
-            {
-                if (list[i] != null)
-                {
-                    RunContinuation(list[i], canInline);
-                }
-            }
-        }
-
-        private static void RunContinuation(object continuation, bool canInline)
-        {
-            AsyncContinuation awaitContinuation = continuation as AsyncContinuation;
-            if (awaitContinuation != null)
-            {
-                awaitContinuation.RunOrSchedule(canInline);
+                InvokeCore(completingTask);
             }
             else
             {
-                ((Action)continuation)();
+                ThreadPool.UnsafeQueueUserWorkItemInternal(new CompletionActionInvoker(new InvokeCoreAction(this), completingTask));
             }
         }
 
-        internal void RegisterAwaitContinuation(Action continuation, bool continueOnCapturedContext, bool flowExecutionContext)
+        private void InvokeCore(Task completingTask)
         {
-            AsyncContinuation registration = new AsyncContinuation(continuation, continueOnCapturedContext, flowExecutionContext);
-            if (IsCompleted || !TryAddContinuation(registration))
+            switch (_state)
             {
-                registration.Schedule();
+                case STATE_WAITING_ON_OUTER_TASK:
+                    ProcessCompletedOuterTask(completingTask);
+                    break;
+                case STATE_WAITING_ON_INNER_TASK:
+                    TrySetFromTask(completingTask, false);
+                    _state = STATE_DONE;
+                    break;
             }
         }
 
-        private void RegisterContinuation(Action continuation)
+        // Runs InvokeCore from the thread pool when the completing thread lacks stack.
+        private sealed class InvokeCoreAction : ITaskCompletionAction
         {
-            if (IsCompleted || !TryAddContinuation(continuation))
+            private readonly UnwrapPromise<TResult> _promise;
+
+            internal InvokeCoreAction(UnwrapPromise<TResult> promise)
             {
-                continuation();
+                _promise = promise;
+            }
+
+            public void Invoke(Task completingTask)
+            {
+                _promise.InvokeCore(completingTask);
+            }
+
+            public bool InvokeMayRunArbitraryCode => true;
+        }
+
+        private void ProcessCompletedOuterTask(Task task)
+        {
+            _state = STATE_WAITING_ON_INNER_TASK;
+
+            switch (task.Status)
+            {
+                case TaskStatus.Canceled:
+                case TaskStatus.Faulted:
+                    TrySetFromTask(task, _lookForOce);
+                    break;
+                case TaskStatus.RanToCompletion:
+                    ProcessInnerTask(task is Task<Task<TResult>> taskOfTaskOfTResult ? taskOfTaskOfTResult.Result : ((Task<Task>)task).Result);
+                    break;
             }
         }
 
-        // Adds continuation for completion to run; false when the task already completed (.NET's AddTaskContinuation).
-        private bool TryAddContinuation(object continuation)
+        private bool TrySetFromTask(Task task, bool lookForOce)
         {
-            while (true)
+            bool result = false;
+            switch (task.Status)
             {
-                object current = _continuationObject;
-                if (current == s_completionSentinel)
-                {
-                    return false;
-                }
-                if (current == null)
-                {
-                    if (Interlocked.CompareExchange(ref _continuationObject, continuation, null) == null)
+                case TaskStatus.Canceled:
+                    result = TrySetCanceled(task.CancellationToken, task.GetCancellationException());
+                    break;
+
+                case TaskStatus.Faulted:
+                    List<Exception> exceptions = task.GetExceptionList();
+                    if (lookForOce && exceptions.Count > 0 && exceptions[0] is OperationCanceledException oce)
                     {
-                        return true;
-                    }
-                    continue;
-                }
-
-                List<object> list = current as List<object>;
-                if (list == null)
-                {
-                    list = new List<object>();
-                    list.Add(current);
-                    if (Interlocked.CompareExchange(ref _continuationObject, list, current) != current)
-                    {
-                        continue;
-                    }
-                }
-
-                Monitor.Enter(list);
-                try
-                {
-                    if (_continuationObject == s_completionSentinel)
-                    {
-                        return false;
-                    }
-                    list.Add(continuation);
-                    return true;
-                }
-                finally
-                {
-                    Monitor.Exit(list);
-                }
-            }
-        }
-
-        private object Gate
-        {
-            get
-            {
-                object gate = _gate;
-                if (gate == null)
-                {
-                    gate = new object();
-                    object existing = Interlocked.CompareExchange(ref _gate, gate, null);
-                    if (existing != null)
-                    {
-                        gate = existing;
-                    }
-                }
-                return gate;
-            }
-        }
-
-        private bool WaitWithoutThrow(int millisecondsTimeout)
-        {
-            return WaitWithoutThrow(millisecondsTimeout, CancellationToken.None);
-        }
-
-        private bool WaitWithoutThrow(int millisecondsTimeout, CancellationToken cancellationToken)
-        {
-            if (IsCompleted)
-            {
-                return true;
-            }
-
-            int start = Environment.TickCount;
-            CancellationTokenRegistration registration = cancellationToken.CanBeCanceled
-                ? cancellationToken.UnsafeRegister(PulseTaskWaiters, this)
-                : default(CancellationTokenRegistration);
-
-            try
-            {
-                object gate = Gate;
-                Monitor.Enter(gate);
-                try
-                {
-                    while (!IsCompleted)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-
-                        int remaining = RemainingTimeout(start, millisecondsTimeout);
-                        if (remaining == 0 || !Monitor.Wait(gate, remaining))
-                        {
-                            return false;
-                        }
-                    }
-
-                    return true;
-                }
-                finally
-                {
-                    Monitor.Exit(gate);
-                }
-            }
-            finally
-            {
-                registration.Dispose();
-            }
-        }
-
-        private static void PulseTaskWaiters(object state)
-        {
-            object gate = ((Task)state).Gate;
-            Monitor.Enter(gate);
-            try
-            {
-                Monitor.PulseAll(gate);
-            }
-            finally
-            {
-                Monitor.Exit(gate);
-            }
-        }
-
-        private void ThrowIfExceptional(bool aggregate)
-        {
-            TaskStatus status = Status;
-            if (status == TaskStatus.Faulted)
-            {
-                if (aggregate)
-                {
-                    throw new AggregateException(_exceptions);
-                }
-
-                throw _exceptions[0];
-            }
-            if (status == TaskStatus.Canceled)
-            {
-                if (!aggregate && _cancellationException != null)
-                {
-                    throw _cancellationException;
-                }
-
-                TaskCanceledException exception = new TaskCanceledException(this);
-                if (aggregate)
-                {
-                    throw new AggregateException(exception);
-                }
-
-                throw exception;
-            }
-        }
-
-        private void ThrowIfDisposed()
-        {
-            if (_disposed)
-            {
-                throw new ObjectDisposedException("Task");
-            }
-        }
-
-        private static bool IsFinalStatus(TaskStatus status)
-        {
-            return status == TaskStatus.RanToCompletion || status == TaskStatus.Canceled || status == TaskStatus.Faulted;
-        }
-
-        private static int RemainingTimeout(int start, int millisecondsTimeout)
-        {
-            if (millisecondsTimeout < 0)
-            {
-                return -1;
-            }
-
-            uint elapsed = (uint)(Environment.TickCount - start);
-            if (elapsed >= (uint)millisecondsTimeout)
-            {
-                return 0;
-            }
-
-            return millisecondsTimeout - (int)elapsed;
-        }
-
-        private static int GetMillisecondsTimeout(TimeSpan timeout, string parameterName)
-        {
-            double milliseconds = timeout.TotalMilliseconds;
-            if (milliseconds < -1 || milliseconds > int.MaxValue)
-            {
-                throw new ArgumentOutOfRangeException(parameterName);
-            }
-
-            return (int)milliseconds;
-        }
-
-        private static Action CreateAction(Action<object> action, object state)
-        {
-            if (action == null)
-            {
-                throw new ArgumentNullException("action");
-            }
-
-            return () => action(state);
-        }
-
-        private static void ValidateExceptions(Exception[] exceptions)
-        {
-            if (exceptions == null)
-            {
-                throw new ArgumentNullException("exceptions");
-            }
-            if (exceptions.Length == 0)
-            {
-                throw new ArgumentException("The exceptions array must contain at least one exception.");
-            }
-
-            for (int i = 0; i < exceptions.Length; i++)
-            {
-                if (exceptions[i] == null)
-                {
-                    throw new ArgumentException("The exceptions array contains a null exception.");
-                }
-            }
-        }
-
-        // The checks of WhenAll and WhenAny, or of WaitAll and WaitAny (forWait), with their messages.
-        private static Task[] ValidateTaskArray(Task[] tasks, bool allowEmpty, bool forWait = false)
-        {
-            if (tasks == null)
-            {
-                throw new ArgumentNullException("tasks");
-            }
-            if (!allowEmpty && tasks.Length == 0)
-            {
-                throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
-            }
-
-            Task[] copy = new Task[tasks.Length];
-            for (int i = 0; i < tasks.Length; i++)
-            {
-                if (tasks[i] == null)
-                {
-                    throw new ArgumentException(forWait ? SR.Task_WaitMulti_NullTask : SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
-                }
-
-                copy[i] = tasks[i];
-            }
-
-            return copy;
-        }
-
-        private static Task<TResult>[] ValidateTaskArray<TResult>(Task<TResult>[] tasks, bool allowEmpty, bool forWait = false)
-        {
-            if (tasks == null)
-            {
-                throw new ArgumentNullException("tasks");
-            }
-            if (!allowEmpty && tasks.Length == 0)
-            {
-                throw new ArgumentException(SR.Task_MultiTaskContinuation_EmptyTaskList, nameof(tasks));
-            }
-
-            Task<TResult>[] copy = new Task<TResult>[tasks.Length];
-            for (int i = 0; i < tasks.Length; i++)
-            {
-                if (tasks[i] == null)
-                {
-                    throw new ArgumentException(forWait ? SR.Task_WaitMulti_NullTask : SR.Task_MultiTaskContinuation_NullTask, nameof(tasks));
-                }
-
-                copy[i] = tasks[i];
-            }
-
-            return copy;
-        }
-
-        private static Exception[] FlattenExceptions(Exception[][] taskExceptions)
-        {
-            int exceptionCount = 0;
-            for (int taskIndex = 0; taskIndex < taskExceptions.Length; taskIndex++)
-            {
-                if (taskExceptions[taskIndex] != null)
-                {
-                    exceptionCount += taskExceptions[taskIndex].Length;
-                }
-            }
-
-            if (exceptionCount == 0)
-            {
-                return null;
-            }
-
-            Exception[] exceptions = new Exception[exceptionCount];
-            int destinationIndex = 0;
-            for (int taskIndex = 0; taskIndex < taskExceptions.Length; taskIndex++)
-            {
-                Exception[] current = taskExceptions[taskIndex];
-                if (current == null)
-                {
-                    continue;
-                }
-
-                for (int exceptionIndex = 0; exceptionIndex < current.Length; exceptionIndex++)
-                {
-                    exceptions[destinationIndex++] = current[exceptionIndex];
-                }
-            }
-
-            return exceptions;
-        }
-
-        private sealed class WhenAllCoordinator
-        {
-            private readonly object _gate = new object();
-            private readonly TaskCompletionSource<object> _source;
-            private readonly Exception[][] _taskExceptions;
-            private int _remaining;
-            private bool _canceled;
-            private CancellationToken _cancellationToken;
-
-            internal WhenAllCoordinator(int taskCount, TaskCompletionSource<object> source)
-            {
-                _remaining = taskCount;
-                _source = source;
-                _taskExceptions = new Exception[taskCount][];
-            }
-
-            internal void Complete(Task task, int taskIndex)
-            {
-                Exception[] exceptions = null;
-                bool canceled = false;
-                bool completed = false;
-                CancellationToken cancellationToken = CancellationToken.None;
-
-                Monitor.Enter(_gate);
-                try
-                {
-                    if (task._exceptions != null)
-                    {
-                        _taskExceptions[taskIndex] = task._exceptions;
-                    }
-                    else if (task.IsCanceled)
-                    {
-                        _canceled = true;
-                        if (!_cancellationToken.CanBeCanceled)
-                        {
-                            _cancellationToken = task._cancellationToken;
-                        }
-                    }
-
-                    _remaining--;
-                    if (_remaining == 0)
-                    {
-                        exceptions = FlattenExceptions(_taskExceptions);
-                        canceled = _canceled;
-                        cancellationToken = _cancellationToken;
-                        completed = true;
-                    }
-                }
-                finally
-                {
-                    Monitor.Exit(_gate);
-                }
-
-                if (completed)
-                {
-                    if (exceptions != null)
-                    {
-                        _source.TrySetException(exceptions);
-                    }
-                    else if (canceled)
-                    {
-                        _source.TrySetCanceled(cancellationToken);
+                        result = TrySetCanceled(oce.CancellationToken, oce);
                     }
                     else
                     {
-                        _source.TrySetResult(null);
+                        result = TrySetException(exceptions);
                     }
-                }
+
+                    break;
+
+                case TaskStatus.RanToCompletion:
+                    result = TrySetResult(task is Task<TResult> taskTResult ? taskTResult.Result : default(TResult));
+                    break;
             }
+
+            return result;
         }
 
-        private sealed class WhenAllCoordinator<TResult>
+        private void ProcessInnerTask(Task task)
         {
-            private readonly object _gate = new object();
-            private readonly TaskCompletionSource<TResult[]> _source;
-            private readonly TResult[] _results;
-            private readonly Exception[][] _taskExceptions;
-            private int _remaining;
-            private bool _canceled;
-            private CancellationToken _cancellationToken;
-
-            internal WhenAllCoordinator(Task<TResult>[] tasks, TaskCompletionSource<TResult[]> source)
+            if (task == null)
             {
-                _remaining = tasks.Length;
-                _results = new TResult[tasks.Length];
-                _taskExceptions = new Exception[tasks.Length][];
-                _source = source;
+                TrySetCanceled(default(CancellationToken));
+                _state = STATE_DONE;
             }
-
-            internal void Complete(Task<TResult> task, int resultIndex)
+            else if (task.IsCompleted)
             {
-                Exception[] exceptions = null;
-                bool canceled = false;
-                bool completed = false;
-                CancellationToken cancellationToken = CancellationToken.None;
-
-                Monitor.Enter(_gate);
-                try
-                {
-                    if (task._exceptions != null)
-                    {
-                        _taskExceptions[resultIndex] = task._exceptions;
-                    }
-                    else if (task.IsCanceled)
-                    {
-                        _canceled = true;
-                        if (!_cancellationToken.CanBeCanceled)
-                        {
-                            _cancellationToken = task._cancellationToken;
-                        }
-                    }
-                    else
-                    {
-                        _results[resultIndex] = task.GetResultValue();
-                    }
-
-                    _remaining--;
-                    if (_remaining == 0)
-                    {
-                        exceptions = FlattenExceptions(_taskExceptions);
-                        canceled = _canceled;
-                        cancellationToken = _cancellationToken;
-                        completed = true;
-                    }
-                }
-                finally
-                {
-                    Monitor.Exit(_gate);
-                }
-
-                if (completed)
-                {
-                    if (exceptions != null)
-                    {
-                        _source.TrySetException(exceptions);
-                    }
-                    else if (canceled)
-                    {
-                        _source.TrySetCanceled(cancellationToken);
-                    }
-                    else
-                    {
-                        _source.TrySetResult(_results);
-                    }
-                }
+                TrySetFromTask(task, false);
+                _state = STATE_DONE;
+            }
+            else
+            {
+                task.AddCompletionAction(this);
             }
         }
 
-        private sealed class WhenAnyCoordinator
-        {
-            private readonly object _gate = new object();
-            private readonly TaskCompletionSource<Task> _source;
-            private bool _completed;
-
-            internal WhenAnyCoordinator(TaskCompletionSource<Task> source)
-            {
-                _source = source;
-            }
-
-            internal void Complete(Task task)
-            {
-                bool publish;
-
-                Monitor.Enter(_gate);
-                try
-                {
-                    publish = !_completed;
-                    _completed = true;
-                }
-                finally
-                {
-                    Monitor.Exit(_gate);
-                }
-
-                if (publish)
-                {
-                    _source.TrySetResult(task);
-                }
-            }
-        }
-
-        private sealed class WhenAnyCoordinator<TResult>
-        {
-            private readonly object _gate = new object();
-            private readonly TaskCompletionSource<Task<TResult>> _source;
-            private bool _completed;
-
-            internal WhenAnyCoordinator(TaskCompletionSource<Task<TResult>> source)
-            {
-                _source = source;
-            }
-
-            internal void Complete(Task<TResult> task)
-            {
-                bool publish;
-
-                Monitor.Enter(_gate);
-                try
-                {
-                    publish = !_completed;
-                    _completed = true;
-                }
-                finally
-                {
-                    Monitor.Exit(_gate);
-                }
-
-                if (publish)
-                {
-                    _source.TrySetResult(task);
-                }
-            }
-        }
+        public bool InvokeMayRunArbitraryCode => true;
     }
 }

@@ -127,8 +127,14 @@ typedef struct ir_emitter {
     iron_ir_value_home_t *shape_values;
     iron_u32 shape_value_count;
     iron_u32 shape_value_capacity;
-    iron_u32 hidden_slots;         /* hidden locals, after the locals */
+    iron_u32 hidden_slots;         /* hidden locals, after the locals: the newobj slot, then one per exception clause */
+    iron_u32 newobj_slots;         /* 1 when the method has a newobj, else 0 */
     iron_u32 newobj_home;          /* the hidden local holding a newobj's object while its constructor runs */
+    iron_u32 clause_home;          /* the hidden local of clause 0 (iron_ir_clause_t::slot); clause i has clause_home + i */
+    iron_u32 code_temp_base;       /* the temporaries of code outside filters */
+    iron_u32 filter_base;          /* the filter region (design 9.2): the temporaries of filter code */
+    iron_u32 filter_slots;
+    iron_bool in_filter;           /* the block being emitted is filter code */
     iron_bool skip_next;           /* the next instruction (a stloc or starg) was folded into this one */
     const char *reason;
 } ir_emitter_t;
@@ -380,11 +386,15 @@ static iron_u32 temp(const ir_emitter_t *e, iron_u32 depth)
     return slot;
 }
 
-/* Records that the slots below end are used, failing past the 16-bit slot operands. */
+/* Records that the slots below end are used, failing past the 16-bit slot operands, or for filter code past the
+ * filter region, whose size measure_filters bounded. */
 static iron_bool reserve(ir_emitter_t *e, iron_u32 end)
 {
     if (end > IR_MAX_SLOTS - 1u) {
         return unsupported(e, "frame larger than 65535 slots");
+    }
+    if (e->in_filter) {
+        return end <= e->filter_base + e->filter_slots || unsupported(e, "filter code deeper than its region");
     }
     if (end > e->temp_high) {
         e->temp_high = end;
@@ -2446,6 +2456,71 @@ static iron_bool load_constant(ir_emitter_t *e, const ir_insn_t *insn)
     }
 }
 
+/* leave (III.3.46): the stack is empty; the finally handlers of the try blocks it exits run innermost first, each
+ * returning to the next CALLFINALLY; the catch and filtered handlers it exits forget their exception; then the jump.
+ * endfinally (III.3.35), endfilter (III.3.34) and rethrow (III.4.24). */
+static iron_bool emit_exception_instruction(ir_emitter_t *e, const ir_insn_t *insn)
+{
+    const iron_method_body_t *body = e->front->body;
+    iron_u32 target;
+    iron_u32 clause_index;
+    iron_u32 index;
+    iron_u32 at;
+
+    switch (insn->opcode) {
+        case IRON_CEE_ENDFINALLY:
+            if (!iron_ir_front_finally_clause(e->front, insn->offset, &clause_index)) {
+                return unsupported(e, "endfinally outside a finally or fault handler");
+            }
+            e->depth = 0;
+            return emit_r(e, IR_OP_ENDFINALLY, e->clause_home + clause_index, 0, 0);
+        case IRON_CEE_RETHROW:
+            if (!iron_ir_front_catch_clause(e->front, insn->offset, &clause_index)) {
+                return unsupported(e, "rethrow outside a catch handler");
+            }
+            return record_shape(e, e->depth) && emit_r(e, IR_OP_RETHROW, e->clause_home + clause_index, 0, 0);
+        case IRON_CEE_ENDFILTER:
+            {
+                iron_u32 result;
+
+                if (!operand(e, e->depth - 1, IR_REP_I4, &result)) {
+                    return IRON_FALSE;
+                }
+                e->depth--;
+                return emit_r(e, IR_OP_RET, result, 0, 0);
+            }
+        default:
+            break;
+    }
+    if (!iron_ir_front_target(e->front, insn, 0, &target)) {
+        return unsupported(e, "leave target");
+    }
+    e->depth = 0;
+    for (index = 0; index < body->exception_count; index++) {
+        const iron_exception_clause_t *clause = &body->exceptions[index];
+
+        if (iron_ir_clause_kind(clause) == IRON_EX_CLAUSE_FINALLY && iron_ir_in_try(clause, insn->offset) && !iron_ir_in_try(clause, target)) {
+            at = e->count;
+            if (!emit_r(e, IR_OP_CALLFINALLY, e->clause_home + index, 0, 0) || !add_fixup(e, at, UINT32_MAX, clause->handler_offset)) {
+                return IRON_FALSE;
+            }
+        }
+    }
+    for (index = 0; index < body->exception_count; index++) {
+        const iron_exception_clause_t *clause = &body->exceptions[index];
+
+        if (iron_ir_clause_catches(clause) && iron_ir_in_handler(clause, insn->offset) &&
+            !iron_ir_in_handler(clause, target) && !emit_r(e, IR_OP_LDNULL, e->clause_home + index, 0, 0)) {
+            return IRON_FALSE;
+        }
+    }
+    if (!flush_to(e, target)) {
+        return IRON_FALSE;
+    }
+    at = e->count;
+    return emit_r(e, IR_OP_BR, 0, 0, 0) && add_fixup(e, at, UINT32_MAX, target);
+}
+
 /* Emits instruction index; the front end has already applied it to its stack. */
 static iron_bool emit_instruction(ir_emitter_t *e, iron_u32 index)
 {
@@ -2582,6 +2657,8 @@ static iron_bool emit_instruction(ir_emitter_t *e, iron_u32 index)
             }
         case IRON_CEE_RET:
             return emit_return(e);
+        case IRON_CEE_LEAVE: case IRON_CEE_LEAVE_S: case IRON_CEE_ENDFINALLY: case IRON_CEE_ENDFILTER: case IRON_CEE_RETHROW:
+            return emit_exception_instruction(e, insn);
         default:
             break;
     }
@@ -2589,7 +2666,7 @@ static iron_bool emit_instruction(ir_emitter_t *e, iron_u32 index)
     if (row) {
         return emit_binary(e, index, row);
     }
-    if (iron_ir_front_target_count(insn) == 1 && opcode != IRON_CEE_LEAVE && opcode != IRON_CEE_LEAVE_S) {
+    if (iron_ir_front_target_count(insn) == 1) {
         return emit_branch(e, insn);
     }
     {
@@ -2605,11 +2682,78 @@ static iron_bool emit_instruction(ir_emitter_t *e, iron_u32 index)
     return unsupported(e, iron_opcode_name(opcode));
 }
 
+/* Whether offset lies in a filter of the method. */
+static iron_bool in_filter_code(const ir_checker_t *front, iron_u32 offset)
+{
+    iron_u32 index;
+
+    for (index = 0; index < front->body->exception_count; index++) {
+        if (iron_ir_in_filter(&front->body->exceptions[index], offset)) {
+            return IRON_TRUE;
+        }
+    }
+    return IRON_FALSE;
+}
+
+/* The slots the stack of the front end takes from depth 0, and the widest of its entries. */
+static void stack_slots(const ir_checker_t *front, iron_u32 *total, iron_u32 *widest)
+{
+    iron_u32 index;
+
+    *total = 0;
+    *widest = 1;
+    for (index = 0; index < front->depth; index++) {
+        const ir_entry_t *entry = &front->stack[index];
+        iron_u32 width = entry->kind == K_VT && entry->type ? iron_ir_value_slots(entry->type) : 1u;
+
+        *total += width;
+        if (width > *widest) {
+            *widest = width;
+        }
+    }
+}
+
+/* The size of the filter region (design 9.2): the deepest stack of filter code in slots, plus room for the slots a
+ * newobj uses past it (the widest entry and the slot of its argument move). reserve rejects filter code that would
+ * need more. */
+static iron_bool measure_filters(ir_emitter_t *e, iron_u32 *slots)
+{
+    ir_checker_t *front = e->front;
+    iron_u32 deepest = 0;
+    iron_u32 widest = 0;
+    iron_u32 b;
+
+    for (b = 0; b < front->block_count; b++) {
+        const ir_block_t *block = &front->blocks[b];
+        iron_u32 index;
+
+        if (!block->reachable || !in_filter_code(front, front->insns[block->first].offset)) {
+            continue;
+        }
+        iron_ir_front_enter_block(front, block);
+        for (index = block->first; index <= block->last + 1u; index++) {
+            iron_u32 total;
+            iron_u32 width;
+
+            stack_slots(front, &total, &width);
+            deepest = total > deepest ? total : deepest;
+            widest = width > widest ? width : widest;
+            if (index <= block->last && !iron_ir_front_step(front, index)) {
+                return unsupported(e, "front end");
+            }
+        }
+    }
+    *slots = widest == 0 ? 0u : deepest + widest + 2u;
+    return IRON_TRUE;
+}
+
 static iron_bool emit_block(ir_emitter_t *e, const ir_block_t *block)
 {
     iron_u32 index;
 
     iron_ir_front_enter_block(e->front, block);
+    e->in_filter = in_filter_code(e->front, e->front->insns[block->first].offset);
+    e->temp_base = e->in_filter ? e->filter_base : e->code_temp_base;
     e->depth = 0;
     for (index = 0; index < block->depth; index++) {
         if (!push_slot(e, temp(e, index), &block->state[index])) {
@@ -2679,15 +2823,60 @@ static iron_size align8(iron_size size)
     return (size + 7u) & ~(iron_size)7u;
 }
 
+/* Fills the clause table of ir with the clauses whose handler was emitted (the others protect no reachable code), in
+ * the method's order. offset_unit then maps every IL offset to the first unit emitted at or after it, so the IL ranges
+ * of the clauses, which start and end at block boundaries, become IR ranges (blocks are emitted in IL order). */
+static iron_bool build_clauses(ir_emitter_t *e, struct iron_ir_method *ir)
+{
+    const iron_method_body_t *body = e->front->body;
+    iron_u32 next = e->count;
+    iron_u32 offset;
+    iron_u32 index;
+
+    for (offset = e->front->code_size + 1u; offset-- != 0;) {
+        if (e->offset_unit[offset] == UINT32_MAX) {
+            e->offset_unit[offset] = next;
+        } else {
+            next = e->offset_unit[offset];
+        }
+    }
+    for (index = 0; index < body->exception_count; index++) {
+        const iron_exception_clause_t *clause = &body->exceptions[index];
+        iron_ir_clause_t *target = &ir->clauses[ir->clause_count];
+
+        if (!iron_ir_front_block_at(e->front, clause->handler_offset)->reachable) {
+            continue;
+        }
+        target->try_start = e->offset_unit[clause->try_offset];
+        target->try_end = e->offset_unit[clause->try_offset + clause->try_length];
+        target->handler_start = e->offset_unit[clause->handler_offset];
+        target->handler_end = e->offset_unit[clause->handler_offset + clause->handler_length];
+        target->kind = iron_ir_clause_kind(clause);
+        target->slot = (iron_u16)(e->clause_home + index);
+        if (target->kind == IRON_EX_CLAUSE_FILTER) {
+            target->filter_start = e->offset_unit[clause->u.filter_offset];
+        } else if (target->kind == IRON_EX_CLAUSE_EXCEPTION) {
+            target->catch_type = iron_exec_resolve_type_token(e->front->thread, clause->u.class_token);
+            if (!target->catch_type) {
+                return unsupported(e, "catch type does not resolve");
+            }
+        }
+        ir->clause_count++;
+    }
+    return IRON_TRUE;
+}
+
 /* Copies the emitted code and tables into the method's one block; every table is 8-aligned within it whatever
  * alignment the allocator gives (design 4.5). */
 static struct iron_ir_method *finish(ir_emitter_t *e)
 {
+    const iron_method_body_t *body = e->front->body;
     iron_size header = align8(sizeof(struct iron_ir_method));
     iron_size code_bytes = (iron_size)e->count * sizeof(iron_ir_unit_t);
     iron_size site_bytes = align8((iron_size)e->site_count * sizeof(iron_ir_call_site_t));
     iron_size type_site_bytes = align8((iron_size)e->type_use_count * sizeof(iron_ir_type_site_t));
-    iron_u32 ref_home_count = e->hidden_slots;
+    iron_size clause_bytes = align8((iron_size)body->exception_count * sizeof(iron_ir_clause_t));
+    iron_u32 ref_home_count = e->newobj_slots;
     iron_u32 byref_home_count = 0;
     iron_u32 value_home_count = 0;
     iron_size ref_home_bytes;
@@ -2708,6 +2897,9 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
     if (e->temp_high + 1u > e->frame_slots) {
         e->frame_slots = e->temp_high + 1u;
     }
+    for (index = 0; index < body->exception_count; index++) {
+        ref_home_count += iron_ir_clause_catches(&body->exceptions[index]) ? 1u : 0u;
+    }
     for (index = 0; index < e->home_count; index++) {
         ref_home_count += e->homes[index] == HOME_REF ? 1u : 0u;
         byref_home_count += e->homes[index] == HOME_BYREF ? 1u : 0u;
@@ -2716,7 +2908,7 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
     ref_home_bytes = align8((iron_size)ref_home_count * sizeof(iron_u16));
     byref_home_bytes = align8((iron_size)byref_home_count * sizeof(iron_u16));
     value_home_bytes = align8((iron_size)value_home_count * sizeof(iron_ir_value_home_t));
-    size = header + code_bytes + site_bytes + type_site_bytes + ref_home_bytes + byref_home_bytes + value_home_bytes + shape_bytes +
+    size = header + code_bytes + site_bytes + type_site_bytes + clause_bytes + ref_home_bytes + byref_home_bytes + value_home_bytes + shape_bytes +
            shape_slot_bytes + shape_value_bytes + arg_offset_bytes + e->arg_count + 1u;
     if (!iron_ir_block_alloc(e->allocator, size, &memory)) {
         unsupported(e, "out of memory");
@@ -2732,6 +2924,8 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
     cursor += site_bytes;
     ir->type_sites = (iron_ir_type_site_t *)(void *)cursor;
     cursor += type_site_bytes;
+    ir->clauses = (iron_ir_clause_t *)(void *)cursor;
+    cursor += clause_bytes;
     ir->ref_homes = (iron_u16 *)(void *)cursor;
     cursor += ref_home_bytes;
     ir->byref_homes = (iron_u16 *)(void *)cursor;
@@ -2773,8 +2967,19 @@ static struct iron_ir_method *finish(ir_emitter_t *e)
             ir->value_homes[ir->value_home_count++].slot = index;
         }
     }
-    if (e->hidden_slots != 0) {
+    if (e->newobj_slots != 0) {
         ir->ref_homes[ir->ref_home_count++] = (iron_u16)e->newobj_home;
+    }
+    for (index = 0; index < body->exception_count; index++) {
+        if (iron_ir_clause_catches(&body->exceptions[index])) {
+            ir->ref_homes[ir->ref_home_count++] = (iron_u16)(e->clause_home + index);
+        }
+    }
+    ir->handler_slot = (iron_u16)e->code_temp_base;
+    ir->filter_slot = (iron_u16)e->filter_base;
+    if (!build_clauses(e, ir)) {
+        iron_ir_block_free(e->allocator, &memory);
+        return NULL;
     }
     /* A shape may list value types only, so each table is copied only when it has entries (a null source is undefined
      * for memcpy even with size 0, C11 7.24.1). */
@@ -2842,18 +3047,26 @@ static iron_bool prepare_frame(ir_emitter_t *e)
     e->home_count = slot;
     for (index = 0; index < e->front->insn_count; index++) {
         if (e->front->insns[index].opcode == IRON_CEE_NEWOBJ) {
-            e->hidden_slots = 1;
+            e->newobj_slots = 1;
             break;
         }
     }
-    e->newobj_home = e->home_count;
-    e->local_slots = e->home_count - e->arg_slots + e->hidden_slots;
-    e->temp_base = e->arg_slots + e->local_slots;
-    /* newobj moves its arguments up one slot to make room for the object (design 7.1). */
-    if ((iron_size)e->temp_base + e->front->max_stack + e->hidden_slots > IR_MAX_SLOTS) {
+    if (!measure_filters(e, &e->filter_slots)) {
+        return IRON_FALSE;
+    }
+    if ((iron_size)e->home_count + e->newobj_slots + e->front->body->exception_count + e->filter_slots + e->front->max_stack + e->newobj_slots >
+        IR_MAX_SLOTS) {
         return unsupported(e, "frame larger than 65535 slots");
     }
-    e->frame_slots = e->temp_base + e->front->max_stack + e->hidden_slots;
+    e->newobj_home = e->home_count;
+    e->clause_home = e->home_count + e->newobj_slots;
+    e->hidden_slots = e->newobj_slots + e->front->body->exception_count;
+    e->filter_base = e->home_count + e->hidden_slots;
+    e->local_slots = e->home_count - e->arg_slots + e->hidden_slots + e->filter_slots;
+    e->temp_base = e->arg_slots + e->local_slots;
+    e->code_temp_base = e->temp_base;
+    /* newobj moves its arguments up one slot to make room for the object (design 7.1). */
+    e->frame_slots = e->temp_base + e->front->max_stack + e->newobj_slots;
     e->temp_high = e->temp_base;
     e->homes = (iron_u8 *)iron_alloc(e->allocator, (iron_size)e->home_count + 1u);
     e->home_types = (iron_runtime_type_t **)iron_alloc(e->allocator, ((iron_size)e->home_count + 1u) * sizeof(iron_runtime_type_t *));
@@ -2950,9 +3163,6 @@ static void release(ir_emitter_t *e)
 
 const char *iron_ir_unsupported_signature(iron_runtime_method_t *method)
 {
-    if (method->body && method->body->exception_count != 0) {
-        return "exception clauses";
-    }
     if ((method->impl_attrs & IRON_IMPL_SYNCHRONIZED) != 0 || (method->calling_convention & IRON_CALL_KIND_MASK) == IRON_CALL_VARARG) {
         return "synchronized or vararg method";
     }

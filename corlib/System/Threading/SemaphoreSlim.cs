@@ -40,9 +40,8 @@ namespace System.Threading
             internal TaskNode Prev;
             internal TaskNode Next;
 
-            internal TaskNode() : base(true)
+            internal TaskNode() : base((object)null, TaskCreationOptions.RunContinuationsAsynchronously)
             {
-                SetContinuationOptions(TaskCreationOptions.RunContinuationsAsynchronously);
             }
         }
 

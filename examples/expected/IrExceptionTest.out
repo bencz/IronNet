@@ -1,0 +1,60 @@
+Second:second
+First:first
+Exception:other
+none
+inner finally
+outer finally
+leave early 1
+inner finally
+outer finally
+leave late 112
+finally at depth 0
+finally at depth 1
+finally at depth 2
+caught deep
+outer filter runs in pass 1
+inner finally runs in pass 2
+handler: two passes
+level 0 filter
+level 2 finally
+level 1 finally
+level 0 handler: three frames
+filter says no
+next clause: rejected
+after a throwing filter: original
+filter caught caught in a filter
+handled outer
+finally of a filter's callee
+next after the filter: kept
+filter locals 1067
+rethrowing
+same object: True
+inner caught inner exception
+rethrown outer exception
+caught replacement
+filter sees abandoned
+filter sees replaces it
+outer finally runs once
+caught replaces it
+finally caught inside the finally
+outer caught continues
+callee caught in a callee of a finally
+then caught still in flight
+try body
+caught from a finally on leave
+loop 402
+faults 11111
+generic 42 text
+struct 14
+unwound 1001 frames to bottom
+filter saw 0 finallies, handler sees 3001
+constructor threw for value
+type initializer: from a type initializer
+type initializer: from a type initializer
+caught by a catch-all
+nested 135 12345
+caught through the old interpreter
+finally after the old frames
+IronIR finally before the old handler
+old frame caught leaves IronIR
+done

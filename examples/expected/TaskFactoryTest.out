@@ -1,0 +1,205 @@
+-- constructors
+default: False True None None
+token: True
+scheduler: True
+options: PreferFairness, LongRunning / ExecuteSynchronously
+TaskFactory<int>: DenyChildAttach / LazyCancellation True True
+Task.Factory options: None True
+Task<int>.Factory is the same instance: True, Task.Factory too: True
+NotOnFaulted: It is invalid to exclude specific continuation kinds for continuations off of multiple tasks. (Parameter 'continuationOptions')
+OnlyOnRanToCompletion: It is invalid to exclude specific continuation kinds for continuations off of multiple tasks. (Parameter 'continuationOptions')
+LongRunning, ExecuteSynchronously: The specified TaskContinuationOptions combined LongRunning and ExecuteSynchronously.  Synchronous continuations should not be long running. (Parameter 'continuationOptions')
+RunContinuationsAsynchronously: Specified argument was out of the range of valid values. (Parameter 'continuationOptions')
+creation 0x1000: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+RunContinuationsAsynchronously creation: RunContinuationsAsynchronously
+-- StartNew
+Action: RanToCompletion, options PreferFairness
+Action, token: RanToCompletion, options PreferFairness
+Action, options: RanToCompletion, options DenyChildAttach
+Action, all: RanToCompletion, options DenyChildAttach
+Action state: RanToCompletion state a, options PreferFairness
+Action state, token: RanToCompletion state b, options PreferFairness
+Action state, options: RanToCompletion state c, options DenyChildAttach
+Action state, all: RanToCompletion state d, options DenyChildAttach
+Func: RanToCompletion = 1, options PreferFairness
+Func, token: RanToCompletion = 2, options PreferFairness
+Func, options: RanToCompletion = 3, options DenyChildAttach
+Func, all: RanToCompletion = 4, options DenyChildAttach
+Func state: RanToCompletion = xe state e, options PreferFairness
+Func state, token: RanToCompletion = xf state f, options PreferFairness
+Func state, options: RanToCompletion = xg state g, options DenyChildAttach
+Func state, all: RanToCompletion = xh state h, options DenyChildAttach
+TaskFactory<string> Func: RanToCompletion = 5, options None
+TaskFactory<string> Func, token: RanToCompletion = 6, options None
+TaskFactory<string> Func, options: RanToCompletion = 7, options LongRunning
+TaskFactory<string> Func, all: RanToCompletion = 8, options DenyChildAttach
+TaskFactory<string> Func state: RanToCompletion = yi state i, options None
+TaskFactory<string> Func state, token: RanToCompletion = yj state j, options None
+TaskFactory<string> Func state, options: RanToCompletion = yk state k, options DenyChildAttach
+TaskFactory<string> Func state, all: RanToCompletion = yl state l, options DenyChildAttach
+StartNew with a canceled token: Canceled, options PreferFairness
+StartNew of a throwing action: Faulted FormatException thrown, options PreferFairness
+StartNew(null): action
+StartNew(scheduler null): scheduler
+StartNew(0x100): creationOptions
+scheduler of a factory without one: Default
+-- FromAsync
+completes synchronously: True
+Action 0: RanToCompletion state s0, options None
+Action 0, options: RanToCompletion state s0, options AttachedToParent
+Action 1: RanToCompletion state s1, options None
+Action 1, options: RanToCompletion state s1, options None
+Action 2: RanToCompletion state s2, options None
+Action 2, options: RanToCompletion state s2, options None
+Action 3: RanToCompletion state s3, options None
+Action 3, options: RanToCompletion state s3, options None
+end actions ran: [0 args][0 args][1 arg 1][1 arg 1][2 args 1b][2 args 1b][3 args 1bc][3 args 1bc]
+Func 0: RanToCompletion = 0 args state t0, options None
+Func 0, options: RanToCompletion = 0 args state t0, options None
+Func 1: RanToCompletion = 1 arg 2 state t1, options None
+Func 1, options: RanToCompletion = 1 arg 2 state t1, options None
+Func 2: RanToCompletion = 2 args 2c state t2, options None
+Func 2, options: RanToCompletion = 2 args 2c state t2, options None
+Func 3: RanToCompletion = 3 args 2cd state t3, options None
+Func 3, options: RanToCompletion = 3 args 2cd state t3, options None
+TaskFactory<string> 0: RanToCompletion = 0 args state u0, options None
+TaskFactory<string> 0, options: RanToCompletion = 0 args state u0, options None
+TaskFactory<string> 1: RanToCompletion = 1 arg 3 state u1, options None
+TaskFactory<string> 1, options: RanToCompletion = 1 arg 3 state u1, options None
+TaskFactory<string> 2: RanToCompletion = 2 args 3d state u2, options None
+TaskFactory<string> 2, options: RanToCompletion = 2 args 3d state u2, options None
+TaskFactory<string> 3: RanToCompletion = 3 args 3de state u3, options None
+TaskFactory<string> 3, options: RanToCompletion = 3 args 3de state u3, options None
+End throws: Faulted InvalidOperationException end failed, options None
+End throws OperationCanceledException: Canceled, options None
+IAsyncResult, Action: RanToCompletion, options None
+IAsyncResult, Action, options: RanToCompletion, options None
+IAsyncResult, Action, scheduler: RanToCompletion, options None
+end actions ran: [0 args][0 args][0 args]
+IAsyncResult, Func: RanToCompletion = 0 args, options None
+IAsyncResult, Func, options: RanToCompletion = 0 args, options None
+IAsyncResult, Func, scheduler: RanToCompletion = 0 args, options None
+TaskFactory<string> IAsyncResult: RanToCompletion = 0 args, options None
+TaskFactory<string> IAsyncResult, options: RanToCompletion = 0 args, options None
+TaskFactory<string> IAsyncResult, scheduler: RanToCompletion = 0 args, options None
+completes synchronously: False
+Action 0: RanToCompletion state s0, options None
+Action 0, options: RanToCompletion state s0, options AttachedToParent
+Action 1: RanToCompletion state s1, options None
+Action 1, options: RanToCompletion state s1, options None
+Action 2: RanToCompletion state s2, options None
+Action 2, options: RanToCompletion state s2, options None
+Action 3: RanToCompletion state s3, options None
+Action 3, options: RanToCompletion state s3, options None
+end actions ran: [0 args][0 args][1 arg 1][1 arg 1][2 args 1b][2 args 1b][3 args 1bc][3 args 1bc]
+Func 0: RanToCompletion = 0 args state t0, options None
+Func 0, options: RanToCompletion = 0 args state t0, options None
+Func 1: RanToCompletion = 1 arg 2 state t1, options None
+Func 1, options: RanToCompletion = 1 arg 2 state t1, options None
+Func 2: RanToCompletion = 2 args 2c state t2, options None
+Func 2, options: RanToCompletion = 2 args 2c state t2, options None
+Func 3: RanToCompletion = 3 args 2cd state t3, options None
+Func 3, options: RanToCompletion = 3 args 2cd state t3, options None
+TaskFactory<string> 0: RanToCompletion = 0 args state u0, options None
+TaskFactory<string> 0, options: RanToCompletion = 0 args state u0, options None
+TaskFactory<string> 1: RanToCompletion = 1 arg 3 state u1, options None
+TaskFactory<string> 1, options: RanToCompletion = 1 arg 3 state u1, options None
+TaskFactory<string> 2: RanToCompletion = 2 args 3d state u2, options None
+TaskFactory<string> 2, options: RanToCompletion = 2 args 3d state u2, options None
+TaskFactory<string> 3: RanToCompletion = 3 args 3de state u3, options None
+TaskFactory<string> 3, options: RanToCompletion = 3 args 3de state u3, options None
+End throws: Faulted InvalidOperationException end failed, options None
+End throws OperationCanceledException: Canceled, options None
+IAsyncResult, Action: RanToCompletion, options None
+IAsyncResult, Action, options: RanToCompletion, options None
+IAsyncResult, Action, scheduler: RanToCompletion, options None
+end actions ran: [0 args][0 args][0 args]
+IAsyncResult, Func: RanToCompletion = 0 args, options None
+IAsyncResult, Func, options: RanToCompletion = 0 args, options None
+IAsyncResult, Func, scheduler: RanToCompletion = 0 args, options None
+TaskFactory<string> IAsyncResult: RanToCompletion = 0 args, options None
+TaskFactory<string> IAsyncResult, options: RanToCompletion = 0 args, options None
+TaskFactory<string> IAsyncResult, scheduler: RanToCompletion = 0 args, options None
+Begin throws: begin failed
+Begin/End LongRunning: It is invalid to specify TaskCreationOptions.LongRunning in calls to FromAsync. (Parameter 'creationOptions')
+IAsyncResult LongRunning: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+Begin/End PreferFairness: It is invalid to specify TaskCreationOptions.PreferFairness in calls to FromAsync. (Parameter 'creationOptions')
+IAsyncResult PreferFairness: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+Begin/End RunContinuationsAsynchronously: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+IAsyncResult RunContinuationsAsynchronously: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+Begin/End DenyChildAttach: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+IAsyncResult DenyChildAttach: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+Begin/End HideScheduler: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+IAsyncResult HideScheduler: Specified argument was out of the range of valid values. (Parameter 'creationOptions')
+null end: endMethod
+null end, 1 arg: endFunction
+null begin: beginMethod
+null IAsyncResult: asyncResult
+null scheduler: scheduler
+-- ContinueWhenAll and ContinueWhenAny
+All Action: RanToCompletion state System.Action`1[System.Threading.Tasks.Task[]], options None
+All Action, token: RanToCompletion state System.Action`1[System.Threading.Tasks.Task[]], options None
+All Action, options: RanToCompletion state System.Action`1[System.Threading.Tasks.Task[]], options None
+All Action, all: RanToCompletion state System.Action`1[System.Threading.Tasks.Task[]], options None
+All Action<T>: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32][]], options None
+All Action<T>, token: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32][]], options None
+All Action<T>, options: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32][]], options None
+All Action<T>, all: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32][]], options None
+All Func: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+All Func, token: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+All Func, options: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+All Func, all: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+All Func<T>: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+All Func<T>, token: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+All Func<T>, options: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+All Func<T>, all: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+TaskFactory<string> All: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+TaskFactory<string> All, token: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+TaskFactory<string> All, options: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+TaskFactory<string> All, all: RanToCompletion = all 3 Faulted state System.Func`2[System.Threading.Tasks.Task[],System.String], options None
+TaskFactory<string> All<T>: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+TaskFactory<string> All<T>, token: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+TaskFactory<string> All<T>, options: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+TaskFactory<string> All<T>, all: RanToCompletion = sum 6 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32][],System.String], options None
+Any Action: RanToCompletion state System.Action`1[System.Threading.Tasks.Task], options None
+Any Action, token: RanToCompletion state System.Action`1[System.Threading.Tasks.Task], options None
+Any Action, options: RanToCompletion state System.Action`1[System.Threading.Tasks.Task], options None
+Any Action, all: RanToCompletion state System.Action`1[System.Threading.Tasks.Task], options None
+Any Action<T>: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32]], options None
+Any Action<T>, token: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32]], options None
+Any Action<T>, options: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32]], options None
+Any Action<T>, all: RanToCompletion state System.Action`1[System.Threading.Tasks.Task`1[System.Int32]], options None
+Any Func: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+Any Func, token: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+Any Func, options: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+Any Func, all: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+Any Func<T>: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+Any Func<T>, token: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+Any Func<T>, options: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+Any Func<T>, all: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+TaskFactory<string> Any: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+TaskFactory<string> Any, token: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+TaskFactory<string> Any, options: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+TaskFactory<string> Any, all: RanToCompletion = first RanToCompletion state System.Func`2[System.Threading.Tasks.Task,System.String], options None
+TaskFactory<string> Any<T>: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+TaskFactory<string> Any<T>, token: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+TaskFactory<string> Any<T>, options: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+TaskFactory<string> Any<T>, all: RanToCompletion = first 9 state System.Func`2[System.Threading.Tasks.Task`1[System.Int32],System.String], options None
+ContinueWhenAll before the last task: WaitingForActivation
+ContinueWhenAll ran after the last task
+then: RanToCompletion
+All with a canceled token: Canceled, options None
+Any with a canceled token: Canceled, options None
+All with a canceled token, LazyCancellation: Canceled state System.Action`1[System.Threading.Tasks.Task[]], options None
+ArgumentNullException tasks: Value cannot be null. (Parameter 'tasks')
+ArgumentException tasks: The tasks argument contains no tasks. (Parameter 'tasks')
+ArgumentException tasks: The tasks argument included a null value. (Parameter 'tasks')
+ArgumentNullException continuationAction: Value cannot be null. (Parameter 'continuationAction')
+ArgumentOutOfRangeException continuationOptions: It is invalid to exclude specific continuation kinds for continuations off of multiple tasks. (Parameter 'continuationOptions')
+ArgumentNullException scheduler: Value cannot be null. (Parameter 'scheduler')
+ArgumentNullException tasks: Value cannot be null. (Parameter 'tasks')
+ArgumentException tasks: The tasks argument contains no tasks. (Parameter 'tasks')
+ArgumentException tasks: The tasks argument included a null value. (Parameter 'tasks')
+ArgumentNullException continuationAction: Value cannot be null. (Parameter 'continuationAction')
+ArgumentOutOfRangeException continuationOptions: It is invalid to exclude specific continuation kinds for continuations off of multiple tasks. (Parameter 'continuationOptions')
+ArgumentException tasks: The tasks argument contains no tasks. (Parameter 'tasks')

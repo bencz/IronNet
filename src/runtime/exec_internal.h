@@ -64,6 +64,10 @@ void iron_ir_enumerate_roots(iron_thread_context_t *thread, const iron_gc_root_v
 #define IRON_EXEC_SUFFICIENT_CALLS 32u
 #define IRON_EXEC_GUARD_CALLS 8u
 
+/* Ends the process with .NET's "Stack overflow." when the native stack of thread is below its limit (its stack's low
+ * bound plus a reserve), as every managed call made in C does; returns the current native stack address. */
+uintptr_t iron_exec_check_native_stack(iron_thread_context_t *thread);
+
 /* Whether IronIR frames can take bytes more of frame stack above the thread's innermost IronIR frame (the whole stack
  * when it has none) before reaching the thread's frame-stack limit; linear in the chunks above that frame. */
 iron_bool iron_ir_stack_sufficient(const iron_thread_context_t *thread, iron_size bytes);

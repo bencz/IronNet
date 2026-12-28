@@ -113,6 +113,9 @@ add_custom_target(iron_managed ALL DEPENDS "${IRON_CORLIB}" ${iron_example_outpu
 set(IRON_IR_ONLY_EXAMPLES
     # Deep recursion (100,000 frames): the old interpreter recurses in C and overflows the native stack first.
     IrCallTest
+    # Two-pass exception dispatch: the old interpreter runs an outer filter after the inner finally blocks, and cannot
+    # resolve the catch type of a generic method.
+    IrExceptionTest
 )
 set(IRON_KNOWN_FAILING_EXAMPLES)
 set(IRON_KNOWN_FAILING_STRESS_EXAMPLES)

@@ -1,0 +1,103 @@
+-- identity and options
+ids positive, distinct and stable: True
+CompletedTask: RanToCompletion, same instance True, options None
+CurrentId inside Task.Run is its Id: True
+Task.Run options: DenyChildAttach
+options kept: PreferFairness, LongRunning
+AsyncState: state, True
+TaskCompletionSource state: tcs, options RunContinuationsAsynchronously
+WhenAll hides its state: True
+FromResult status: RanToCompletion, Delay(0) is CompletedTask: True
+FromResult(true) cached: True, FromResult(5) cached: True, FromResult(50) new: True
+FromResult<string>(null) cached: True
+-- IAsyncResult and Dispose
+CompletedSynchronously: False, AsyncState null: True
+handle before completion: False
+handle completes: True, IsCompleted True
+same handle: True
+handle of a completed task: True
+AsyncWaitHandle after Dispose: ObjectDisposedException: The task has been disposed.
+Status after Dispose: RanToCompletion
+CompletedTask after Dispose: True
+Dispose of a pending task: InvalidOperationException: A task may only be disposed if it is in a completion state (RanToCompletion, Faulted or Canceled).
+Dispose of a created task: InvalidOperationException: A task may only be disposed if it is in a completion state (RanToCompletion, Faulted or Canceled).
+-- Start and RunSynchronously
+Start a promise: InvalidOperationException: Start may not be called on a promise-style task.
+RunSynchronously a promise: InvalidOperationException: RunSynchronously may not be called on a task not bound to a delegate, such as the task returned from an asynchronous method.
+Start a continuation: InvalidOperationException: Start may not be called on a continuation task.
+RunSynchronously a continuation: InvalidOperationException: RunSynchronously may not be called on a continuation task.
+Start a completed task: InvalidOperationException: Start may not be called on a task that has completed.
+RunSynchronously a completed task: InvalidOperationException: RunSynchronously may not be called on a task that has already completed.
+RunSynchronously a started task: InvalidOperationException: RunSynchronously may not be called on a task that has already completed.
+Start after RunSynchronously: InvalidOperationException: Start may not be called on a task that has completed.
+RunSynchronously of a throwing task: Faulted bad
+Task(null Action): ArgumentNullException: Value cannot be null. (Parameter 'action') [action]
+Task(null Action<object>): ArgumentNullException: Value cannot be null. (Parameter 'action') [action]
+Task<int>(null Func): ArgumentNullException: Value cannot be null. (Parameter 'action') [action]
+Task<int>(null Func<object>): ArgumentNullException: Value cannot be null. (Parameter 'action') [action]
+Task(bad options): ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'creationOptions') [creationOptions]
+TaskCompletionSource(bad options): ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'creationOptions') [creationOptions]
+TaskCompletionSource(DenyChildAttach): ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'creationOptions') [creationOptions]
+-- WaitAll and WaitAny
+WaitAll exceptions in task order: FormatException, TaskCanceledException, InvalidOperationException
+WaitAll with a canceled task: 1 TaskCanceledException
+WaitAll with a canceled token: OperationCanceledException: The operation was canceled.
+WaitAll timeout: False
+WaitAll empty: True
+WaitAll null element: ArgumentException: The tasks array included at least one null element. (Parameter 'tasks') [tasks]
+WaitAll null: ArgumentNullException: Value cannot be null. (Parameter 'tasks') [tasks]
+WaitAll bad timeout: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'millisecondsTimeout') [millisecondsTimeout]
+WaitAll bad TimeSpan: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'timeout') [timeout]
+WaitAny first completed index: 1
+WaitAny timeout: -1
+WaitAny empty: -1
+WaitAny later: 1
+WaitAny null element: ArgumentException: The tasks array included at least one null element. (Parameter 'tasks') [tasks]
+WaitAny null: ArgumentNullException: Value cannot be null. (Parameter 'tasks') [tasks]
+WaitAny canceled token: OperationCanceledException: The operation was canceled.
+WaitAny bad TimeSpan: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'timeout') [timeout]
+Wait bad timeout: ArgumentOutOfRangeException: Specified argument was out of the range of valid values. (Parameter 'millisecondsTimeout') [millisecondsTimeout]
+Wait of a faulted task: AggregateException: One or more errors occurred. (first)
+Wait of a canceled task: AggregateException: One or more errors occurred. (A task was canceled.)
+Wait with a canceled token: OperationCanceledException: The operation was canceled.
+Wait with a canceled token on a completed task: True
+-- WhenAll, WhenAny, Unwrap and Run
+WhenAll exceptions in completion order: first, second
+WhenAll<int> exceptions in task order: third, fourth
+WhenAll of one task returns it: True, of a List: True
+WhenAll of none: True, WhenAll<int> of none: 0
+WhenAll with a canceled task: Canceled
+WhenAll null element: ArgumentException: The tasks argument included a null value. (Parameter 'tasks') [tasks]
+WhenAll<int> null element: ArgumentException: The tasks argument included a null value. (Parameter 'tasks') [tasks]
+WhenAll null: ArgumentNullException: Value cannot be null. (Parameter 'tasks') [tasks]
+WhenAll IEnumerable null: ArgumentNullException: Value cannot be null. (Parameter 'tasks') [tasks]
+WhenAny of a completed task: RanToCompletion True
+WhenAny pending: WaitingForActivation
+WhenAny completes with the faulted task: RanToCompletion True
+WhenAny of three: RanToCompletion
+WhenAny empty: ArgumentException: The tasks argument contains no tasks. (Parameter 'tasks') [tasks]
+WhenAny null element: ArgumentNullException: Value cannot be null. (Parameter 'task2') [task2]
+WhenAny null: ArgumentNullException: Value cannot be null. (Parameter 'tasks') [tasks]
+WhenAny empty list: ArgumentException: The tasks argument contains no tasks. (Parameter 'tasks') [tasks]
+Unwrap of a completed outer task returns the inner one: True
+Unwrap of a null inner task: Canceled
+Unwrap waits for the inner task: WaitingForActivation
+then: 12
+Unwrap of a faulted outer task: Faulted
+Unwrap(null): ArgumentNullException: Value cannot be null. (Parameter 'task') [task]
+Run(Func<Task>) whose function throws OperationCanceledException: Canceled
+Run(Func<Task<int>>) whose inner task faults with OperationCanceledException: Faulted
+Run(Func<Task<int>>): 21
+Run(Func<Task>) of a null task: Canceled
+Run with a canceled token: Canceled
+-- TaskCompletionSource
+SetResult twice: InvalidOperationException: An attempt was made to transition a task to a final state when it had already completed.
+SetException after completion: InvalidOperationException: An attempt was made to transition a task to a final state when it had already completed.
+SetCanceled after completion: InvalidOperationException: An attempt was made to transition a task to a final state when it had already completed.
+TrySetResult after completion: False
+TrySetException(null): ArgumentNullException: Value cannot be null. (Parameter 'exception') [exception]
+TrySetException(null list): ArgumentNullException: Value cannot be null. (Parameter 'exceptions') [exceptions]
+TrySetException(empty): ArgumentException: The exceptions collection was empty. (Parameter 'exceptions') [exceptions]
+TrySetException(null element): ArgumentException: The exceptions collection included at least one null element. (Parameter 'exceptions') [exceptions]
+SetException(list): 2
+SetCanceled(token): token kept True, task True

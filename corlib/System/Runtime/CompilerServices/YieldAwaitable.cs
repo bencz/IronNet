@@ -27,8 +27,7 @@ namespace System.Runtime.CompilerServices
 
                 // As in .NET's YieldAwaiter, only the thread-pool path flows the ExecutionContext: a continuation posted to
                 // a SynchronizationContext runs without it.
-                SynchronizationContext current = SynchronizationContext.Current;
-                bool posted = current != null && current.GetType() != typeof(SynchronizationContext);
+                bool posted = AsyncContinuation.CurrentCapturableContext() != null;
                 new AsyncContinuation(continuation, true, !posted).Schedule();
             }
 
