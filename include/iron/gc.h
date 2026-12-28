@@ -20,8 +20,9 @@
  * reads it; other code uses the accessors below (iron_gc_get_type, iron_gc_get_size, iron_gc_get_sync_block).
  * - type: the exact type; NULL only in a free cell of the heap, whose sync word then links the next free cell.
  * - sync: IRON_GC_SYNC_NO_FINALIZE (GC.SuppressFinalize) in bit 0, and the object's monitor (monitor.c), or 0 before
- *   the object is first locked, in the other bits. A monitor is allocated, so its address is even. Read and written
- *   under the execution lock. */
+ *   the object is first locked, in the other bits. monitor.c allocates monitors aligned so that their address leaves
+ *   the flag bits clear, and iron_gc_set_sync_block refuses one that does not. Read and written under the execution
+ *   lock. */
 typedef struct iron_gc_header {
     iron_runtime_type_t *type;
     uintptr_t sync;
@@ -49,11 +50,18 @@ static inline void *iron_gc_get_sync_block(const void *obj)
     return (void *)(IRON_GC_HEADER(obj)->sync & ~IRON_GC_SYNC_FLAGS);
 }
 
-static inline void iron_gc_set_sync_block(void *obj, void *monitor)
+/* Stores monitor (or NULL) as the monitor of obj, keeping the flags. IRON_FALSE, storing nothing, when the address of
+ * monitor has a flag bit set: monitors are allocated aligned to at least IRON_GC_SYNC_FLAGS + 1 bytes, and an
+ * allocator that ignores the alignment it is asked for gets the monitor refused rather than the flags corrupted. */
+static inline iron_bool iron_gc_set_sync_block(void *obj, void *monitor)
 {
     iron_gc_header_t *header = IRON_GC_HEADER(obj);
 
+    if (((uintptr_t)monitor & IRON_GC_SYNC_FLAGS) != 0) {
+        return IRON_FALSE;
+    }
     header->sync = (uintptr_t)monitor | (header->sync & IRON_GC_SYNC_FLAGS);
+    return IRON_TRUE;
 }
 
 /* ============================================================================
@@ -328,9 +336,6 @@ IRON_API void iron_gc_write_barrier_value(void *obj, void *field_addr,
 /* ============================================================================
  * Root Scanning
  * ============================================================================ */
-
-/* Marks obj and everything it reaches (called during collection) */
-IRON_API void iron_gc_mark(iron_gc_t *gc, void *obj);
 
 /* Builds the collector's descriptor of type (its reference slots) with the domain's allocator once its layout is final,
  * and those of the value types it contains; succeeds without building while the layout is provisional (the collector

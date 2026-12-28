@@ -85,6 +85,10 @@ _Static_assert(sizeof(iron_gc_header_t) % 8 == 0, "object payloads must start 8-
   of 4 + 2 x length and the instance size; for anything else, the instance size. So an object is never allocated
   before its type's layout is final (`iron_type_layout_is_final`, `layout.c`): `gc_alloc_object` computes it, and
   refuses the allocation when it is still provisional, as a later layout could make the object larger than its cell.
+  A layout computed again after the types it waited for have loaded is final; only a type in the middle of its own
+  load stays provisional, and the loader allocates no objects and runs no managed code, so only an embedder can pass
+  one. That refusal, and a layout that fails for a reason other than memory, do not set `allocation_failed`, which
+  stays the out-of-memory report (section 7).
   A request above the instance size gets a cell that large (the old interpreter's `newobj` passes an instance size it
   read before the layout became final, which can be the provisional, larger one); the object's size is still the
   type's.
@@ -108,11 +112,13 @@ _Static_assert(sizeof(iron_gc_header_t) % 8 == 0, "object payloads must start 8-
 Implemented (step 5c).
 
 - Bit 0 is the `NO_FINALIZE` flag (`IRON_GC_SYNC_NO_FINALIZE`, `GC.SuppressFinalize`, section 8); the other bits hold
-  the object's monitor (`iron_object_monitor_t *`), or 0 before the object is first locked. A monitor comes from
-  `iron_alloc`, whose system allocator (`src/core/memory.c`) returns `malloc` memory, aligned for every object type
-  and so at least 2-aligned on every target (m68k aligns 32-bit values to 2): bit 0 of its address is always free.
-  Bits 1 and 2 are reserved for the states below; using them needs monitors allocated 8-aligned by an allocator that
-  honors the alignment it is asked for, which the system allocator does not check today.
+  the object's monitor (`iron_object_monitor_t *`), or 0 before the object is first locked. `monitor.c` allocates a
+  monitor with `iron_alloc_aligned` at the alignment of its type, which holds pointers and so is at least 2 on every
+  target (m68k aligns 32-bit values to 2), and a `_Static_assert` checks that this alignment leaves the flag bits
+  clear. An embedder's allocator may ignore the alignment it is asked for: `iron_gc_set_sync_block` then refuses the
+  monitor (it returns `IRON_FALSE` and stores nothing), and `Monitor.Enter` fails as when a monitor cannot be
+  allocated, instead of the monitor pointer overwriting `NO_FINALIZE`. Bits 1 and 2 are reserved for the states below;
+  using them needs monitors allocated 8-aligned.
 - `iron_gc_set_sync_block` keeps the flag bits and `iron_gc_get_sync_block` masks them. Updates happen under the
   execution lock (a monitor is attached under `thread_lock` as well); when that lock goes away (roadmap Stage 4) they
   become compare-and-swap loops on the pointer-sized word, which every target has (no 64-bit atomics are needed on
@@ -281,11 +287,12 @@ the payload, rounded up to the class size.
 - Implemented (steps 5b.1 and 5c): the build has the tables of its pointer width (`iron_gc_class_sizes` and
   `iron_gc_size_classes`); a block descriptor keeps the class, cell size, reciprocal, cell count, the count of cells
   handed out from its start (the bump position), the free list, and its mark bits. The bits of a chunk's 16 blocks
-  are one allocation of 8 KiB (64 KiB / 16 bytes, the smallest cell of either table, per block), made when the chunk
-  first holds cells and kept with its descriptor until its arena is released; a chunk that cannot get them is not
-  used for cells. Spans and large objects have one mark bit each (section 4.6). Marks are clear between collections:
-  the marker sets them (`iron_gc_heap_mark`, one chunk-map lookup that validates and marks) and the sweep clears them.
-  There is no thread ownership yet (section 4.5).
+  are one allocation, sized for the cells of the first class (`IRON_GC_MIN_CELL_SIZE`, which the class table starts
+  with): 5,504 bytes on 64-bit targets (2,730 cells of 24 bytes, 43 words per block), 8 KiB on 32-bit ones (4,096 of
+  16 bytes). It is made when the chunk first holds cells and kept with its descriptor until its arena is released; a
+  chunk that cannot get it is not used for cells. Spans and large objects have one mark bit each (section 4.6). Marks
+  are clear between collections: the marker sets them (`iron_gc_heap_mark`, one chunk-map lookup that validates and
+  marks) and the sweep clears them. There is no thread ownership yet (section 4.5).
 - `iron_gc_heap_alloc` takes a cell from the class's current block (its free list, else its next cell never handed out);
   making another block current (`heap_next_block`) and allocating spans (`iron_gc_heap_alloc_span`) are kept out of
   line with `IRON_NOINLINE` (`iron/compiler.h`), so link-time inlining does not grow the allocation path with them.

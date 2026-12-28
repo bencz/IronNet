@@ -122,6 +122,8 @@ Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.m
 steps 1 to 4, 5a, 5b and 5c implemented), which also gives the migration order.
 
 1. Two-word object header (method table, sync word with thin lock, hash or monitor index); precomputed GC descriptors.
+   The two-word header (type and a sync word holding the monitor and the `NO_FINALIZE` flag) and the GC descriptors
+   are implemented; the thin lock and the hash code in the sync word are not.
 2. Size-class heap in aligned chunks, thread-local allocation, O(1) address-to-object lookup, large-object space,
    explicit mark stack, lazy sweep, adaptive pacing, catchable `OutOfMemoryException`.
 3. Precise roots from the Stage 2 frame maps; statics registry; handle table with `GCHandle`, `WeakReference`,

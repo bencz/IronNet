@@ -10,7 +10,7 @@
  * second table gives the smallest class whose cells hold size bytes, indexed by size / IRON_GC_GRANULE rounded up. */
 #if UINTPTR_MAX > UINT32_MAX
 const iron_u16 iron_gc_class_sizes[IRON_GC_CLASS_COUNT + 1] = {
-    0, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160,
+    0, IRON_GC_MIN_CELL_SIZE, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160,
     192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1280,
     1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
 };
@@ -52,7 +52,7 @@ const iron_u8 iron_gc_size_classes[IRON_GC_SMALL_LIMIT / IRON_GC_GRANULE + 1] = 
 };
 #else
 const iron_u16 iron_gc_class_sizes[IRON_GC_CLASS_COUNT + 1] = {
-    0, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128,
+    0, IRON_GC_MIN_CELL_SIZE, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128,
     160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
     1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192
 };

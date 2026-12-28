@@ -18,6 +18,9 @@ typedef struct iron_object_monitor {
     iron_u32 waiters;
 } iron_object_monitor_t;
 
+/* The address of a monitor leaves the flag bits of the object header's sync word clear (iron_gc_set_sync_block). */
+_Static_assert((_Alignof(iron_object_monitor_t) & IRON_GC_SYNC_FLAGS) == 0, "a monitor's alignment must clear the sync flags");
+
 static iron_u32 remaining_timeout(iron_u64 deadline)
 {
     iron_u64 now;
@@ -42,14 +45,14 @@ static void destroy_monitor(iron_exec_context_t *ctx, iron_object_monitor_t *mon
 
 /* Stores a new monitor for obj, under thread_lock. A type descriptor used as its System.Type object has no object
  * header, so its monitor is a field of the descriptor, and the type joins the domain's monitored_types so the
- * monitor is destroyed with the context (review/gc-memory.md H10). IRON_FALSE when that list cannot grow. */
+ * monitor is destroyed with the context (review/gc-memory.md H10). IRON_FALSE when that list cannot grow, or when the
+ * allocator ignored the monitor's alignment (iron_gc_set_sync_block). */
 static iron_bool attach_monitor(iron_exec_context_t *ctx, void *obj, iron_bool is_type, iron_object_monitor_t *monitor)
 {
     iron_domain_t *domain = ctx->domain;
 
     if (!is_type) {
-        iron_gc_set_sync_block(obj, monitor);
-        return IRON_TRUE;
+        return iron_gc_set_sync_block(obj, monitor);
     }
     if (!IRON_RESULT_OK(iron_domain_reserve_type_list(domain, &domain->monitored_types, domain->monitored_type_count,
                                                       &domain->monitored_type_capacity))) {
@@ -74,7 +77,7 @@ static iron_object_monitor_t *get_object_monitor(iron_exec_context_t *ctx, void 
     iron_mutex_lock((iron_mutex_t *)ctx->thread_lock);
     monitor = (iron_object_monitor_t *)(is_type ? ((iron_runtime_type_t *)obj)->monitor : iron_gc_get_sync_block(obj));
     if (!monitor && create) {
-        monitor = (iron_object_monitor_t *)iron_alloc(ctx->allocator, sizeof(*monitor));
+        monitor = (iron_object_monitor_t *)iron_alloc_aligned(ctx->allocator, sizeof(*monitor), _Alignof(iron_object_monitor_t));
         if (monitor) {
             memset(monitor, 0, sizeof(*monitor));
             result = iron_mutex_init(&monitor->mutex);

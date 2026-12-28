@@ -8,6 +8,10 @@
 
 #include "iron/gc.h"
 
+/* gc.c, in a collection only: marks obj and everything it reaches. Outside a collection a mark would outlive it, and
+ * the next collection would not trace the children of obj. */
+void iron_gc_mark(iron_gc_t *gc, void *obj);
+
 /* gc.c: whether object is a managed object the running collection has not marked (so far). IRON_FALSE for anything
  * that is not a heap object (a type descriptor), which no collection frees. */
 iron_bool iron_gc_object_is_unmarked(const iron_gc_t *gc, const void *object);

@@ -25,12 +25,15 @@
 #define IRON_GC_SMALL_LIMIT 8192u
 
 /* Cell sizes are multiples of the granule. Size classes: 34 on 64-bit targets, 35 on 32-bit ones, which also have
- * 16-byte cells; the tables of the build's pointer width are in size_classes.c. */
+ * 16-byte cells; the tables of the build's pointer width are in size_classes.c, whose first class is
+ * IRON_GC_MIN_CELL_SIZE (the size of the side mark bitmaps follows from it). */
 #define IRON_GC_GRANULE 8u
 #if UINTPTR_MAX > UINT32_MAX
 #define IRON_GC_CLASS_COUNT 34u
+#define IRON_GC_MIN_CELL_SIZE 24u
 #else
 #define IRON_GC_CLASS_COUNT 35u
+#define IRON_GC_MIN_CELL_SIZE 16u
 #endif
 
 extern const iron_u16 iron_gc_class_sizes[IRON_GC_CLASS_COUNT + 1];

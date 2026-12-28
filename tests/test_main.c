@@ -1245,7 +1245,9 @@ TEST(gc_heap_span_first_fit)
     iron_domain_t *domain;
     test_blobs_t blobs;
     iron_gc_handle_t *kept[5];
+    iron_gc_handle_t *chunk_kept[18];
     iron_u8 *spans[10];
+    iron_u8 *chunk_spans[18];
     iron_size i;
 
     memset(&domain_config, 0, sizeof(domain_config));
@@ -1272,6 +1274,33 @@ TEST(gc_heap_span_first_fit)
     ASSERT(test_blob_alloc(&blobs, 11 * page - header) == spans[9] + 15 * page);
     for (i = 0; i < 5; i++) {
         iron_gc_handle_free(&ctx->gc, kept[i]);
+    }
+    iron_exec_destroy(ctx);
+
+    /* Three paged chunks of six 40-page spans each (240 of 256 pages). After a collection chunk A has one free span
+     * and its 16-page tail, chunk B two adjacent free spans, chunk C its tail only. A 60-page span skips A by its
+     * longest free run (40 pages) and lands at B's hole, whichever order the chunks are searched in; a 30-page span
+     * takes A's hole; a 20-page one skips A (10 and 16 pages left) and C (16) and lands after the first in B. */
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    blobs.ctx = ctx;
+    for (i = 0; i < 18; i++) {
+        chunk_spans[i] = (iron_u8 *)test_blob_alloc(&blobs, 40 * page - header);
+        ASSERT(chunk_spans[i] != NULL);
+        ASSERT(i % 6 == 0 || chunk_spans[i] == chunk_spans[i - 1] + 40 * page);
+        chunk_kept[i] = NULL;
+        if (i != 1 && i != 7 && i != 8) {
+            chunk_kept[i] = iron_gc_handle_alloc(&ctx->gc, chunk_spans[i], IRON_GC_HANDLE_NORMAL);
+            ASSERT(chunk_kept[i] != NULL);
+        }
+    }
+    iron_gc_collect(&ctx->gc);
+    ASSERT(test_blob_alloc(&blobs, 60 * page - header) == chunk_spans[7]);
+    ASSERT(test_blob_alloc(&blobs, 30 * page - header) == chunk_spans[1]);
+    ASSERT(test_blob_alloc(&blobs, 20 * page - header) == chunk_spans[7] + 60 * page);
+    for (i = 0; i < 18; i++) {
+        if (chunk_kept[i]) {
+            iron_gc_handle_free(&ctx->gc, chunk_kept[i]);
+        }
     }
 
     iron_exec_destroy(ctx);
@@ -1373,9 +1402,135 @@ TEST(gc_heap_retries_after_collecting)
     iron_domain_destroy(domain);
 }
 
+/* An allocator that forwards to inner and records the blocks it hands out and gets back, up to 16 of each. */
+typedef struct test_recording_allocator {
+    iron_allocator_t base;
+    iron_allocator_t *inner;
+    void *allocated[16];
+    void *freed[16];
+    iron_u32 allocations;
+    iron_u32 frees;
+} test_recording_allocator_t;
+
+static void *test_recording_alloc(iron_allocator_t *self, iron_size size, iron_size align)
+{
+    test_recording_allocator_t *allocator = (test_recording_allocator_t *)self;
+    void *block = allocator->inner->vt->alloc(allocator->inner, size, align);
+
+    if (block && allocator->allocations < 16) {
+        allocator->allocated[allocator->allocations] = block;
+    }
+    allocator->allocations++;
+    return block;
+}
+
+static void *test_recording_realloc(iron_allocator_t *self, void *ptr, iron_size old_size, iron_size new_size, iron_size align)
+{
+    test_recording_allocator_t *allocator = (test_recording_allocator_t *)self;
+
+    return allocator->inner->vt->realloc(allocator->inner, ptr, old_size, new_size, align);
+}
+
+static void test_recording_free(iron_allocator_t *self, void *ptr, iron_size size)
+{
+    test_recording_allocator_t *allocator = (test_recording_allocator_t *)self;
+
+    if (allocator->frees < 16) {
+        allocator->freed[allocator->frees] = ptr;
+    }
+    allocator->frees++;
+    allocator->inner->vt->free(allocator->inner, ptr, size);
+}
+
+static const iron_allocator_vtable_t test_recording_vtable = {
+    test_recording_alloc, test_recording_realloc, test_recording_free, test_failing_reset, test_failing_reset
+};
+
+/* Real monitors in the sync word next to NO_FINALIZE (design/gc.md section 3.2): the sweep destroys the monitor of a
+ * dead object whose NO_FINALIZE flag is set, once, through the flag-free pointer, and only that one; a live object keeps
+ * its monitor and its flag, and the monitor still works after the collection. Monitors are aligned to clear the flag. */
+TEST(gc_sweep_destroys_monitors)
+{
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    test_blobs_t blobs;
+    test_recording_allocator_t recording;
+    iron_gc_handle_t *kept;
+    void *dead;
+    void *live;
+    void *bare;
+    void *dead_monitor;
+    void *live_monitor;
+    iron_bool entered;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-monitors";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    memset(&blobs, 0, sizeof(blobs));
+    blobs.ctx = ctx;
+    memset(&recording, 0, sizeof(recording));
+    recording.base.vt = &test_recording_vtable;
+    recording.inner = ctx->allocator;
+    ctx->allocator = &recording.base;
+
+    dead = test_blob_alloc(&blobs, 40);
+    live = test_blob_alloc(&blobs, 40);
+    bare = test_blob_alloc(&blobs, 40);
+    ASSERT(dead && live && bare);
+    kept = iron_gc_handle_alloc(&ctx->gc, live, IRON_GC_HANDLE_NORMAL);
+    ASSERT(kept != NULL);
+    iron_gc_suppress_finalize(dead);
+    iron_gc_suppress_finalize(live);
+    iron_gc_suppress_finalize(bare);
+
+    ASSERT(IRON_RESULT_OK(iron_monitor_enter(ctx, dead)));
+    ASSERT(IRON_RESULT_OK(iron_monitor_exit(ctx, dead)));
+    ASSERT_EQ(recording.allocations, 1u);
+    dead_monitor = iron_gc_get_sync_block(dead);
+    ASSERT(dead_monitor == recording.allocated[0]);
+    ASSERT(IRON_RESULT_OK(iron_monitor_enter(ctx, live)));
+    ASSERT_EQ(recording.allocations, 2u);
+    live_monitor = iron_gc_get_sync_block(live);
+    ASSERT(live_monitor == recording.allocated[1]);
+    ASSERT(((uintptr_t)dead_monitor & IRON_GC_SYNC_FLAGS) == 0 && ((uintptr_t)live_monitor & IRON_GC_SYNC_FLAGS) == 0);
+    ASSERT((IRON_GC_HEADER(dead)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
+    ASSERT((IRON_GC_HEADER(live)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
+    ASSERT_EQ(recording.frees, 0u);
+
+    iron_gc_collect(&ctx->gc);
+    ASSERT_EQ(recording.frees, 1u);
+    ASSERT(recording.freed[0] == dead_monitor);
+    ASSERT(!iron_gc_is_heap_object(&ctx->gc, dead) && !iron_gc_is_heap_object(&ctx->gc, bare));
+    ASSERT(iron_gc_get_sync_block(live) == live_monitor);
+    ASSERT((IRON_GC_HEADER(live)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
+    entered = IRON_FALSE;
+    ASSERT(IRON_RESULT_OK(iron_monitor_is_entered(ctx, live, &entered)));
+    ASSERT(entered);
+    ASSERT(IRON_RESULT_OK(iron_monitor_exit(ctx, live)));
+    ASSERT(IRON_RESULT_OK(iron_monitor_is_entered(ctx, live, &entered)));
+    ASSERT(!entered);
+
+    iron_gc_handle_free(&ctx->gc, kept);
+    iron_gc_collect(&ctx->gc);
+    ASSERT_EQ(recording.frees, 2u);
+    ASSERT(recording.freed[1] == live_monitor);
+    ASSERT_EQ(recording.allocations, 2u);
+
+    ctx->allocator = recording.inner;
+    iron_exec_destroy(ctx);
+    test_blobs_release(&blobs, domain);
+    iron_domain_destroy(domain);
+}
+
 /* The two-word header (design/gc.md sections 3.1 and 3.2): an object needs a type; its size comes from the type, or
- * from the length of an array or a string; the sync word holds the monitor and the NO_FINALIZE flag side by side; and
- * the collection frees objects whose monitor was cleared without touching a monitor. */
+ * from the length of an array or a string; the sync word holds the monitor and the NO_FINALIZE flag side by side, and
+ * refuses a monitor address that would overwrite the flag; the collection frees objects whose monitor was cleared
+ * without touching a monitor. */
 TEST(gc_header_words)
 {
     static iron_runtime_type_t string_type, element_type;
@@ -1433,14 +1588,17 @@ TEST(gc_header_words)
 
     iron_gc_suppress_finalize(object);
     ASSERT(iron_gc_get_sync_block(object) == NULL);
-    iron_gc_set_sync_block(object, monitor_storage);
+    ASSERT(iron_gc_set_sync_block(object, monitor_storage));
     ASSERT(iron_gc_get_sync_block(object) == (void *)monitor_storage);
     ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
     ASSERT(iron_gc_reregister_finalize(&ctx->gc, object));
     ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) == 0);
     ASSERT(iron_gc_get_sync_block(object) == (void *)monitor_storage);
     iron_gc_suppress_finalize(object);
-    iron_gc_set_sync_block(object, NULL);
+    ASSERT(!iron_gc_set_sync_block(object, (iron_u8 *)monitor_storage + 1));
+    ASSERT(iron_gc_get_sync_block(object) == (void *)monitor_storage);
+    ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
+    ASSERT(iron_gc_set_sync_block(object, NULL));
     ASSERT(iron_gc_get_sync_block(object) == NULL);
     ASSERT((IRON_GC_HEADER(object)->sync & IRON_GC_SYNC_NO_FINALIZE) != 0);
 
@@ -2041,6 +2199,7 @@ int main(void)
     RUN_TEST(gc_heap_span_first_fit);
     RUN_TEST(gc_heap_retries_after_collecting);
     RUN_TEST(gc_header_words);
+    RUN_TEST(gc_sweep_destroys_monitors);
     RUN_TEST(gc_marks_deep_chain);
     RUN_TEST(gc_handle_table);
     RUN_TEST(gc_type_contains_references);

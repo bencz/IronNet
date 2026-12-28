@@ -34,10 +34,9 @@
 
 /* Mark bits (section 4.3), in arrays of words addressed by index, so their meaning does not depend on byte order: one
  * per cell of a block, one per page of a paged chunk (set at a span's first page), one per large object. A block has
- * room for the bits of its smallest cells: HEAP_MIN_CELL_SIZE, the first class of either table of size_classes.c. */
-#define HEAP_MIN_CELL_SIZE 16u
+ * room for the bits of its smallest cells, those of the first size class (IRON_GC_MIN_CELL_SIZE). */
 #define HEAP_WORD_BITS (sizeof(uintptr_t) * CHAR_BIT)
-#define HEAP_BLOCK_MARK_WORDS (IRON_GC_BLOCK_SIZE / HEAP_MIN_CELL_SIZE / HEAP_WORD_BITS)
+#define HEAP_BLOCK_MARK_WORDS ((IRON_GC_BLOCK_SIZE / IRON_GC_MIN_CELL_SIZE + HEAP_WORD_BITS - 1u) / HEAP_WORD_BITS)
 #define HEAP_CHUNK_MARK_BYTES (IRON_GC_BLOCKS_PER_CHUNK * HEAP_BLOCK_MARK_WORDS * sizeof(uintptr_t))
 #define HEAP_PAGE_MARK_WORDS (HEAP_PAGES_PER_CHUNK / HEAP_WORD_BITS)
 
@@ -368,6 +367,9 @@ static void heap_block_format(heap_block_t *block, unsigned size_class)
     block->cell_size = cell_size;
     block->cell_magic = (iron_u32)((((iron_u64)1) << 32) / cell_size + 1u);
     block->cell_count = (iron_u32)(IRON_GC_BLOCK_SIZE / cell_size);
+    if (block->cell_count > HEAP_BLOCK_MARK_WORDS * HEAP_WORD_BITS) {
+        iron_fail_fast("A size class is smaller than IRON_GC_MIN_CELL_SIZE, which sizes the mark bits of a block.");
+    }
     block->used = 0;
     block->free = NULL;
     block->size_class = size_class;

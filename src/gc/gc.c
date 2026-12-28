@@ -138,11 +138,16 @@ static void *gc_alloc_object(iron_gc_t *gc, iron_runtime_type_t *type, iron_size
     if (type->kind != IRON_KIND_ARRAY && type->kind != IRON_KIND_POINTER && type->kind != IRON_KIND_BYREF && type->kind != IRON_KIND_FNPTR) {
         iron_result_t layout_result;
 
-        /* The layout of a loaded type is final (layout.c); one computed while a base or field type still loaded is
-         * computed again until it is. */
+        /* A layout computed while a base or field type still loaded is provisional (review/gc-memory.md M3) and is
+         * computed again here; the types it waited for have loaded since, so it becomes final. Only a type still in
+         * the middle of its own load could stay provisional, and the loader allocates no objects and runs no managed
+         * code, so no caller in the runtime passes one: refusing it is an embedder's error, not out of memory. */
         if (!iron_type_layout_is_final(type)) {
             layout_result = iron_type_compute_layout(type);
             if (!IRON_RESULT_OK(layout_result)) {
+                if (layout_result.error == IRON_ERR_OUT_OF_MEMORY) {
+                    gc->allocation_failed = IRON_TRUE;
+                }
                 return NULL;
             }
             if (!iron_type_layout_is_final(type)) {
