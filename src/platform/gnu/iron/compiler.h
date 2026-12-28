@@ -15,6 +15,9 @@
  * a heap-allocated fake stack. */
 #define IRON_FRAME_ADDRESS() ((uintptr_t)__builtin_frame_address(0))
 
+/* Keeps a function out of its callers: the rare path of a hot function, so the hot path stays small. */
+#define IRON_NOINLINE __attribute__((noinline))
+
 /* Label addresses and the jump to one: the token-threaded dispatch of the IronIR loop (docs/design/ironir.md, 12.1).
  * __extension__ marks the GNU extensions as intended under -Wpedantic. Used only when the configure check
  * IRON_HAVE_COMPUTED_GOTO (cmake/IronPlatform.cmake) compiled these macros without a diagnostic. */

@@ -118,7 +118,7 @@ token resolution leaves the hot path.
 ## Stage 3: memory manager
 
 Report: [gc-memory](review/gc-memory.md), sections 4 and 5. Design: [design/gc.md](design/gc.md) (reviewed;
-steps 1 to 4, 5a and 5b.1 implemented), which also gives the migration order.
+steps 1 to 4, 5a, 5b.1 and 5b.2 implemented), which also gives the migration order.
 
 1. Two-word object header (method table, sync word with thin lock, hash or monitor index); precomputed GC descriptors.
 2. Size-class heap in aligned chunks, thread-local allocation, O(1) address-to-object lookup, large-object space,

@@ -1,6 +1,6 @@
 /*
  * IronNet CLR Interpreter
- * size_classes.c - The cell sizes of the small-object heap and the table from object size to size class
+ * size_classes.c - The cell sizes of the heap's small chunks and the table from object size to size class
  */
 
 #include "heap.h"

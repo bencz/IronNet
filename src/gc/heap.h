@@ -1,6 +1,6 @@
 /*
  * IronNet CLR Interpreter
- * heap.h - The small-object heap: arenas, chunks, blocks of one size class, the chunk map; private to src/gc
+ * heap.h - The managed heap: arenas, chunks of cells or page spans, large objects, the chunk map; private to src/gc
  */
 
 #ifndef IRON_GC_HEAP_H
@@ -9,10 +9,11 @@
 #include "gc_internal.h"
 #include <stdint.h>
 
-/* design/gc.md sections 4.1 to 4.4. Chunks of 1 MiB, aligned to their size, are carved from arenas reserved at once
- * and committed chunk by chunk; a chunk is cut into 16 blocks of 64 KiB, each holding cells of one size class. A cell
- * is an object header followed by the payload. Objects whose cell would exceed IRON_GC_SMALL_LIMIT are not in this
- * heap (gc.c allocates them one by one). */
+/* design/gc.md sections 4.1 to 4.4 and 4.6. Chunks of 1 MiB, aligned to their size, are carved from arenas reserved at
+ * once and committed chunk by chunk. A small chunk is cut into 16 blocks of 64 KiB, each holding cells of one size
+ * class; a cell is an object header followed by the payload. Objects whose cell would exceed IRON_GC_SMALL_LIMIT take
+ * a span of pages in a paged chunk or, above 256 KiB, a reservation of their own. Every function of this file runs
+ * under the execution lock. */
 #define IRON_GC_CHUNK_SHIFT 20u
 #define IRON_GC_CHUNK_SIZE ((iron_size)1 << IRON_GC_CHUNK_SHIFT)
 #define IRON_GC_BLOCK_SHIFT 16u
@@ -57,25 +58,30 @@ iron_bool iron_gc_heap_create(iron_gc_t *gc);
 /* Destroys every live object of the heap (their monitors) and gives its memory back; returns how many there were. */
 iron_u32 iron_gc_heap_destroy(iron_gc_t *gc);
 
-/* A zeroed cell for an object of size bytes, header included (at most IRON_GC_SMALL_LIMIT), and the size of the cell
- * in charged (iron_gc_class_size(iron_gc_size_class(size))); NULL when the heap cannot grow, and the caller allocates
- * the object elsewhere. Under the execution lock,
- * like every function of this file. */
-iron_gc_header_t *iron_gc_heap_alloc(iron_gc_t *gc, iron_size size, iron_size *charged);
+/* The bytes an object of size bytes, header included and above IRON_GC_SMALL_LIMIT, is charged: its span of 4 KiB pages
+ * or, above 256 KiB, its size rounded up to the system's pages; 0 when the rounding overflows. A smaller object is
+ * charged its cell, iron_gc_class_size(iron_gc_size_class(size)). */
+iron_size iron_gc_heap_span_charge(const iron_gc_t *gc, iron_size size);
 
-/* The header of object when object is the payload of a live cell of the heap; NULL otherwise. */
+/* Zeroed memory for an object of size bytes, header included, at most IRON_GC_SMALL_LIMIT (iron_gc_heap_alloc) or above
+ * it (iron_gc_heap_alloc_span), and the bytes it is charged in charged. When the memory cannot be had, a full collection
+ * runs and the allocation is tried once more (design/gc.md section 7); NULL when it still fails. */
+iron_gc_header_t *iron_gc_heap_alloc(iron_gc_t *gc, iron_size size, iron_size *charged);
+iron_gc_header_t *iron_gc_heap_alloc_span(iron_gc_t *gc, iron_size size, iron_size *charged);
+
+/* The header of object when object is the payload of a live object of the heap; NULL otherwise. */
 iron_gc_header_t *iron_gc_heap_object_start(const iron_gc_t *gc, const void *object);
 
-/* The object of the heap whose cell holds address past its header, or whose cell ends at address (an end pointer,
- * ECMA-335 II.14.4.2 and III.1.1.5.2); NULL otherwise. *in_heap tells whether the byte before address lies in a chunk of
- * the heap: then no object outside the heap can contain address or end at it. */
-void *iron_gc_heap_object_at(const iron_gc_t *gc, const void *address, iron_bool *in_heap);
+/* The object whose cell or span holds address past its header, or ends at address (an end pointer, ECMA-335 II.14.4.2
+ * and III.1.1.5.2); NULL otherwise. The padding after an object's payload belongs to it. */
+void *iron_gc_heap_object_at(const iron_gc_t *gc, const void *address);
 
 /* Calls visit for every live object of the heap. */
 void iron_gc_heap_for_each(iron_gc_t *gc, void (*visit)(iron_gc_t *gc, iron_gc_header_t *header));
 
-/* Frees every live cell whose mark is not the current collection generation (destroying its monitor) and charges it
- * back to the statistics; rebuilds the lists of blocks with free cells. */
+/* Frees every object whose mark is not the current collection generation (destroying its monitor) and charges it back
+ * to the statistics; rebuilds the lists of blocks with free cells; decommits chunks left empty beyond
+ * config.retained_chunks and releases arenas and large objects left without objects. */
 void iron_gc_heap_sweep(iron_gc_t *gc);
 
 #endif /* IRON_GC_HEAP_H */

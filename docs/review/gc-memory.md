@@ -9,18 +9,17 @@ at the time) and an experimental fix used to validate C1. All timings are from t
 
 ## 1. Summary
 
-The GC is a stop-the-world mark-sweep, serialized by a global interpreter lock, over a chunked small-object heap
-(objects up to 8 KiB in size-class cells, [design/gc.md](../design/gc.md) step 5b.1) and a linked list of `malloc`ed
-larger objects. It does not scale to large heaps and is not memory-safe today.
+The GC is a stop-the-world mark-sweep, serialized by a global interpreter lock, over a chunked heap
+([design/gc.md](../design/gc.md) steps 5b.1 and 5b.2): objects up to 8 KiB in size-class cells, up to 256 KiB in page
+spans, larger ones in reservations of their own. It does not scale to large heaps and is not memory-safe today.
 
 - **Rooting is by convention**: native code keeps managed references alive by leaving them on the evaluation stack, in a
   GC handle, or by allocating without a collection; `--gc-stress` (a collection before every allocation, run on every
   example by CTest) is what finds the places that forget.
 - **Marking cost**: the trigger adapts (the next collection waits until the heap is twice what survived, at least the
-  configured threshold), a marked reference is validated through the chunk map (or, for a larger object, one lookup in
-  the `live_objects` pointer set), and objects and arrays that hold no references are not scanned. A pointer, byref or
-  typed-reference root or a pending copy source is resolved in O(1) in the small-object heap and walks the list of
-  larger objects otherwise. Marking is iterative and scans objects through per-type GC
+  configured threshold), a marked reference is validated through the chunk map, and objects and arrays that hold no
+  references are not scanned. A pointer, byref or typed-reference root or a pending copy source is resolved in O(1)
+  through the chunk map. Marking is iterative and scans objects through per-type GC
   descriptors; finalizers come from the `Object.Finalize` vtable slot ([design/gc.md](../design/gc.md), step 1).
 - **Value types are heap objects**: every struct on the eval stack or in a local is its own GC allocation with a 48-byte
   header.
@@ -34,23 +33,6 @@ Recommendation: replace `gc.c` rather than patch it (section 4). A handful of sm
 current collector safe enough to keep developing against in the meantime.
 
 ## 2. Findings
-
-### [low] C2. Interior pointers outside the small-object heap walk the list of larger objects
-- Category: performance. `gc.c` (`iron_gc_find_containing_object`), called by `gc_mark_stack_value`, `gc_mark_roots`
-  and the IR's `interior` callback. CONFIRMED by reading.
-- An `IRON_VAL_PTR` value whose recorded owner (`iron_value_t.interior.owner`, set by `ldflda`, `ldelema` and pointer
-  arithmetic) still contains it is resolved in O(1) by `iron_gc_object_containing`. Every other pointer, every
-  `IRON_VAL_BYREF` and `IRON_VAL_TYPEDREF` value, every IR managed pointer with no known home, and every pending
-  `iron_gc_alloc_copy` source is resolved in O(1) through the chunk map when it points into the small-object heap
-  (`src/gc/heap.c`); one that points elsewhere (a larger object, a static, native memory) still walks `all_objects`,
-  the objects above 8 KiB: a collection costs O(such roots × larger objects).
-- What is in place: `iron_gc_collect` sets `next_collection_heap` to twice the heap left after the collection, at
-  least `config.threshold` (threshold 0, `--gc-stress`, still collects before every allocation); `gc_find_object_header`
-  validates a reference through the chunk map, or for an object allocated one by one with one lookup in the
-  `live_objects` pointer set; objects are scanned through their type's GC
-  descriptor (the offsets of its reference slots), and objects and arrays that hold no references are not scanned.
-  `examples/LargeLiveHeapTest.cs` allocates in a loop above a 1 MB live array.
-- Fix: paged and large chunks in the chunk map (design/gc.md step 5b.2), so every object is found in O(1).
 
 ### [medium] H4. The execution lock is not a safepoint protocol
 - Category: concurrency. `exec_method.c` (`iron_exec_method`), `exec.c` (`iron_exec_yield_execution`). By reading.
@@ -78,8 +60,7 @@ current collector safe enough to keep developing against in the meantime.
 - Category: design/performance. `exec.c:2653-2731`, `2217-2232`; `iron_stack_value_t` at `types.h:537`. CONFIRMED.
 - `IRON_VAL_VALUETYPE` slots point at a heap blob with the full 48-byte header. Every `ldloc`, `ldfld`, `ldelem`, return
   or `newobj` of a struct allocates.
-- `acc = acc.Add(one)` on an 8-byte struct allocates on every call, return and assignment, and each collection walks
-  the object list once for each byref `this` on the stack (C2).
+- `acc = acc.Add(one)` on an 8-byte struct allocates on every call, return and assignment.
 - This is also the root cause of the C3 `ldfld` bug and makes async state machines, enumerators, `KeyValuePair` and
   `Nullable<T>` pathological.
 - Fix: inline value types in frame slots (section 4.3).
@@ -174,7 +155,7 @@ current collector safe enough to keep developing against in the meantime.
 
 Keep: the allocator vtable idea, the arena, the tagged eval-stack concept as a debugging aid, and the
 weak-short / finalize / weak-long ordering in `iron_gc_collect`. Rewrite: `gc.c` entirely, root registration, value-type
-representation in frames. Delete: `iron_pool_t`, the per-object `next` and `mark` words, the `all_objects` list.
+representation in frames. Delete: `iron_pool_t`, the per-object `next` and `mark` words.
 
 ### 4.1 Object header (two words)
 ```c
@@ -323,7 +304,7 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
 ## 5. Suggested order of work
 
 1. **Safety patches in the current collector**: done (finalizers from the method table, H3).
-2. **Stop the quadratic behaviour**: O(1) interior-pointer lookup (C2), explicit mark stack (H6, done), finish
+2. **Stop the quadratic behaviour**: O(1) interior-pointer lookup (done), explicit mark stack (H6, done), finish
    provisional layouts once (M3).
 3. **New heap**: two-word header, size-class blocks with side mark bitmaps, thread-local free lists, large-object space,
    lazy sweep, pacing, managed OOM (4.1, 4.2, 4.5; H9, M5).
@@ -338,7 +319,7 @@ typedef struct iron_gc_frame { struct iron_gc_frame *prev; iron_u32 count; void 
    the interner.
 
 The design that implements sections 4 and 5 is [design/gc.md](../design/gc.md) (reviewed; migration steps 1 to 4,
-5a and 5b.1 implemented).
+5a, 5b.1 and 5b.2 implemented).
 
 ## 6. Measured costs
 
@@ -422,3 +403,23 @@ the size limit test out of `iron_gc_heap_alloc`. Measured on one fixed tree agai
 allocation path of `Allocation` grows from 147.1 M to 149.5 M instructions for the same 600,338 allocations (+1.6%,
 about 4 instructions each; `Collections` +1.6%); outputs equal the expected ones. Variants that pass the size class in
 or test the limit inside the heap measured between 149.3 M and 155.9 M, so the difference is code generation.
+
+Step 5b.2 (page spans up to 256 KiB, reservations of their own above, empty chunks given back; `all_objects` and
+`live_objects` deleted), measured the same way against a build of the tree before it (Release, GCC 16 with link-time
+optimization); "Allocation path" is `gc_alloc_object` without the collections it starts. Outputs equal the expected
+ones:
+
+| Benchmark | Instructions before | after | Collections before | after | Allocation path before | after |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Allocation` | 311.6 M | 310.3 M (-0.4%) | 74.1 M | 74.2 M (0%) | 75.7 M | 74.4 M (-1.8%) |
+| `Collections` | 1,604.1 M | 1,601.0 M (-0.2%) | 22.2 M | 22.5 M (+1.1%) | 30.6 M | 28.4 M (-7.1%) |
+| `Structs` | 254.8 M | 254.9 M (0%) | | | 1.4 M | 1.5 M |
+| `Strings` | 622.0 M | 620.2 M (-0.3%) | 0.7 M | 0.7 M | 5.0 M | 3.2 M (-37%) |
+
+The allocation path of `Allocation` costs 124 instructions per object instead of 126. The first version of the step
+cost 8 more than before: link-time optimization inlined the new slow paths (refilling a size class, allocating spans,
+the collection and retry) into `gc_alloc_object`, which then spilled registers on its fast path; `IRON_NOINLINE` keeps
+them out of line. Objects above 8 KiB no longer cost a `malloc`, a clearing `memset` of the whole object and a pointer
+set insertion (`Strings`). A collection walks the arenas' chunk descriptors and the list of large objects instead of the
+list of objects above 8 KiB (`Collections` +1.1%). `Structs` pays the clearing of the first arena's 64 chunk
+descriptors once.

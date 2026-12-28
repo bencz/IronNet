@@ -923,10 +923,11 @@ static iron_bool object_lookups_hold(iron_gc_t *gc, iron_u8 *object, iron_size e
 }
 
 /* The lookups of the collector against what the objects cover (object_lookups_hold), for payload sizes that fill a
- * cell of the small-object heap exactly (whose end is the next cell's start, a block's or a chunk's end), that leave
- * padding or a block tail, that are empty (the end pointer is the start), and that are too large for the heap (charged
- * their own size, allocated one by one). After a collection no address of a dead object finds anything, an end
- * pointer whose cell is free finds nothing, and the freed cells are handed out again cleared, with the same lookups. */
+ * cell exactly (whose end is the next cell's start, a block's or a chunk's end), that leave padding or a block tail,
+ * that are empty (the end pointer is the start), and around the boundaries of page spans (above 8 KiB) and of large
+ * objects with a reservation of their own (above 256 KiB), exact chunk multiples included. After a collection no
+ * address of a dead object finds anything, an end pointer whose cell is free finds nothing, and the freed memory is
+ * handed out again cleared, with the same lookups. */
 TEST(gc_heap_lookups)
 {
     enum { COUNT = 6000 };
@@ -935,6 +936,8 @@ TEST(gc_heap_lookups)
     static iron_size extents[COUNT];
     const iron_size header = sizeof(iron_gc_header_t);
     const iron_size cells[] = { 48, 64, 80, 96, 320, 1280, 8192 };
+    const iron_size spans[] = { 8193, 3 * 4096, (iron_size)256 << 10, ((iron_size)256 << 10) + 1, (iron_size)1 << 20, ((iron_size)3 << 20) + 5 };
+    const iron_size span_count = sizeof(spans) / sizeof(spans[0]);
     const iron_size adjacent_cell = 160;
     iron_domain_config_t domain_config;
     iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
@@ -970,6 +973,9 @@ TEST(gc_heap_lookups)
         iron_size before = ctx->gc.stats.current_heap_size;
 
         sizes[i] = i % 3 == 0 ? cell - header : i % 3 == 1 ? (i * 37) % 9000 : cell > header + 8 ? cell - header - 8 : 8;
+        if (i >= COUNT - span_count) {
+            sizes[i] = spans[i - (COUNT - span_count)] - header;
+        }
         objects[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, sizes[i]);
         ASSERT(objects[i] != NULL);
         extents[i] = ctx->gc.stats.current_heap_size - before - header;
@@ -1022,6 +1028,112 @@ TEST(gc_heap_lookups)
     for (i = 0; i < 3; i++) {
         iron_gc_handle_free(&ctx->gc, kept[i]);
     }
+
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
+}
+
+/* The heap gives memory back: after a collection that finds tens of megabytes of cells, spans and large objects dead,
+ * only the chunks of live objects and config.retained_chunks empty ones (1 MiB each, design/gc.md section 4.1) stay
+ * committed, and the memory is used again by the next allocations. */
+TEST(gc_heap_returns_memory)
+{
+    const iron_size chunk = (iron_size)1 << 20;
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    iron_gc_handle_t *kept;
+    iron_u8 *object;
+    iron_size limit;
+    int round;
+    int i;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-memory";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+    limit = (ctx->gc.config.retained_chunks + 1) * chunk;
+
+    object = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 100);
+    ASSERT(object != NULL);
+    kept = iron_gc_handle_alloc(&ctx->gc, object, IRON_GC_HANDLE_NORMAL);
+    ASSERT(kept != NULL);
+    for (round = 0; round < 2; round++) {
+        for (i = 0; i < 40000; i++) {
+            ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, 1000) != NULL);
+        }
+        for (i = 0; i < 100; i++) {
+            ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, (iron_size)100 << 10) != NULL);
+        }
+        for (i = 0; i < 8; i++) {
+            ASSERT(iron_gc_alloc_object(&ctx->gc, NULL, (iron_size)2 << 20) != NULL);
+        }
+        ASSERT(ctx->gc.stats.committed_heap_size > 60 * chunk);
+        iron_gc_collect(&ctx->gc);
+        ASSERT(ctx->gc.stats.committed_heap_size <= limit);
+        ASSERT(iron_gc_is_heap_object(&ctx->gc, object));
+    }
+    iron_gc_handle_free(&ctx->gc, kept);
+
+    iron_exec_destroy(ctx);
+    iron_domain_destroy(domain);
+}
+
+/* The pages of dead spans are handed out again cleared while a live span keeps their paged chunk in use: a span that
+ * starts on written pages and runs on into pages never handed out reads as zero throughout, and so does one placed on
+ * pages never handed out (design/gc.md section 4.6). */
+TEST(gc_heap_span_reuse)
+{
+    const iron_size header = sizeof(iron_gc_header_t);
+    const iron_size page = 4096;
+    iron_domain_config_t domain_config;
+    iron_exec_config_t config = IRON_EXEC_DEFAULT_CONFIG;
+    iron_exec_context_t *ctx;
+    iron_domain_t *domain;
+    iron_gc_handle_t *kept;
+    iron_u8 *spans[3];
+    iron_u8 *reused;
+    iron_u8 *fresh;
+    iron_size i;
+    iron_size k;
+    iron_bool zero = IRON_TRUE;
+
+    memset(&domain_config, 0, sizeof(domain_config));
+    domain_config.name = "gc-spans";
+    domain_config.base_path = ".";
+    ASSERT(IRON_RESULT_OK(iron_domain_create(&domain, &domain_config, NULL)));
+    config.gc.threshold = (iron_size)1 << 30;
+    ASSERT(IRON_RESULT_OK(iron_exec_create(&ctx, domain, &config)));
+
+    for (i = 0; i < 3; i++) {
+        spans[i] = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 10 * page - header);
+        ASSERT(spans[i] != NULL);
+        memset(spans[i], 0xA5, 10 * page - header);
+    }
+    ASSERT(spans[1] == spans[0] + 10 * page && spans[2] == spans[1] + 10 * page);
+    kept = iron_gc_handle_alloc(&ctx->gc, spans[0], IRON_GC_HANDLE_NORMAL);
+    ASSERT(kept != NULL);
+    iron_gc_collect(&ctx->gc);
+    ASSERT(iron_gc_is_heap_object(&ctx->gc, spans[0]) && !iron_gc_is_heap_object(&ctx->gc, spans[1]));
+
+    reused = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 25 * page - header);
+    ASSERT(reused == spans[1]);
+    for (k = 0; k < 25 * page - header && zero; k++) {
+        zero = reused[k] == 0;
+    }
+    ASSERT(zero);
+    fresh = (iron_u8 *)iron_gc_alloc_object(&ctx->gc, NULL, 10 * page - header);
+    ASSERT(fresh == reused + 25 * page);
+    for (k = 0; k < 10 * page - header && zero; k++) {
+        zero = fresh[k] == 0;
+    }
+    ASSERT(zero);
+    ASSERT(iron_gc_find_containing_object(&ctx->gc, fresh - header) == reused);
+    ASSERT(iron_gc_find_containing_object(&ctx->gc, fresh - header + 1) == NULL);
+    iron_gc_handle_free(&ctx->gc, kept);
 
     iron_exec_destroy(ctx);
     iron_domain_destroy(domain);
@@ -1599,6 +1711,8 @@ int main(void)
     RUN_TEST(eval_stack);
     RUN_TEST(gc_copy_collects_and_keeps_source);
     RUN_TEST(gc_heap_lookups);
+    RUN_TEST(gc_heap_returns_memory);
+    RUN_TEST(gc_heap_span_reuse);
     RUN_TEST(gc_marks_deep_chain);
     RUN_TEST(gc_handle_table);
     RUN_TEST(gc_type_contains_references);

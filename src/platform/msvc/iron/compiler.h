@@ -15,6 +15,9 @@
 /* An address in the current function's native stack frame. */
 #define IRON_FRAME_ADDRESS() ((uintptr_t)_AddressOfReturnAddress())
 
+/* Keeps a function out of its callers: the rare path of a hot function, so the hot path stays small. */
+#define IRON_NOINLINE __declspec(noinline)
+
 /* No label addresses: the IronIR loop dispatches with its switch (IRON_HAVE_COMPUTED_GOTO is never set). */
 
 #endif /* IRON_COMPILER_H */
